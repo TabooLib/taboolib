@@ -25,9 +25,16 @@ public class ThreeDProjector {
         this.origin = origin;
         Vector t = n.clone();
         t.setY(t.getY() + 1);
-        this.n1 = n.clone().crossProduct(t).normalize();
-        this.n2 = n1.clone().crossProduct(n).normalize();
-        this.n3 = n.clone().normalize();
+        Vector cross = n.clone().crossProduct(t);
+        if (cross.lengthSquared() == 0) {
+            t = n.clone();
+            t.setX(t.getX() + 1);
+            cross = n.clone().crossProduct(t);
+        }
+        this.n1 = cross.lengthSquared() == 0 ? new Vector(0, 0, 0) : cross.normalize();
+        Vector cross2 = n1.clone().crossProduct(n);
+        this.n2 = cross2.lengthSquared() == 0 ? new Vector(0, 0, 0) : cross2.normalize();
+        this.n3 = n.lengthSquared() == 0 ? new Vector(0, 0, 0) : n.clone().normalize();
     }
 
     public Location apply(double x, double y, double z) {

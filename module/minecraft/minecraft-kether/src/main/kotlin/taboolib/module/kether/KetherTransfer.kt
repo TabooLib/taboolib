@@ -12,14 +12,21 @@ import taboolib.module.lang.TextTransfer
  */
 object KetherTransfer : TextTransfer {
 
-    val cacheMap = KetherShell.Cache()
-    val namespace = ArrayList<String>()
+    val cacheMap: KetherShell.Cache
+        get() = Kether.currentState().transferCacheMap
+
+    val namespace: MutableList<String>
+        get() = Kether.currentState().transferNamespace
 
     override fun translate(sender: ProxyCommandSender, source: String, vararg args: Any): String {
         if (source.contains("{{")) {
-            return KetherFunction.parse(source, cache = cacheMap, sender = sender, namespace = namespace) {
-                args.forEachIndexed { index, any -> set("arg$index", any) }
-            }
+            val options = ScriptOptions.builder()
+                .cache(cacheMap)
+                .sender(sender)
+                .namespace(namespace)
+                .context { args.forEachIndexed { index, any -> set("arg$index", any) } }
+                .build()
+            return KetherFunction.parse(source, options)
         }
         return source
     }

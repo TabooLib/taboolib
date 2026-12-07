@@ -14,15 +14,6 @@ import org.bukkit.inventory.ItemStack
  */
 object InventoryViewInterface {
 
-    // 此方法不生效
-//    fun getOpenInventory(entity: HumanEntity): InventoryView {
-//        return entity.openInventory
-//    }
-//
-//    fun getView(event: InventoryEvent): InventoryView {
-//        return event.view
-//    }
-
     fun getTopInventory(view: InventoryView): Inventory {
         return view.topInventory
     }
@@ -49,5 +40,9 @@ object InventoryViewInterface {
 
     fun getTitle(view: InventoryView): String {
         return view.title
+    }
+
+    fun getItem(view: InventoryView, slot: Int): ItemStack? {
+        return view.getItem(slot)
     }
 }

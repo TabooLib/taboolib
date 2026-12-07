@@ -1,13 +1,10 @@
 package taboolib.module.kether.action.supplier
 
-import taboolib.common.Inject
-import taboolib.common.OpenResult
 import taboolib.module.kether.*
 
 /**
  * @author IzzelAliz
  */
-@Inject
 internal object Actions {
 
     @KetherParser(["null"])
@@ -28,44 +25,44 @@ internal object Actions {
     @KetherProperty(bind = String::class)
     fun propertyString() = object : ScriptProperty<String>("string.operator") {
 
-        override fun read(instance: String, key: String): OpenResult {
+        override fun read(instance: String, key: String): Any? {
             return when (key) {
-                "upper", "uppercase" -> OpenResult.successful(instance.uppercase())
-                "lower", "lowercase" -> OpenResult.successful(instance.lowercase())
-                "length", "size" -> OpenResult.successful(instance.length)
-                "trim" -> OpenResult.successful(instance.trim())
-                else -> OpenResult.failed()
+                "upper", "uppercase" -> instance.uppercase()
+                "lower", "lowercase" -> instance.lowercase()
+                "length", "size" -> instance.length
+                "trim" -> instance.trim()
+                else -> UNSUPPORTED
             }
         }
 
-        override fun write(instance: String, key: String, value: Any?): OpenResult {
-            return OpenResult.failed()
+        override fun write(instance: String, key: String, value: Any?): Boolean {
+            return false
         }
     }
 
     @KetherProperty(bind = Map::class)
     fun propertyMap() = object : ScriptProperty<MutableMap<Any, Any?>>("map.operator") {
 
-        override fun read(instance: MutableMap<Any, Any?>, key: String): OpenResult {
+        override fun read(instance: MutableMap<Any, Any?>, key: String): Any? {
             return when {
-                key.startsWith("@") -> OpenResult.successful(instance[key.substring(1)])
-                key == "length" || key == "size" -> OpenResult.successful(instance.size)
-                key == "keys" -> OpenResult.successful(instance.keys)
-                key == "values" -> OpenResult.successful(instance.values)
-                else -> OpenResult.failed()
+                key.startsWith("@") -> instance[key.substring(1)]
+                key == "length" || key == "size" -> instance.size
+                key == "keys" -> instance.keys
+                key == "values" -> instance.values
+                else -> UNSUPPORTED
             }
         }
 
-        override fun write(instance: MutableMap<Any, Any?>, key: String, value: Any?): OpenResult {
+        override fun write(instance: MutableMap<Any, Any?>, key: String, value: Any?): Boolean {
             return if (key.startsWith("@")) {
                 if (value != null) {
                     instance[key.substring(1)] = value
                 } else {
                     instance.remove(key.substring(1))
                 }
-                OpenResult.successful()
+                true
             } else {
-                OpenResult.failed()
+                false
             }
         }
     }
@@ -73,20 +70,20 @@ internal object Actions {
     @KetherProperty(bind = List::class)
     fun propertyList() = object : ScriptProperty<MutableList<Any?>>("list.operator") {
 
-        override fun read(instance: MutableList<Any?>, key: String): OpenResult {
+        override fun read(instance: MutableList<Any?>, key: String): Any? {
             return when {
-                key.isInt() -> OpenResult.successful(instance[key.toInt()])
-                key == "length" || key == "size" -> OpenResult.successful(instance.size)
-                else -> OpenResult.failed()
+                key.isInt() -> instance[key.toInt()]
+                key == "length" || key == "size" -> instance.size
+                else -> UNSUPPORTED
             }
         }
 
-        override fun write(instance: MutableList<Any?>, key: String, value: Any?): OpenResult {
+        override fun write(instance: MutableList<Any?>, key: String, value: Any?): Boolean {
             return if (key.isInt()) {
                 instance[key.toInt()] = value
-                OpenResult.successful()
+                true
             } else {
-                OpenResult.failed()
+                false
             }
         }
     }
@@ -94,20 +91,20 @@ internal object Actions {
     @KetherProperty(bind = Array::class)
     fun propertyArray() = object : ScriptProperty<Array<Any?>>("array.operator") {
 
-        override fun read(instance: Array<Any?>, key: String): OpenResult {
+        override fun read(instance: Array<Any?>, key: String): Any? {
             return when {
-                key.isInt() -> OpenResult.successful(instance[key.toInt()])
-                key == "length" || key == "size" -> OpenResult.successful(instance.size)
-                else -> OpenResult.failed()
+                key.isInt() -> instance[key.toInt()]
+                key == "length" || key == "size" -> instance.size
+                else -> UNSUPPORTED
             }
         }
 
-        override fun write(instance: Array<Any?>, key: String, value: Any?): OpenResult {
+        override fun write(instance: Array<Any?>, key: String, value: Any?): Boolean {
             return if (key.isInt()) {
                 instance[key.toInt()] = value
-                OpenResult.successful()
+                true
             } else {
-                OpenResult.failed()
+                false
             }
         }
     }

@@ -1,9 +1,9 @@
 package taboolib.platform.type
 
+import net.md_5.bungee.api.ProxyServer
 import net.md_5.bungee.api.plugin.Cancellable
 import net.md_5.bungee.api.plugin.Event
-import taboolib.common.PrimitiveIO.t
-import taboolib.platform.BungeePlugin
+import taboolib.common.TabooLib.t
 import java.util.function.Consumer
 
 open class BungeeProxyEvent : Event(), Cancellable {
@@ -40,7 +40,7 @@ open class BungeeProxyEvent : Event(), Cancellable {
     }
 
     fun call(): Boolean {
-        BungeePlugin.getInstance().proxy.pluginManager.callEvent(this)
+        ProxyServer.getInstance().pluginManager.callEvent(this)
         return !isCancelled
     }
 }

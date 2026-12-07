@@ -10,13 +10,13 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 加载路径取决于 [GateBootstrapper]:
  * - 理想路径：被推进系统 ClassLoader（通过 Instrumentation.appendToSystemClassLoaderSearch）
- * - Fallback：加载在某个 incision ClassLoader 内，通过 Exchanges 共享实例；其他插件通过
- *   reflective proxy 调用该实例
+ * - Fallback：退回 6.5 共享内核进程内单例
  *
  * 本类只用 [IncisionGateApi] 的基础类型参数，避免跨 ClassLoader 类型泄漏。
  */
 class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
 
+    private val registryLock = Any()
     private val chains = ConcurrentHashMap<String, GlobalChain>()
     private val implanted = ConcurrentHashMap<String, Boolean>()
     private val seq = AtomicLong()
@@ -39,8 +39,9 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
     }
 
     override fun register(targetSignature: String, advice: AdviceProxy): GlobalSutureToken {
-        val chain = chains.computeIfAbsent(targetSignature) { GlobalChain(it) }
-        chain.add(advice)
+        val chain = synchronized(registryLock) {
+            chains.computeIfAbsent(targetSignature) { GlobalChain(it) }.also { it.add(advice) }
+        }
         val token = TokenImpl(targetSignature, advice.incisionId, advice.pluginName, seq.incrementAndGet())
         // 冲突分析
         ConflictAnalyzer.analyze(chain)
@@ -48,8 +49,15 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
     }
 
     override fun unregister(token: GlobalSutureToken): Boolean {
-        val chain = chains[token.targetSignature] ?: return false
-        return chain.removeById(token.incisionId)
+        synchronized(registryLock) {
+            val chain = chains[token.targetSignature] ?: return false
+            val removed = chain.removeById(token.incisionId)
+            if (chain.isEmpty()) {
+                chains.remove(token.targetSignature, chain)
+                implanted.remove(token.targetSignature)
+            }
+            return removed
+        }
     }
 
     override fun dispatch(targetSignature: String, self: Any?, args: Array<Any?>): Any? {
@@ -62,7 +70,10 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
             val r = try { advice.invoke(targetSignature, self, args) } catch (t: Throwable) {
                 Forensics.error("[gate.dispatch] ${advice.incisionId} 抛出异常", t); null
             }
-            if (advice.kind == "BYPASS" || advice.kind == "EXCISE" || advice.kind == "SPLICE") {
+            if (r != null && (advice.kind == "BYPASS" || advice.kind == "EXCISE")) {
+                return r
+            }
+            if (r != null && advice.kind == "SPLICE") {
                 finalResult = r
             }
         }
@@ -78,32 +89,66 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
     }
 
     override fun healByClassLoader(cl: ClassLoader): Int {
-        var n = 0
-        for ((target, chain) in chains) {
-            n += chain.removeByClassLoader(cl)
-            if (chain.isEmpty()) {
-                chains.remove(target, chain)
-                implanted.remove(target)
+        synchronized(registryLock) {
+            var n = 0
+            for ((target, chain) in chains.entries.toList()) {
+                n += chain.removeByClassLoader(cl)
+                if (chain.isEmpty()) {
+                    chains.remove(target, chain)
+                    implanted.remove(target)
+                }
             }
+            return n
         }
-        return n
     }
 
     private class GlobalChain(val targetSignature: String) {
-        private val entries = java.util.concurrent.CopyOnWriteArrayList<AdviceProxy>()
+        @Volatile
+        private var entries: List<AdviceProxy> = emptyList()
+
+        @Synchronized
         fun add(a: AdviceProxy) {
-            entries.add(a)
-            val sorted = entries.toMutableList().apply { sortByDescending { it.priority } }
-            entries.clear()
-            entries.addAll(sorted)
+            val current = entries
+            val updated = ArrayList<AdviceProxy>(current.size + 1)
+            for (e in current) {
+                if (e.incisionId != a.incisionId) updated.add(e)
+            }
+            updated.add(a)
+            updated.sortByDescending { it.priority }
+            entries = java.util.Collections.unmodifiableList(updated)
         }
-        fun removeById(id: String): Boolean = entries.removeIf { it.incisionId == id }
+
+        @Synchronized
+        fun removeById(id: String): Boolean {
+            val current = entries
+            if (current.none { it.incisionId == id }) return false
+            val updated = ArrayList<AdviceProxy>(current.size)
+            for (e in current) {
+                if (e.incisionId != id) updated.add(e)
+            }
+            entries = if (updated.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(updated)
+            return true
+        }
+
+        @Synchronized
         fun removeByClassLoader(cl: ClassLoader): Int {
+            val current = entries
             var n = 0
-            entries.removeIf { if (it.classLoader() === cl) { n++; true } else false }
+            val kept = ArrayList<AdviceProxy>(current.size)
+            for (e in current) {
+                if (e.classLoader() === cl) {
+                    n++
+                } else {
+                    kept.add(e)
+                }
+            }
+            if (n > 0) {
+                entries = if (kept.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(kept)
+            }
             return n
         }
-        fun snapshot(): List<AdviceProxy> = entries.toList()
+
+        fun snapshot(): List<AdviceProxy> = entries
         fun isEmpty(): Boolean = entries.isEmpty()
     }
 
@@ -130,7 +175,7 @@ object ConflictAnalyzer {
 
         val excises = list.filter { it.kind == "EXCISE" }
         if (excises.size > 1) {
-            val target = (try { chain.javaClass.getField("targetSignature").get(chain) } catch (_: Throwable) { "?" }).toString()
+            val target = resolveTargetSignature(chain)
             Forensics.report(Trauma.Conflict.MultipleExcise(
                 taboolib.module.incision.api.MethodCoordinate(target, "", ""),
                 excises.map { "${it.pluginName}:${it.incisionId}" }
@@ -138,11 +183,19 @@ object ConflictAnalyzer {
         }
         val bypasses = list.filter { it.kind == "BYPASS" }
         if (bypasses.size > 1) {
-            val target = (try { chain.javaClass.getField("targetSignature").get(chain) } catch (_: Throwable) { "?" }).toString()
+            val target = resolveTargetSignature(chain)
             Forensics.report(Trauma.Conflict.BypassOverlap(
                 taboolib.module.incision.api.MethodCoordinate(target, "", ""),
                 bypasses.map { "${it.pluginName}:${it.incisionId}" }
             ))
+        }
+    }
+
+    private fun resolveTargetSignature(chain: Any): String {
+        return try {
+            chain.javaClass.getMethod("getTargetSignature").invoke(chain)?.toString() ?: "?"
+        } catch (_: Throwable) {
+            try { chain.javaClass.getField("targetSignature").get(chain)?.toString() ?: "?" } catch (_: Throwable) { "?" }
         }
     }
 }

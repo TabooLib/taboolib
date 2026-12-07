@@ -1,9 +1,11 @@
 package taboolib.expansion
 
-import taboolib.common.Inject
-import taboolib.common.LifeCycle
-import taboolib.common.platform.Awake
+import taboolib.common.TabooLib
 import taboolib.common.platform.function.submitAsync
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 数据库优先容器，定期从数据库取出数据同步给缓存。
@@ -12,6 +14,10 @@ import taboolib.common.platform.function.submitAsync
  * @property database 数据库实例
  */
 class AutoDataContainer(val user: String, val database: Database) {
+
+    init {
+        TabooLib.activeContextOrNull()?.let { ensureSyncStarted(it) }
+    }
 
     /**
      * 存储用户数据的源
@@ -92,23 +98,38 @@ class AutoDataContainer(val user: String, val database: Database) {
         source = database[user]
     }
 
-    @Inject
     internal companion object {
+
+        private val SYNC_TICK_KEY = ContextKey.of<Long>("AutoDataContainer.syncTick")
+        private val SYNC_STARTED_KEY = ContextKey.of<AtomicBoolean>("AutoDataContainer.syncStarted")
 
         /**
          * 延迟更新时间
          */
-        var syncTick = 80L
+        var syncTick: Long
+            get() = TabooLib.activeContextOrNull()?.get(SYNC_TICK_KEY) ?: 80L
+            set(value) {
+                TabooLib.activeContext().put(SYNC_TICK_KEY, value)
+            }
 
         /**
-         * 定期更新所有 AutoDataContainer 实例的数据
+         * 按需为当前插件上下文启动定时同步任务，避免未创建 AutoDataContainer 的插件空转。
          */
-        @Awake(LifeCycle.ACTIVE)
-        fun update() {
-            submitAsync(period = syncTick) {
-                playerAutoDataContainer.entries.forEach {
-                    runCatching { it.value.update() }
-                }
+        internal fun ensureSyncStarted(ctx: PluginContext) {
+            if (ctx.isClosed) return
+            val started = ctx.getOrPut(SYNC_STARTED_KEY) { AtomicBoolean(false) }
+            if (started.compareAndSet(false, true)) {
+                submitAsync(period = ctx.get(SYNC_TICK_KEY) ?: 80L, executor = {
+                    if (ctx.isClosed) {
+                        cancel()
+                        return@submitAsync
+                    }
+                    ScopedContext.runWith(ctx) {
+                        playerAutoDataContainer.entries.forEach {
+                            runCatching { it.value.update() }
+                        }
+                    }
+                }, ctx = ctx)
             }
         }
     }

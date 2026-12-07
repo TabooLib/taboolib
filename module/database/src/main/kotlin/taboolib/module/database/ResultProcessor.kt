@@ -15,13 +15,18 @@ open class ResultProcessor(val query: String, val executor: Executable<ResultSet
     class Update(query: String, val callback: Supplier<Int>) : ResultProcessor(query, Executable.Empty) {
 
         override fun run(): Int {
-            return callback.get()
+            return if (!isExecuted) {
+                isExecuted = true
+                callback.get()
+            } else {
+                0
+            }
         }
     }
 
     /** 是否已经执行 */
     var isExecuted = false
-        private set
+        protected set
 
     /** 运行并返回结果 */
     open fun run(): Int {
@@ -128,9 +133,9 @@ open class ResultProcessor(val query: String, val executor: Executable<ResultSet
 }
 
 /** 向下兼容 */
-@Deprecated("Use Processor instead.", ReplaceWith("Processor"))
+@Deprecated("Use ResultProcessor instead.", ReplaceWith("ResultProcessor"))
 typealias QueryTask = ResultProcessor
 
 /** 向下兼容 */
-@Deprecated("Use ProcessorList instead.", ReplaceWith("ProcessorList"))
+@Deprecated("Use ResultProcessorList instead.", ReplaceWith("ResultProcessorList"))
 typealias QueryTasks = ResultProcessorList

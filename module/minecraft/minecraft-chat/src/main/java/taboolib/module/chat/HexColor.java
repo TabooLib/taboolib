@@ -55,7 +55,10 @@ public class HexColor {
                     match = arrayAppend(match, chars[j]);
                 }
                 if (match.length == 11 && (match[3] == ',' || match[3] == '-') && (match[7] == ',' || match[7] == '-')) {
-                    chatColor = ChatColor.of(new Color(toInt(match, 0, 3), toInt(match, 4, 7), toInt(match, 8, 11)));
+                    try {
+                        chatColor = ChatColor.of(new Color(toInt(match, 0, 3), toInt(match, 4, 7), toInt(match, 8, 11)));
+                    } catch (IllegalArgumentException ignored) {
+                    }
                 } else if (match.length == 7 && match[0] == '#') {
                     try {
                         chatColor = ChatColor.of(toString(match));

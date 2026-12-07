@@ -2,6 +2,8 @@ package taboolib.module.navigation
 
 import org.bukkit.block.Block
 import org.bukkit.entity.Entity
+import taboolib.common.TabooLib
+import taboolib.common.runtime.ContextKey
 import taboolib.module.nms.nmsProxy
 
 /**
@@ -27,7 +29,23 @@ abstract class NMS {
 
     companion object {
 
-        var instance = nmsProxy(NMS::class.java)
+        private val CONTEXT_KEY = ContextKey.of<NMS>("NavigationNMS.instance")
+
+        private val defaultInstance: NMS = nmsProxy(NMS::class.java)
+
+        @Volatile
+        private var globalOverride: NMS? = null
+
+        var instance: NMS
+            get() = TabooLib.activeContextOrNull()?.get(CONTEXT_KEY) ?: globalOverride ?: defaultInstance
+            set(value) {
+                val ctx = TabooLib.activeContextOrNull() ?: TabooLib.contextOfOrNull(value.javaClass)
+                if (ctx != null && !ctx.isClosed) {
+                    ctx.put(CONTEXT_KEY, value)
+                } else {
+                    globalOverride = value
+                }
+            }
 
         @Deprecated("命名不规范", ReplaceWith("instance", "taboolib.module.navigation.NMS.Companion.instance"))
         val INSTANCE: NMS

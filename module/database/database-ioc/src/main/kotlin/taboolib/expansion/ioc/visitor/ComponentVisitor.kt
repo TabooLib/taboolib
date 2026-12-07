@@ -1,7 +1,6 @@
 package taboolib.expansion.ioc.visitor
 
 import org.tabooproject.reflex.ReflexClass
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
 import taboolib.common.inject.ClassVisitor
 import taboolib.common.platform.Awake
@@ -13,9 +12,10 @@ import taboolib.expansion.ioc.bean.BeanContainer
  * ClassVisitor 集成，在 ENABLE 阶段扫描 @Component 类。
  * 容器初始化延迟到 ACTIVE 阶段，确保所有类扫描完毕。
  */
-@Inject
 @Awake
 class ComponentVisitor : ClassVisitor(1) {
+
+    override fun targetClassAnnotations(): Set<String> = setOf(Component::class.java.name)
 
     override fun getLifeCycle(): LifeCycle = LifeCycle.ENABLE
 
@@ -31,7 +31,6 @@ class ComponentVisitor : ClassVisitor(1) {
 /**
  * 容器生命周期管理，独立 object 确保 @Awake 被正确发现。
  */
-@Inject
 object ComponentLifecycle {
 
     @Awake(LifeCycle.ACTIVE)

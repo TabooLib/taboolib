@@ -93,18 +93,36 @@ internal fun ScalpelBuilder.materialize(ownerId: String, holder: Any): Pair<List
     val targets = mutableListOf<MethodCoordinate>()
     val entries = mutableListOf<AdviceEntry>()
     val cl = java.lang.ref.WeakReference(holder.javaClass.classLoader)
+    val ownerCtx = taboolib.common.TabooLib.activeContextOrNull()
+    taboolib.module.incision.lifecycle.AutoHealHandler.bindPluginContext(ownerCtx)
     for ((idx, p) in pending.withIndex()) {
         val parsed = DescriptorCodec.parseMethod(p.rawDescriptor)
             ?: throw Trauma.Declaration.BadDescriptor(p.rawDescriptor, "缺少 '#' 或括号")
         val coord = parsed.toCoordinate()
         targets += coord
+        val boundHandler: (Theatre) -> Any? = if (ownerCtx != null) {
+            { theatre ->
+                if (ownerCtx.isClosed) null else taboolib.common.runtime.ScopedContext.callWith(ownerCtx) { p.handler(theatre) }
+            }
+        } else {
+            p.handler
+        }
+        val boundPredicate: ((Theatre) -> Boolean)? = p.predicate?.let { pred ->
+            if (ownerCtx != null) {
+                { theatre ->
+                    if (ownerCtx.isClosed) false else taboolib.common.runtime.ScopedContext.callWith(ownerCtx) { pred(theatre) }
+                }
+            } else {
+                pred
+            }
+        }
         entries += AdviceEntry(
             id = "$ownerId@$idx",
             kind = p.kind,
             target = coord,
             priority = p.priority,
-            handler = p.handler,
-            predicate = p.predicate,
+            handler = boundHandler,
+            predicate = boundPredicate,
             classLoader = cl,
             explicitResumeRequired = false,
             sourceKind = "dsl",

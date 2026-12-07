@@ -1,19 +1,16 @@
 package taboolib.module.nms
 
 import com.google.gson.JsonParser
-import net.minecraft.server.v1_16_R3.it
-import taboolib.common.PrimitiveIO
+import taboolib.common.TabooLib
 import taboolib.common.env.RuntimeEnv
 import taboolib.common.io.newFile
 import taboolib.common.io.runningResources
 import taboolib.common.platform.function.warning
 import taboolib.common.util.t
 import taboolib.common.util.unsafeLazy
-import taboolib.platform.bukkit.Exchanges
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
-import java.util.*
 
 /**
  * TabooLib
@@ -33,23 +30,104 @@ class Mapping(
     // <Mojang.FullName, Spigot.FullName>
     val classMapMojangToSpigot: MutableMap<String, String> = HashMap(),
     // 字段
-    val fields: MutableList<Field> = LinkedList(),
+    val fields: MutableList<Field> = ArrayList(),
     // 函数 1.18+
-    val methods: MutableList<Method> = LinkedList(),
+    val methods: MutableList<Method> = ArrayList(),
 ) {
 
+    private val fieldIndex = PathIndex(fields) { it.path }
+
+    private val methodIndex = PathIndex(methods) { it.path }
+
+    @PublishedApi
+    internal fun fieldsForClass(path: String): List<Field> = fieldIndex.get(path)
+
+    @PublishedApi
+    internal fun methodsForClass(path: String): List<Method> = methodIndex.get(path)
+
+    private class PathIndex<T>(
+        private val source: List<T>,
+        private val pathOf: (T) -> String,
+    ) {
+        @Volatile
+        private var snapshot: Pair<Int, Map<String, List<T>>>? = null
+
+        fun get(path: String): List<T> {
+            val size = source.size
+            var snap = snapshot
+            if (snap == null || snap.first != size) {
+                synchronized(this) {
+                    val currentSize = source.size
+                    snap = snapshot
+                    if (snap == null || snap!!.first != currentSize) {
+                        val map = HashMap<String, MutableList<T>>()
+                        for (item in source) {
+                            map.getOrPut(pathOf(item)) { ArrayList(4) }.add(item)
+                        }
+                        snap = currentSize to map
+                        snapshot = snap
+                    }
+                }
+            }
+            return snap!!.second[path] ?: emptyList()
+        }
+    }
+
     /**
-     * 将数据写入 Exchanges 空间
+     * O(1) 按类名索引查询字段的 Mojang 混淆名。
      */
-    fun exchange(id: String): Mapping {
-        Exchanges["$id#classMapSpigotS2F"] = classMapSpigotS2F
-        Exchanges["$id#classMapSpigotToMojang"] = classMapSpigotToMojang
-        Exchanges["$id#classMapMojangS2F"] = classMapMojangS2F
-        Exchanges["$id#classMapMojangToSpigot"] = classMapMojangToSpigot
-        Exchanges["$id#fields"] = fields.map { arrayOf(it.path, it.mojangName, it.translateName) }
-        Exchanges["$id#methods"] = methods.map { arrayOf(it.path, it.mojangName, it.translateName, it.descriptor) }
-        Exchanges[id] = true
-        return this
+    fun findFieldMojang(path: String, name: String, matchMojangToo: Boolean = false): String? {
+        for (f in fieldsForClass(path)) {
+            if (f.translateName == name || (matchMojangToo && f.mojangName == name)) {
+                return f.mojangName
+            }
+        }
+        return null
+    }
+
+    /**
+     * O(1) 按类名索引查询字段的转译名（Deobf）。
+     */
+    fun findFieldTranslate(path: String, mojangName: String): String? {
+        for (f in fieldsForClass(path)) {
+            if (f.mojangName == mojangName) {
+                return f.translateName
+            }
+        }
+        return null
+    }
+
+    /**
+     * O(1) 按类名索引查询方法（通过 translateName 或可选 mojangName 匹配）。
+     */
+    inline fun findMethodByName(
+        path: String,
+        name: String,
+        matchMojangToo: Boolean = false,
+        descriptorPredicate: (String) -> Boolean,
+    ): Method? {
+        for (m in methodsForClass(path)) {
+            if ((m.translateName == name || (matchMojangToo && m.mojangName == name)) && descriptorPredicate(m.descriptor)) {
+                return m
+            }
+        }
+        return null
+    }
+
+    /**
+     * O(1) 按类名索引查询方法（通过 mojangName 匹配）。
+     */
+    inline fun findMethodByMojang(
+        path: String,
+        mojangName: String,
+        descriptorPredicate: (String) -> Boolean,
+    ): Method? {
+        for (m in methodsForClass(path)) {
+            if (m.mojangName == mojangName && descriptorPredicate(m.descriptor)) {
+                return m
+            }
+        }
+        return null
     }
 
     /**
@@ -95,7 +173,8 @@ class Mapping(
         const val OSS_URL = "https://skymc.oss-cn-shanghai.aliyuncs.com/taboolib/resources/"
 
         val mappingJson: ByteArray? by unsafeLazy {
-            var mappingJson = runningResources["mapping.json"]
+            var mappingJson = Mapping::class.java.classLoader?.getResourceAsStream("mapping.json")?.use { it.readBytes() }
+                ?: runCatching { runningResources["mapping.json"] }.getOrNull()
             if (mappingJson == null) {
                 // 从文件系统中获取
                 val localCache = File("cache/mapping.json")
@@ -108,17 +187,21 @@ class Mapping(
                         Resource file "mapping.json" not found, please restart the server and check if the plugin is working properly.
                     """.t()
                     )
+                    val available = runCatching { runningResources.keys }.getOrDefault(emptySet())
                     warning(
                         """
-                        已检索到的资源文件: ${runningResources.keys}
-                        Available resource files: ${runningResources.keys}
+                        已检索到的资源文件: $available
+                        Available resource files: $available
                     """.t()
                     )
                     return@unsafeLazy null
                 }
             }
-            // 写入文件
-            newFile("cache/mapping.json").writeBytes(mappingJson)
+            // 仅在缺失或内容变化时写入缓存文件
+            val cacheFile = File("cache/mapping.json")
+            if (!cacheFile.exists() || cacheFile.length() != mappingJson.size.toLong() || !cacheFile.readBytes().contentEquals(mappingJson)) {
+                newFile(cacheFile).writeBytes(mappingJson)
+            }
             mappingJson
         }
 
@@ -160,8 +243,8 @@ class Mapping(
                     }
                 }
             }
-            PrimitiveIO.debug("Spigot 映射表已加载，用时 {0} 毫秒。", System.currentTimeMillis() - time)
-            PrimitiveIO.debug("Classes: ${mapping.classMapSpigotS2F.size}, Fields: ${mapping.fields.size}, Methods: ${mapping.methods.size}")
+            TabooLib.debug("Spigot 映射表已加载，用时 {0} 毫秒。", System.currentTimeMillis() - time)
+            TabooLib.debug("Classes: ${mapping.classMapSpigotS2F.size}, Fields: ${mapping.fields.size}, Methods: ${mapping.methods.size}")
             return mapping
             // endregion
         }
@@ -233,60 +316,11 @@ class Mapping(
                 }
             }
             mapping.rebuildSpigotSimpleNames()
-            PrimitiveIO.debug("Paper 映射表已加载，用时 {0} 毫秒。", System.currentTimeMillis() - time)
-            PrimitiveIO.debug("Classes: {0}, Fields: {1}, Methods: {2}", mapping.classMapSpigotToMojang.size, mapping.fields.size, mapping.methods.size)
+            TabooLib.debug("Paper 映射表已加载，用时 {0} 毫秒。", System.currentTimeMillis() - time)
+            TabooLib.debug("Classes: {0}, Fields: {1}, Methods: {2}", mapping.classMapSpigotToMojang.size, mapping.fields.size, mapping.methods.size)
             return mapping
             // endregion
         }
-
-        /**
-         * 从 Exchanges 空间中读取数据
-         */
-        fun exchange(id: String): Mapping {
-            val mapping = Mapping(
-                Exchanges["$id#classMapSpigotS2F"],
-                Exchanges["$id#classMapSpigotToMojang"],
-                Exchanges.getOrPut("$id#classMapMojangS2F") { Exchanges.get<Map<String, String>>("$id#classMapSpigotToMojang").values.associateBy { it.substringAfterLast('.', "") }.toMutableMap() },
-                Exchanges["$id#classMapMojangToSpigot"],
-                Exchanges.get<List<Array<String>>>("$id#fields").mapTo(LinkedList()) { Field(it[0], it[1], it[2]) },
-                Exchanges.get<List<Array<String>>>("$id#methods").mapTo(LinkedList()) { Method(it[0], it[1], it[2], it[3]) }
-            )
-            // 旧版 TabooLib 可能已交换完整 Paper 映射，但没有生成 Spigot 短类名索引。
-            if (mapping.classMapSpigotS2F.isEmpty() && mapping.classMapSpigotToMojang.isNotEmpty()) {
-                mapping.rebuildSpigotSimpleNames()
-            }
-            return mapping
-        }
     }
     // endregion
-}
-
-class SpigotMapping(val combined: String, val fields: String) {
-
-    companion object {
-
-        /**
-         * 当前运行环境所对应的 Spigot Mapping 文件
-         */
-        val current: SpigotMapping? by unsafeLazy {
-            // 获取当前运行版本
-            val version = if (MinecraftVersion.isUniversal) MinecraftVersion.runningVersion else "1.17"
-            // 解析文件
-            JsonParser().parse(Mapping.mappingJson!!.decodeToString()).asJsonArray.forEach {
-                val obj = it.asJsonObject
-                if (version == obj["version"].asString) {
-                    // 解析 Json
-                    val combined = obj["combined"].asJsonObject
-                    val combinedHash = combined["hash"].asString
-                    val fields = obj["fields"].asJsonObject
-                    val fieldsHash = fields["hash"].asString
-                    // 下载资源文件
-                    RuntimeEnv.ENV_ASSETS.loadAssets("", combinedHash, "${Mapping.OSS_URL}${combined["file"].asString}", true)
-                    RuntimeEnv.ENV_ASSETS.loadAssets("", fieldsHash, "${Mapping.OSS_URL}${fields["file"].asString}", true)
-                    return@unsafeLazy SpigotMapping(combinedHash, fieldsHash)
-                }
-            }
-            null
-        }
-    }
 }

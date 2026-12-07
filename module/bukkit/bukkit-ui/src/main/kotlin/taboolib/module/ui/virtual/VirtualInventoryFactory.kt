@@ -32,9 +32,13 @@ fun HumanEntity.openVirtualInventory(inventory: VirtualInventory, updateId: Bool
     val remoteInventory = InventoryHandler.instance.openInventory(this as Player, inventory, ItemStack(Material.AIR), updateId)
     inventory.remoteInventory = remoteInventory
     InventoryHandler.playerRemoteInventoryMap[name] = remoteInventory
+    val ownerCtx = taboolib.module.ui.MenuHolder.holderFromInventory(inventory)?.ownerContext ?: taboolib.common.TabooLib.activeContextOrNull()
+    InventoryHandler.bindOwner(name, ownerCtx)
     // 唤起事件
     if (isPrimaryThread) {
         Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView()))
+    } else if (ownerCtx != null) {
+        submit(executor = { Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView())) }, ctx = ownerCtx)
     } else {
         submit { Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView())) }
     }
@@ -49,24 +53,44 @@ fun RemoteInventory.inject(menu: Chest) = inject(menu as ChestImpl)
  * 注入事件到 Basic 页面
  */
 fun <T : ChestImpl> RemoteInventory.inject(menu: T) {
+    val ownerCtx = taboolib.module.ui.MenuHolder.holderFromInventory(inventory)?.ownerContext ?: taboolib.common.TabooLib.activeContextOrNull()
     onClick {
+        if (ownerCtx != null && ownerCtx.isClosed) {
+            return@onClick
+        }
         // 处理事件
         try {
             val e = VirtualInventoryInteractEvent(this, createInventoryView())
             val event = ClickEvent(e, ClickType.VIRTUAL, menu.getSlot(clickSlot), menu)
-            menu.clickCallback.forEach { it(event) }
-            menu.selfClickCallback(event)
+            if (ownerCtx != null) {
+                taboolib.common.runtime.ScopedContext.runWith(ownerCtx) {
+                    menu.clickCallback.forEach { it(event) }
+                    menu.selfClickCallback(event)
+                }
+            } else {
+                menu.clickCallback.forEach { it(event) }
+                menu.selfClickCallback(event)
+            }
         } catch (t: Throwable) {
             t.printStackTrace()
         }
     }
     onClose {
+        if (ownerCtx != null && ownerCtx.isClosed) {
+            return@onClose
+        }
         try {
             // 标题更新 && 跳过关闭回调
             if (menu.isUpdateTitle && menu.isSkipCloseCallbackOnUpdateTitle) {
                 return@onClose
             }
-            menu.closeCallback.invoke(InventoryCloseEvent(createInventoryView()))
+            if (ownerCtx != null) {
+                taboolib.common.runtime.ScopedContext.runWith(ownerCtx) {
+                    menu.closeCallback.invoke(InventoryCloseEvent(createInventoryView()))
+                }
+            } else {
+                menu.closeCallback.invoke(InventoryCloseEvent(createInventoryView()))
+            }
             // 只触发一次
             if (menu.onceCloseCallback) {
                 menu.closeCallback = {}

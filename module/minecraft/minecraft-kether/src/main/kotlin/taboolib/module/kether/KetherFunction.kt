@@ -15,7 +15,24 @@ object KetherFunction {
     }
 
     fun parse(input: String, options: ScriptOptions = ScriptOptions()): String {
-        fun process() = parse(input, options.useCache, options.namespace, options.cache, options.sender, options.vars, options.context)
+        fun process(): String {
+            val evalOptions = if (options.sandbox) {
+                ScriptOptions(
+                    useCache = options.useCache,
+                    namespace = options.namespace,
+                    cache = options.cache,
+                    sender = options.sender,
+                    sandbox = false,
+                    detailError = options.detailError,
+                    context = options.context
+                ).apply { vars.map.putAll(options.vars.map) }
+            } else {
+                options
+            }
+            return reader.replaceNested(input) {
+                KetherShell.eval(this, evalOptions).getNow(null).toString()
+            }
+        }
         return if (options.sandbox) runKether(detailError = options.detailError) { process() } ?: "ERROR" else process()
     }
 
@@ -52,8 +69,17 @@ object KetherFunction {
         vars: KetherShell.VariableMap? = null,
         context: ScriptContext.() -> Unit = {},
     ): String {
-        return reader.replaceNested(input) {
-            KetherShell.eval(this, cacheScript, namespace, cache, sender, vars, context).getNow(null).toString()
+        val options = ScriptOptions(
+            useCache = cacheScript,
+            namespace = namespace,
+            cache = cache,
+            sender = sender,
+            context = context
+        ).apply {
+            if (vars != null) {
+                this.vars.map.putAll(vars.map)
+            }
         }
+        return parse(input, options)
     }
 }

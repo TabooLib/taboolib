@@ -93,7 +93,16 @@ class AdventureComponent() : ComponentText {
 
     override fun appendTranslation(text: String, obj: List<Any>): ComponentText {
         flush()
-        latest += Component.translatable(text, obj.map { if (it is AdventureComponent) it.component else it as? ComponentLike })
+        latest += Component.translatable(
+            text,
+            obj.map {
+                when (it) {
+                    is AdventureComponent -> it.component
+                    is ComponentLike -> it
+                    else -> Component.text(it.toString())
+                }
+            }
+        )
         return this
     }
 
@@ -293,7 +302,8 @@ class AdventureComponent() : ComponentText {
     }
 
     override fun color(color: StandardColors): ComponentText {
-        return color(color.toChatColor().color)
+        val awtColor = color.toChatColor().color ?: return uncolor()
+        return color(awtColor)
     }
 
     override fun color(color: Color): ComponentText {

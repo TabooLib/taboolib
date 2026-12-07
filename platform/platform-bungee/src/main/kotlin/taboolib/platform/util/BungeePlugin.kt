@@ -1,5 +1,7 @@
 package taboolib.platform.util
 
-import taboolib.platform.BungeePlugin
+import net.md_5.bungee.api.plugin.Plugin
+import taboolib.common.TabooLib
 
-val bungeePlugin = BungeePlugin.getInstance()
+val bungeePlugin: Plugin
+    get() = TabooLib.activeContext().nativePlugin as Plugin

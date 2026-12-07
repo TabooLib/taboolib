@@ -27,6 +27,7 @@ class MultipleHandler(
     val database: Database
     val databaseContainer = ConcurrentHashMap<String, DataContainer>()
     val autoDataContainer = ConcurrentHashMap<String, AutoDataContainer>()
+    private val ownerCtx = taboolib.common.TabooLib.activeContextOrNull()
 
     /**
      *  任务终止同步功能
@@ -42,12 +43,24 @@ class MultipleHandler(
         if (autoHook) {
             MultipleHandlerListener.hooks.add(this)
         }
-        submitAsync(period = syncTick) {
-            if (taskFlag) {
+        scheduleSync(syncTick)
+    }
+
+    private fun scheduleSync(period: Long) {
+        val ctx = ownerCtx ?: taboolib.common.TabooLib.activeContextOrNull()
+        val runner: taboolib.common.platform.service.PlatformExecutor.PlatformTask.() -> Unit = {
+            if (taskFlag || (ctx != null && ctx.isClosed)) {
                 cancel()
-                return@submitAsync
+            } else if (ctx != null) {
+                taboolib.common.runtime.ScopedContext.runWith(ctx) { updateAutoDataContainer() }
+            } else {
+                updateAutoDataContainer()
             }
-            updateAutoDataContainer()
+        }
+        if (ctx != null) {
+            submitAsync(period = period, executor = runner, ctx = ctx)
+        } else {
+            submitAsync(period = period, executor = runner)
         }
     }
 
@@ -63,13 +76,7 @@ class MultipleHandler(
      */
     fun restartSync() {
         taskFlag = false
-        submitAsync(period = syncTick) {
-            if (taskFlag) {
-                cancel()
-                return@submitAsync
-            }
-            updateAutoDataContainer()
-        }
+        scheduleSync(syncTick)
     }
 
     /**

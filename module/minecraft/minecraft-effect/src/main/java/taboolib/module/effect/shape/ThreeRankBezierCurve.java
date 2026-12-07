@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -49,6 +48,7 @@ public class ThreeRankBezierCurve extends ParticleObj implements Playable {
         this.p2 = p2;
         this.p3 = p3;
         this.step = step;
+        setOrigin(p0);
         locations = new ArrayList<>();
         resetLocations();
     }
@@ -56,6 +56,9 @@ public class ThreeRankBezierCurve extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step)) {
+            return points;
+        }
 
         for (double t = 0; t < 1; t += step) {
             Vector v1 = p1.clone().subtract(p0).toVector();
@@ -101,21 +104,27 @@ public class ThreeRankBezierCurve extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        if (locations.isEmpty()) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
-            if (currentSample + 1 == locations.size()) {
+            if (currentSample >= locations.size()) {
                 task.cancel();
+                return Unit.INSTANCE;
             }
-            currentSample++;
-
             spawnParticle(locations.get(currentSample));
+            currentSample++;
             return Unit.INSTANCE;
         });
     }
 
     @Override
     public void playNextPoint() {
-        if (currentSample + 1 == locations.size()) {
+        if (locations.isEmpty()) {
+            return;
+        }
+        if (currentSample >= locations.size()) {
             currentSample = 0;
         }
         spawnParticle(locations.get(currentSample));
@@ -177,9 +186,12 @@ public class ThreeRankBezierCurve extends ParticleObj implements Playable {
      */
     public void resetLocations() {
         locations.clear();
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         // 算法
         // 算了我知道很蠢这个算法...
-        for (double t = 0; t < 1; t += 0.05) {
+        for (double t = 0; t < 1; t += step) {
             Vector v1 = p1.clone().subtract(p0).toVector();
             Location t1 = p0.clone().add(v1.multiply(t));
             Vector v2 = p2.clone().subtract(p1).toVector();

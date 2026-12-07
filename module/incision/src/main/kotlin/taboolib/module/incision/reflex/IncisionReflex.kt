@@ -45,7 +45,8 @@ object IncisionReflex {
         try {
             return block()
         } finally {
-            suppressed.set(suppressed.get() - 1)
+            val next = suppressed.get() - 1
+            if (next <= 0) suppressed.remove() else suppressed.set(next)
         }
     }
 

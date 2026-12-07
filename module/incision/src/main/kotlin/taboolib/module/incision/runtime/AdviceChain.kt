@@ -44,27 +44,53 @@ data class AdviceEntry(
  */
 class AdviceChain(val target: MethodCoordinate) {
 
-    private val entries = java.util.concurrent.CopyOnWriteArrayList<AdviceEntry>()
+    @Volatile
+    private var entries: List<AdviceEntry> = emptyList()
 
+    @Synchronized
     fun add(entry: AdviceEntry) {
         // 聚合计划重装会再次同步逻辑/运行时别名；同一 id 必须替换而不是重复执行。
-        entries.removeIf { it.id == entry.id }
-        entries.add(entry)
-        entries.sortByDescending { it.priority }
+        val current = entries
+        val updated = ArrayList<AdviceEntry>(current.size + 1)
+        for (e in current) {
+            if (e.id != entry.id) updated.add(e)
+        }
+        updated.add(entry)
+        updated.sortByDescending { it.priority }
+        entries = java.util.Collections.unmodifiableList(updated)
     }
 
-    fun remove(id: String): Boolean = entries.removeIf { it.id == id }
+    @Synchronized
+    fun remove(id: String): Boolean {
+        val current = entries
+        if (current.none { it.id == id }) return false
+        val updated = ArrayList<AdviceEntry>(current.size)
+        for (e in current) {
+            if (e.id != id) updated.add(e)
+        }
+        entries = if (updated.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(updated)
+        return true
+    }
 
+    @Synchronized
     fun removeByClassLoader(cl: ClassLoader): Int {
+        val current = entries
         var n = 0
-        entries.removeIf { e ->
-            val held = e.classLoader?.get()
-            if (held === cl) { n++; true } else false
+        val kept = ArrayList<AdviceEntry>(current.size)
+        for (e in current) {
+            if (e.classLoader?.get() === cl) {
+                n++
+            } else {
+                kept.add(e)
+            }
+        }
+        if (n > 0) {
+            entries = if (kept.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(kept)
         }
         return n
     }
 
-    fun list(): List<AdviceEntry> = entries.toList()
+    fun list(): List<AdviceEntry> = entries
 
     fun isEmpty(): Boolean = entries.isEmpty()
 }

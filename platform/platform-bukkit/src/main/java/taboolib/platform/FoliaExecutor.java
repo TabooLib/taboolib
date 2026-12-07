@@ -33,15 +33,15 @@ public class FoliaExecutor {
             // 获取 AsyncScheduler
             Method getAsyncSchedulerMethod = Bukkit.class.getDeclaredMethod("getAsyncScheduler");
             getAsyncSchedulerMethod.setAccessible(true);
-            ASYNC_SCHEDULER = (AsyncScheduler) getAsyncSchedulerMethod.invoke(Bukkit.getServer());
+            ASYNC_SCHEDULER = (AsyncScheduler) getAsyncSchedulerMethod.invoke(null);
             // 获取 RegionScheduler
             Method getRegionSchedulerMethod = Bukkit.class.getDeclaredMethod("getRegionScheduler");
             getRegionSchedulerMethod.setAccessible(true);
-            REGION_SCHEDULER = (RegionScheduler) getRegionSchedulerMethod.invoke(Bukkit.getServer());
+            REGION_SCHEDULER = (RegionScheduler) getRegionSchedulerMethod.invoke(null);
             // 获取 GlobalRegionScheduler
             Method getGlobalRegionSchedulerMethod = Bukkit.class.getDeclaredMethod("getGlobalRegionScheduler");
             getGlobalRegionSchedulerMethod.setAccessible(true);
-            GLOBAL_REGION_SCHEDULER = (GlobalRegionScheduler) getGlobalRegionSchedulerMethod.invoke(Bukkit.getServer());
+            GLOBAL_REGION_SCHEDULER = (GlobalRegionScheduler) getGlobalRegionSchedulerMethod.invoke(null);
             // 获取 EntityScheduler
             Method getEntitySchedulerMethod = Entity.class.getDeclaredMethod("getScheduler");
             getEntitySchedulerMethod.setAccessible(true);

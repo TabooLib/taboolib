@@ -89,7 +89,11 @@ object InstrumentationBackend : Backend {
                         if (out != null) bytes = out
                     }
                 } finally {
-                    taboolib.module.incision.weaver.Scalpel.currentTransformLoader.set(prev)
+                    if (prev == null) {
+                        taboolib.module.incision.weaver.Scalpel.currentTransformLoader.remove()
+                    } else {
+                        taboolib.module.incision.weaver.Scalpel.currentTransformLoader.set(prev)
+                    }
                 }
                 return if (bytes === classfileBuffer) null else bytes
             }

@@ -2,15 +2,25 @@ package taboolib.platform.type
 
 import net.afyer.afybroker.core.message.SendPlayerMessageMessage
 import net.afyer.afybroker.core.message.SendPlayerTitleMessage
+import net.afyer.afybroker.server.event.PlayerProxyLogoutEvent
 import net.afyer.afybroker.server.proxy.BrokerPlayer
+import taboolib.common.TabooLib
+import taboolib.common.platform.KernelScoped
+import taboolib.common.platform.Platform
+import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.ProxyGameMode
 import taboolib.common.platform.ProxyPlayer
-import taboolib.common.platform.function.onlinePlayers
+import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.Location
 import taboolib.common.util.Vector
+import taboolib.platform.AfyBrokerRuntime
 import java.net.InetSocketAddress
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * TabooLib
@@ -253,7 +263,7 @@ class AfyBrokerPlayer(val player: BrokerPlayer) : ProxyPlayer {
         get() = error("Unsupported")
 
     override fun isOnline(): Boolean {
-        return onlinePlayers().any { it.name == name }
+        return AfyBrokerRuntime.brokerServer(TabooLib.activeContextOrNull()).playerManager.getPlayer(player.uniqueId) != null
     }
 
     override fun kick(message: String?) {
@@ -308,7 +318,7 @@ class AfyBrokerPlayer(val player: BrokerPlayer) : ProxyPlayer {
     }
 
     override fun sendParticle(particle: String, location: Location, offset: Vector, count: Int, speed: Double, data: Any?) {
-        TODO("Not yet implemented")
+        error("Unsupported")
     }
 
     override fun performCommand(command: String): Boolean {
@@ -328,6 +338,52 @@ class AfyBrokerPlayer(val player: BrokerPlayer) : ProxyPlayer {
     }
 
     override fun onQuit(callback: Runnable) {
-        error("Unsupported")
+        val id = player.uniqueId
+        val ownerCtx = ScopedContext.currentOrNull()
+        val entry = QuitEntry(ownerCtx, callback)
+        val set = quitCallbacks.computeIfAbsent(id) { CopyOnWriteArraySet() }
+        set += entry
+        ownerCtx?.addCloseable(AutoCloseable {
+            set.remove(entry)
+            if (set.isEmpty()) {
+                quitCallbacks.remove(id, set)
+            }
+        })
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        return other is AfyBrokerPlayer && player.uniqueId == other.player.uniqueId
+    }
+
+    override fun hashCode(): Int {
+        return player.uniqueId.hashCode()
+    }
+
+    private class QuitEntry(
+        val ownerCtx: PluginContext?,
+        val callback: Runnable,
+    )
+
+    @PlatformSide(Platform.AFYBROKER)
+    companion object {
+
+        private val quitCallbacks = ConcurrentHashMap<UUID, CopyOnWriteArraySet<QuitEntry>>()
+
+        @KernelScoped
+        @SubscribeEvent
+        internal fun onQuit(e: PlayerProxyLogoutEvent) {
+            val entries = quitCallbacks.remove(e.player.uniqueId) ?: return
+            for (entry in entries) {
+                val ctx = entry.ownerCtx
+                if (ctx == null) {
+                    entry.callback.run()
+                } else if (!ctx.isClosed) {
+                    ScopedContext.runWith(ctx) {
+                        entry.callback.run()
+                    }
+                }
+            }
+        }
     }
 }

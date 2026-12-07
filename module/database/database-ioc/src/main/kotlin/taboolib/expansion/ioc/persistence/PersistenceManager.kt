@@ -1,10 +1,11 @@
 package taboolib.expansion.ioc.persistence
 
-import taboolib.common.platform.function.warning
+import taboolib.common.TabooLib
+import taboolib.common.runtime.ContextKey
 import taboolib.expansion.DataMapper
-import taboolib.expansion.mapper.DataMapperImpl
 import taboolib.expansion.PersistentContainer
 import taboolib.expansion.db
+import taboolib.expansion.mapper.DataMapperImpl
 import taboolib.expansion.persistentContainer
 import java.util.concurrent.ConcurrentHashMap
 
@@ -15,33 +16,52 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object PersistenceManager {
 
+    private class State {
+        val dataClasses: MutableSet<Class<*>> = ConcurrentHashMap.newKeySet()
+        var container: PersistentContainer? = null
+        val mappers = ConcurrentHashMap<Class<*>, DataMapper<*>>()
+    }
+
+    private val STATE_KEY = ContextKey.of<State>("IoC.PersistenceManager.state")
+
+    private fun currentState(): State {
+        return TabooLib.activeContext().getOrPut(STATE_KEY) { State() }
+    }
+
     /** 待注册的数据类 */
-    val dataClasses = mutableListOf<Class<*>>()
+    val dataClasses: MutableSet<Class<*>>
+        get() = currentState().dataClasses
 
     /** 共享容器实例 */
-    var container: PersistentContainer? = null
-        private set
+    var container: PersistentContainer?
+        get() = currentState().container
+        private set(value) { currentState().container = value }
 
     /** 类型 → Mapper 映射 */
-    val mappers = ConcurrentHashMap<Class<*>, DataMapper<*>>()
+    val mappers: ConcurrentHashMap<Class<*>, DataMapper<*>>
+        get() = currentState().mappers
 
     /**
-     * 初始化持久化层。
+     * 初始化持久化层（失败时快速失败抛出异常，并清理已创建容器）。
      */
     fun initialize() {
-        if (dataClasses.isEmpty()) return
+        val state = currentState()
+        if (state.dataClasses.isEmpty()) return
+        val created = persistentContainer(db()) {
+            for (clazz in state.dataClasses) {
+                new(clazz)
+            }
+        }
         try {
-            container = persistentContainer(db()) {
-                for (clazz in dataClasses) {
-                    new(clazz)
-                }
+            state.container = created
+            for (clazz in state.dataClasses) {
+                state.mappers[clazz] = DataMapperImpl(clazz, created, null)
             }
-            // 为每个数据类创建 DataMapper
-            for (clazz in dataClasses) {
-                mappers[clazz] = DataMapperImpl(clazz, container!!, null)
-            }
-        } catch (e: Exception) {
-            warning("[IoC] 持久化层初始化失败: ${e.message}")
+        } catch (t: Throwable) {
+            state.mappers.clear()
+            state.container = null
+            runCatching { created.close() }
+            throw t
         }
     }
 
@@ -57,9 +77,11 @@ object PersistenceManager {
      * 关闭持久化层。
      */
     fun shutdown() {
-        container?.close()
-        container = null
-        mappers.clear()
-        dataClasses.clear()
+        val ctx = TabooLib.activeContextOrNull() ?: return
+        val state = ctx.get(STATE_KEY) ?: return
+        runCatching { state.container?.close() }
+        state.container = null
+        state.mappers.clear()
+        state.dataClasses.clear()
     }
 }

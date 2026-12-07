@@ -1,6 +1,8 @@
 package taboolib.module.configuration
 
 import com.electronwill.nightconfig.core.conversion.Converter
+import taboolib.common.TabooLib
+import taboolib.common.runtime.ContextKey
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 
@@ -11,12 +13,26 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object ConverterRegistry {
 
-    private val converters = ConcurrentHashMap<Class<*>, Converter<*, *>>()
+    private val defaultConverters = ConcurrentHashMap<Class<*>, Converter<*, *>>()
+    private val fallbackConverters = ConcurrentHashMap<Class<*>, Converter<*, *>>()
+    private val CONVERTERS_KEY = ContextKey.of<ConcurrentHashMap<Class<*>, Converter<*, *>>>("ConverterRegistry.converters")
 
     init {
         // 注册默认的转换器
-        register(Map::class.java, MapConverter())
-        register(UUID::class.java, UUIDConverter())
+        defaultConverters[Map::class.java] = MapConverter()
+        defaultConverters[UUID::class.java] = UUIDConverter()
+    }
+
+    private fun scopedConverters(createIfMissing: Boolean): ConcurrentHashMap<Class<*>, Converter<*, *>>? {
+        val ctx = TabooLib.activeContextOrNull() ?: return fallbackConverters
+        if (!createIfMissing) {
+            return ctx.get(CONVERTERS_KEY)
+        }
+        return ctx.getOrPut(CONVERTERS_KEY) {
+            ConcurrentHashMap<Class<*>, Converter<*, *>>().also { map ->
+                ctx.addCloseable(AutoCloseable { map.clear() })
+            }
+        }
     }
 
     /**
@@ -26,7 +42,7 @@ object ConverterRegistry {
      * @param converter 转换器实例
      */
     fun <T> register(type: Class<T>, converter: Converter<T, *>) {
-        converters[type] = converter
+        scopedConverters(createIfMissing = true)!![type] = converter
     }
 
     /**
@@ -37,10 +53,18 @@ object ConverterRegistry {
      */
     @Suppress("UNCHECKED_CAST")
     fun <T> getConverter(type: Class<*>): Converter<T, Any>? {
+        scopedConverters(createIfMissing = false)?.let { scoped ->
+            findInMap<T>(scoped, type)?.let { return it }
+        }
+        return findInMap(defaultConverters, type)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> findInMap(map: Map<Class<*>, Converter<*, *>>, type: Class<*>): Converter<T, Any>? {
         // 精确匹配
-        converters[type]?.let { return it as Converter<T, Any> }
+        map[type]?.let { return it as Converter<T, Any> }
         // 检查是否是接口或父类匹配
-        for ((registeredType, converter) in converters) {
+        for ((registeredType, converter) in map) {
             if (registeredType.isAssignableFrom(type)) {
                 return converter as Converter<T, Any>
             }
@@ -58,4 +82,3 @@ object ConverterRegistry {
         return getConverter<Any>(type) != null
     }
 }
-

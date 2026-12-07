@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -20,7 +19,7 @@ import java.util.List;
 public class Astroid extends ParticleObj implements Playable {
 
     private double radius;
-    private double step;
+    private double step = 1D;
 
     private double currentT = 0D;
 
@@ -64,6 +63,9 @@ public class Astroid extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step)) {
+            return points;
+        }
         for (double t = 0.0D; t < 360.0D; t += step) {
             double radians = Math.toRadians(t);
             // 计算公式
@@ -86,7 +88,10 @@ public class Astroid extends ParticleObj implements Playable {
 
     @Override
     public void show() {
-        for (double t = 0.0D; t < 360.0D; t++) {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
+        for (double t = 0.0D; t < 360.0D; t += step) {
             double radians = Math.toRadians(t);
             // 计算公式
             double x = Math.pow(this.radius * Math.cos(radians), 3.0D);
@@ -97,7 +102,7 @@ public class Astroid extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
             // 重置
             if (currentT > 360D) {

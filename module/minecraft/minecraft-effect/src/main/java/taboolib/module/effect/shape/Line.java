@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -67,13 +66,20 @@ public class Line extends ParticleObj implements Playable {
         this.start = start;
         this.end = end;
         this.step = step;
+        setOrigin(start);
         setPeriod(period);
         resetVector();
     }
 
     public static void buildLine(Location locA, Location locB, double step, ParticleSpawner spawner) {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         Vector vectorAB = locB.clone().subtract(locA).toVector();
         double vectorLength = vectorAB.length();
+        if (vectorLength <= 0 || !Double.isFinite(vectorLength)) {
+            return;
+        }
         vectorAB.normalize();
         for (double i = 0; i < vectorLength; i += step) {
             spawner.spawn(locA.clone().add(vectorAB.clone().multiply(i)));
@@ -83,15 +89,27 @@ public class Line extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || length <= 0 || !Double.isFinite(length)) {
+            return points;
+        }
         for (double i = 0; i < length; i += step) {
             Vector vectorTemp = vector.clone().multiply(i);
-            points.add(start.clone().add(vectorTemp));
+            Location showLocation = start.clone().add(vectorTemp);
+            if (hasMatrix()) {
+                Vector v = new Vector(showLocation.getX() - getOrigin().getX(), showLocation.getY() - getOrigin().getY(), showLocation.getZ() - getOrigin().getZ());
+                showLocation = getOrigin().clone().add(getMatrix().applyVector(v));
+            }
+            showLocation.add(getIncrementX(), getIncrementY(), getIncrementZ());
+            points.add(showLocation);
         }
         return points;
     }
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step) || length <= 0 || !Double.isFinite(length)) {
+            return;
+        }
         for (double i = 0; i < length; i += step) {
             Vector vectorTemp = vector.clone().multiply(i);
             spawnParticle(start.clone().add(vectorTemp));
@@ -100,7 +118,10 @@ public class Line extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        if (step <= 0 || !Double.isFinite(step) || length <= 0 || !Double.isFinite(length)) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
             if (currentStep > length) {
                 task.cancel();
@@ -115,6 +136,9 @@ public class Line extends ParticleObj implements Playable {
 
     @Override
     public void playNextPoint() {
+        if (step <= 0 || !Double.isFinite(step) || length <= 0 || !Double.isFinite(length)) {
+            return;
+        }
         currentStep += step;
         Vector vectorTemp = vector.clone().multiply(currentStep);
         spawnParticle(start.clone().add(vectorTemp));
@@ -193,6 +217,10 @@ public class Line extends ParticleObj implements Playable {
     public void resetVector() {
         vector = end.clone().subtract(start).toVector();
         length = vector.length();
-        vector.normalize();
+        if (length > 0 && Double.isFinite(length)) {
+            vector.normalize();
+        } else {
+            vector = new Vector(0, 0, 0);
+        }
     }
 }

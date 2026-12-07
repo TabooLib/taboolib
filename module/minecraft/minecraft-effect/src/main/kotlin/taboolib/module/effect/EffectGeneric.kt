@@ -20,7 +20,7 @@ fun createLotus(
 ): Lotus {
     return Lotus(origin, period, object : ParticleSpawner {
         override fun spawn(location: Location) {
-            spawner(origin)
+            spawner(location)
         }
     }).also {
         it.period = period

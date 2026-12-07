@@ -1,6 +1,5 @@
 package taboolib.module.nms
 
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.function.Consumer
 import java.util.function.IntFunction
 
@@ -13,7 +12,7 @@ import java.util.function.IntFunction
  */
 class ItemTagList : ItemTagData, MutableList<ItemTagData> {
 
-    private val value = CopyOnWriteArrayList<ItemTagData>()
+    private val value = ArrayList<ItemTagData>()
 
     constructor() : super(ItemTagType.LIST, 0) {
         this.data = this
@@ -21,7 +20,7 @@ class ItemTagList : ItemTagData, MutableList<ItemTagData> {
 
     constructor(list: List<ItemTagData>) : super(ItemTagType.LIST, 0) {
         this.data = this
-        this.value += list
+        this.value.addAll(list)
     }
 
     override fun asList(): ItemTagList {

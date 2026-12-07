@@ -6,6 +6,7 @@ import org.objectweb.asm.commons.ClassRemapper
 import taboolib.common.BinaryCache
 import taboolib.common.BinaryCache.getCacheFile
 import taboolib.common.TabooLib
+import taboolib.common.runtime.PluginContext
 import taboolib.common.io.digest
 import taboolib.common.io.newFile
 import taboolib.common.io.taboolibPath
@@ -36,13 +37,29 @@ import taboolib.module.nms.remap.RemapTranslationUnobfuscated
  * @author sky
  * @since 2021/6/18 1:49 上午
  */
-class AsmClassTranslation(val source: String) {
+class AsmClassTranslation @JvmOverloads constructor(
+    val source: String,
+    private val targetClassLoader: ClassLoader? = null,
+    private val original: Boolean = false,
+) {
+
+    @JvmOverloads
+    fun createNewClass(defineLoader: ClassLoader? = null): Class<*> = createNewClass(defineLoader, TabooLib.activeContextOrNull())
 
     @Synchronized
-    fun createNewClass(): Class<*> {
-        var inputStream = AsmClassTranslation::class.java.classLoader.getResourceAsStream(source.replace('.', '/') + ".class")
+    internal fun createNewClass(defineLoader: ClassLoader?, activeCtx: PluginContext?): Class<*> {
+        val resourcePath = source.replace('.', '/') + ".class"
+        val activeLoader = activeCtx?.pluginClassLoader
+        var loadedFromPlugin = false
+        var inputStream = targetClassLoader?.getResourceAsStream(resourcePath)?.also { loadedFromPlugin = true }
+        if (inputStream == null && activeLoader != null && activeLoader !== targetClassLoader) {
+            inputStream = activeLoader.getResourceAsStream(resourcePath)?.also { loadedFromPlugin = true }
+        }
         if (inputStream == null) {
-            inputStream = TabooLib::class.java.classLoader.getResourceAsStream(source.replace('.', '/') + ".class")
+            inputStream = AsmClassTranslation::class.java.classLoader.getResourceAsStream(resourcePath)
+        }
+        if (inputStream == null) {
+            inputStream = TabooLib::class.java.classLoader.getResourceAsStream(resourcePath)
         }
         if (inputStream == null) {
             error(
@@ -52,25 +69,39 @@ class AsmClassTranslation(val source: String) {
                 """.t()
             )
         }
-        val bytes = inputStream.readBytes()
+        val bytes = inputStream.use { it.readBytes() }
         val srcVersion = bytes.digest()
+        // 轻插件 JAR 不经过 Paper 插件重映射器，必须按原始字节码走完整转译
+        val useOriginal = original || source.startsWith(taboolibPath) || (activeCtx?.isChild == true && loadedFromPlugin)
+        val effectiveDefineLoader: ClassLoader? = when {
+            defineLoader != null -> defineLoader
+            loadedFromPlugin && activeCtx != null && !source.startsWith(taboolibPath) -> AsmClassLoader.forContext(activeCtx)
+            else -> null
+        }
+        fun define(bytecode: ByteArray): Class<*> {
+            return if (effectiveDefineLoader is AsmClassLoader.Scoped) {
+                effectiveDefineLoader.createNewClass(source, bytecode)
+            } else {
+                AsmClassLoader.createNewClass(source, bytecode)
+            }
+        }
         // 将源代码版本与环境信息组合，生成复合缓存键
-        val targetEnvironmentInfo = getTargetEnvironmentInfo()
+        val targetEnvironmentInfo = getTargetEnvironmentInfo(useOriginal)
         val combinedVersion = (srcVersion + targetEnvironmentInfo).digest()
         // 若存在缓存则直接读取
-        val (cacheClass, cost) = execution { BinaryCache.read("remap/$source", combinedVersion) { AsmClassLoader.createNewClass(source, it) } }
+        val (cacheClass, cost) = execution { BinaryCache.read("remap/$source", combinedVersion) { define(it) } }
         if (cacheClass != null) {
             debug("[AsmClassTranslation] 从缓存中加载 $source，用时 $cost 毫秒。")
             return cacheClass
         }
         // 转译
         val (newClass, cost2) = execution {
-            val newBytes = translate(bytes)
+            val newBytes = translate(bytes, useOriginal)
             // 缓存
             BinaryCache.save("remap/$source", combinedVersion) { newBytes }
             // 保存字节码用于调试
             newFile(getCacheFile().resolve("binary/remap/${source}.class")).writeBytes(newBytes)
-            AsmClassLoader.createNewClass(source, newBytes)
+            define(newBytes)
         }
         debug("[AsmClassTranslation] 转译 $source，用时 $cost2 毫秒。")
         return newClass
@@ -110,7 +141,9 @@ class AsmClassTranslation(val source: String) {
      * 获取目标运行环境信息，用于区分不同的服务端环境
      * 当环境发生变化时（如从 Spigot 切换到 Arclight），将强制重新转译
      */
-    private fun getTargetEnvironmentInfo(): String {
+    private fun getTargetEnvironmentInfo(useOriginal: Boolean = false): String {
+        val cached = if (useOriginal) cachedEnvInfoOrig else cachedEnvInfoNorm
+        if (cached != null) return cached
         val mcRunningVersion = MinecraftVersion.runningVersion
         val mcNmsVersion = MinecraftVersion.minecraftVersion
         val isUniversal = MinecraftVersion.isUniversal
@@ -119,10 +152,18 @@ class AsmClassTranslation(val source: String) {
         val isUnobfuscated = MinecraftVersion.isUnobfuscated
         // remap 转换策略变化时递增缓存 ID，避免复用旧策略生成的字节码。
         val remapTranslationCacheId = REMAP_TRANSLATION_CACHE_ID
-        return "mcRunning:$mcRunningVersion-nms:$mcNmsVersion-universal:$isUniversal-universalCB:$isUniversalCB-mojangMapping:$isMojangMapping-unobfuscated:$isUnobfuscated-remapTranslation:$remapTranslationCacheId"
+        val computed = "mcRunning:$mcRunningVersion-nms:$mcNmsVersion-universal:$isUniversal-universalCB:$isUniversalCB-mojangMapping:$isMojangMapping-unobfuscated:$isUnobfuscated-orig:$useOriginal-remapTranslation:$remapTranslationCacheId"
+        if (useOriginal) cachedEnvInfoOrig = computed else cachedEnvInfoNorm = computed
+        return computed
     }
 
     companion object {
+
+        @Volatile
+        private var cachedEnvInfoOrig: String? = null
+
+        @Volatile
+        private var cachedEnvInfoNorm: String? = null
 
         /**
          * NMS remap 转换策略缓存 ID。

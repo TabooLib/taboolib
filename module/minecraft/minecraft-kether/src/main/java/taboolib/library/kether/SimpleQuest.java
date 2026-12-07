@@ -44,7 +44,7 @@ public class SimpleQuest implements Quest {
         if (action.has(ActionProperties.BLOCK)) {
             String s = action.get(ActionProperties.BLOCK);
             Block block = map.get(s);
-            if (block.getActions().contains(action)) {
+            if (block != null && block.getActions().contains(action)) {
                 return Optional.of(block);
             } else {
                 return Optional.empty();

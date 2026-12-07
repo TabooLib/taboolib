@@ -24,7 +24,7 @@ public class Polygon extends ParticleObj {
     private int side;
     private double step;
 
-    private double radius;
+    private double radius = 1D;
 
     /**
      * 构造一个正多边形
@@ -71,6 +71,9 @@ public class Polygon extends ParticleObj {
      * @return {@link Polygon}
      */
     public Polygon setSide(int side) {
+        if (side <= 2) {
+            throw new IllegalArgumentException("side <= 2");
+        }
         this.side = side;
         resetLocations();
         return this;
@@ -121,12 +124,15 @@ public class Polygon extends ParticleObj {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return points;
+        }
         List<Location> temp = new ArrayList<>();
 
         for (double angle = 0; angle <= 360; angle += 360D / side) {
             double radians = Math.toRadians(angle);
-            double x = Math.cos(radians);
-            double z = Math.sin(radians);
+            double x = Math.cos(radians) * radius;
+            double z = Math.sin(radians) * radius;
 
             temp.add(getOrigin().clone().add(x, 0, z));
         }
@@ -134,18 +140,22 @@ public class Polygon extends ParticleObj {
             if (i + 1 == temp.size()) {
                 Vector vectorAB = temp.get(i).clone().subtract(temp.get(0)).toVector();
                 double vectorLength = vectorAB.length();
-                vectorAB.normalize();
-                for (double j = 0; j < vectorLength; j += step) {
-                    points.add(temp.get(0).clone().add(vectorAB.clone().multiply(j)));
+                if (vectorLength > 0) {
+                    vectorAB.normalize();
+                    for (double j = 0; j < vectorLength; j += step) {
+                        points.add(temp.get(0).clone().add(vectorAB.clone().multiply(j)));
+                    }
                 }
                 break;
             }
 
             Vector vectorAB = temp.get(i + 1).clone().subtract(temp.get(i)).toVector();
             double vectorLength = vectorAB.length();
-            vectorAB.normalize();
-            for (double j = 0; j < vectorLength; j += step) {
-                points.add(temp.get(i).clone().add(vectorAB.clone().multiply(j)));
+            if (vectorLength > 0) {
+                vectorAB.normalize();
+                for (double j = 0; j < vectorLength; j += step) {
+                    points.add(temp.get(i).clone().add(vectorAB.clone().multiply(j)));
+                }
             }
         }
         // 做一个对 Matrix 和 Increment 的兼容
@@ -198,8 +208,14 @@ public class Polygon extends ParticleObj {
      * @param step 步长
      */
     private void buildLine(Location locA, Location locB, double step) {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         Vector vectorAB = locB.clone().subtract(locA).toVector();
         double vectorLength = vectorAB.length();
+        if (vectorLength <= 0 || !Double.isFinite(vectorLength)) {
+            return;
+        }
         vectorAB.normalize();
         for (double i = 0; i < vectorLength; i += step) {
             spawnParticle(locA.clone().add(vectorAB.clone().multiply(i)));

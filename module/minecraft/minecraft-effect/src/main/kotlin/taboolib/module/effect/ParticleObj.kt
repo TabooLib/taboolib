@@ -1,9 +1,15 @@
 package taboolib.module.effect
 
+import taboolib.common.TabooLib
 import taboolib.common.platform.function.submit
 import taboolib.common.platform.service.PlatformExecutor.PlatformTask
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.Location
 import taboolib.module.effect.math.Matrix
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 表示一个特效对象
@@ -12,14 +18,18 @@ import taboolib.module.effect.math.Matrix
  */
 abstract class ParticleObj(var spawner: ParticleSpawner) {
 
+    protected val ownerCtx: PluginContext? = TabooLib.activeContextOrNull()
+
     open lateinit var origin: Location
     open var period = 0L
 
     var showType = ShowType.NONE
 
+    @Volatile
     private var running = false
     private var matrix: Matrix? = null
     private var task: PlatformTask? = null
+    private val activeTasks: MutableSet<PlatformTask> = ConcurrentHashMap.newKeySet()
 
     private var incrementX = 0.0
     private var incrementY = 0.0
@@ -104,10 +114,66 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
 
     abstract fun calculateLocations(): List<Location>
 
+    protected fun submitTask(
+        now: Boolean = false,
+        async: Boolean = false,
+        delay: Long = 0L,
+        period: Long = 0L,
+        block: PlatformTask.() -> Unit,
+    ): PlatformTask {
+        val ctx = ownerCtx ?: TabooLib.activeContextOrNull()
+        val taskRef = AtomicReference<PlatformTask?>()
+        val completed = AtomicBoolean(false)
+        val trackedBlock: PlatformTask.() -> Unit = {
+            val delegate = this
+            val proxy = object : PlatformTask {
+                override fun cancel() {
+                    completed.set(true)
+                    taskRef.get()?.let { activeTasks.remove(it) }
+                    delegate.cancel()
+                }
+            }
+            try {
+                block(proxy)
+            } finally {
+                if (period <= 0L) {
+                    completed.set(true)
+                    taskRef.get()?.let { activeTasks.remove(it) }
+                }
+            }
+        }
+        val wrapped: PlatformTask.() -> Unit = if (ctx != null) {
+            {
+                if (ctx.isClosed) {
+                    completed.set(true)
+                    taskRef.get()?.let { activeTasks.remove(it) }
+                    cancel()
+                } else {
+                    ScopedContext.runWith(ctx) { trackedBlock() }
+                }
+            }
+        } else {
+            trackedBlock
+        }
+        val submitted = if (ctx != null) {
+            submit(now = now, async = async, delay = delay, period = period, ctx = ctx, executor = wrapped)
+        } else {
+            submit(now = now, async = async, delay = delay, period = period, executor = wrapped)
+        }
+        taskRef.set(submitted)
+        if (!now && !completed.get() && ctx?.isClosed != true) {
+            activeTasks.add(submitted)
+            if (completed.get()) {
+                activeTasks.remove(submitted)
+            }
+        }
+        return submitted
+    }
+
     open fun alwaysShow() {
         fun start() {
             running = true
-            task = submit(period = period) {
+            task = submitTask(period = period) {
                 if (running) {
                     show()
                 }
@@ -118,7 +184,7 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
         if (running) {
             turnOffTask()
             // 此处的延迟 2tick 是为了防止turnOffTask还没把特效给关闭时的缓冲
-            submit(delay = 2) {
+            submitTask(delay = 2) {
                 start()
             }
         } else {
@@ -129,7 +195,7 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
     open fun alwaysShowAsync() {
         fun start() {
             running = true
-            task = submit(period = period, async = true) {
+            task = submitTask(period = period, async = true) {
                 if (running) {
                     show()
                 }
@@ -140,7 +206,7 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
         if (running) {
             turnOffTask()
             // 此处的延迟 2tick 是为了防止turnOffTask还没把特效给关闭时的缓冲
-            submit(delay = 2) {
+            submitTask(delay = 2) {
                 start()
             }
         } else {
@@ -149,18 +215,11 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
     }
 
     open fun alwaysPlay() {
-        if (this !is Playable) {
-            try {
-                throw NoSuchMethodException("The effect object is unplayable")
-            } catch (e: NoSuchMethodException) {
-                e.printStackTrace()
-            }
-        }
-        val playable = this as Playable
+        val playable = this as? Playable ?: error("The effect object is unplayable")
 
         fun start() {
             running = true
-            task = submit(period = period) {
+            task = submitTask(period = period) {
                 if (running) {
                     playable.playNextPoint()
                 }
@@ -171,7 +230,7 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
         if (running) {
             turnOffTask()
             // 此处的延迟 2tick 是为了防止turnOffTask还没把特效给关闭时的缓冲
-            submit(delay = 2) {
+            submitTask(delay = 2) {
                 start()
             }
         } else {
@@ -180,18 +239,11 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
     }
 
     open fun alwaysPlayAsync() {
-        if (this !is Playable) {
-            try {
-                throw NoSuchMethodException("The effect object is unplayable")
-            } catch (e: NoSuchMethodException) {
-                e.printStackTrace()
-            }
-        }
-        val playable = this as Playable
+        val playable = this as? Playable ?: error("The effect object is unplayable")
 
         fun start() {
             running = true
-            task = submit(period = period, async = true) {
+            task = submitTask(period = period, async = true) {
                 if (running) {
                     playable.playNextPoint()
                 }
@@ -202,7 +254,7 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
         if (running) {
             turnOffTask()
             // 此处的延迟 2tick 是为了防止turnOffTask还没把特效给关闭时的缓冲
-            submit(delay = 2) {
+            submitTask(delay = 2) {
                 start()
             }
         } else {
@@ -211,12 +263,13 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
     }
 
     open fun turnOffTask() {
-        if (task != null) {
-            running = false
-            task!!.cancel()
-            task = null
-            showType = ShowType.NONE
-        }
+        running = false
+        task?.let { runCatching { it.cancel() } }
+        task = null
+        val snapshot = activeTasks.toList()
+        activeTasks.clear()
+        snapshot.forEach { runCatching { it.cancel() } }
+        showType = ShowType.NONE
     }
 
     /**
@@ -224,11 +277,12 @@ abstract class ParticleObj(var spawner: ParticleSpawner) {
      * @param location 坐标
      */
     fun spawnParticle(location: Location) {
-        var showLocation = location
-        if (hasMatrix()) {
+        val showLocation = if (hasMatrix()) {
             val vector = location.clone().subtract(origin).toVector()
             val changed = matrix!!.applyVector(vector)
-            showLocation = origin.clone().add(changed)
+            origin.clone().add(changed)
+        } else {
+            location.clone()
         }
 
         // 在这里可以设置一个XYZ的变化量

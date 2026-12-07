@@ -2,14 +2,20 @@ package taboolib.module.database
 
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
-import taboolib.common.Inject
+import taboolib.common.TabooLib
 import taboolib.common.env.RuntimeDependencies
 import taboolib.common.env.RuntimeDependency
-import taboolib.module.configuration.Config
+import taboolib.common.io.newFile
+import taboolib.common.platform.function.getDataFolder
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.module.configuration.ConfigLoader
 import taboolib.module.configuration.Configuration
+import taboolib.module.configuration.Type
+import java.io.File
+import java.nio.charset.StandardCharsets
 import javax.sql.DataSource
 
-@Inject
 @RuntimeDependencies(
     RuntimeDependency(
         "!org.slf4j:slf4j-api:2.0.8",
@@ -31,14 +37,81 @@ import javax.sql.DataSource
 )
 object Database {
 
-    @Config("datasource.yml")
-    lateinit var settingsFile: Configuration
+    private val SETTINGS_KEY = ContextKey.of<Configuration>("Database.settingsFile")
+
+    @Volatile
+    private var fallbackSettingsFile: Configuration? = null
+
+    /**
+     * 按需按插件上下文懒加载 datasource.yml，避免未启用数据库的插件目录产生多余配置文件。
+     */
+    var settingsFile: Configuration
+        get() {
+            val ctx = TabooLib.activeContextOrNull()
+            if (ctx != null) {
+                return settingsFileFor(ctx)
+            }
+            return fallbackSettingsFile ?: loadDefaultConfiguration().also { fallbackSettingsFile = it }
+        }
+        set(value) {
+            val ctx = TabooLib.activeContextOrNull()
+            if (ctx != null) {
+                ctx.put(SETTINGS_KEY, value)
+            } else {
+                fallbackSettingsFile = value
+            }
+        }
+
+    fun settingsFileFor(ctx: PluginContext): Configuration {
+        ctx.get(SETTINGS_KEY)?.let { return it }
+        ConfigLoader.filesFor(ctx)["datasource.yml"]?.configuration?.let {
+            ctx.put(SETTINGS_KEY, it)
+            return it
+        }
+        return ctx.getOrPut(SETTINGS_KEY) {
+            loadContextConfiguration(ctx)
+        }
+    }
+
+    private fun loadContextConfiguration(ctx: PluginContext): Configuration {
+        val dataFolder = runCatching { getDataFolder(ctx) }.getOrNull()
+        if (dataFolder != null) {
+            val target = File(dataFolder, "datasource.yml")
+            if (target.isFile && target.length() > 0L) {
+                return Configuration.loadFromFile(target)
+            }
+            val bytes = readBundledDatasourceBytes(ctx)
+            if (bytes != null) {
+                return runCatching {
+                    newFile(target).writeBytes(bytes)
+                    Configuration.loadFromFile(target)
+                }.getOrElse {
+                    Configuration.loadFromString(bytes.toString(StandardCharsets.UTF_8), Type.YAML)
+                }
+            }
+        }
+        return loadDefaultConfiguration()
+    }
+
+    private fun loadDefaultConfiguration(): Configuration {
+        val bytes = readBundledDatasourceBytes(null)
+        return if (bytes != null) {
+            Configuration.loadFromString(bytes.toString(StandardCharsets.UTF_8), Type.YAML)
+        } else {
+            Configuration.empty(Type.YAML)
+        }
+    }
+
+    private fun readBundledDatasourceBytes(ctx: PluginContext?): ByteArray? {
+        ctx?.pluginClassLoader?.getResourceAsStream("datasource.yml")?.use { return it.readBytes() }
+        return Database::class.java.classLoader?.getResourceAsStream("datasource.yml")?.use { it.readBytes() }
+    }
 
     /**
      * 创建一个关闭数据库连接的回调函数
      */
     fun prepareClose(func: Runnable) {
-        Host.callbackClose += func
+        Host.registerCloseCallback(func)
     }
 
     /**
@@ -100,7 +173,9 @@ object Database {
             is HostSQLite -> {
                 jdbcUrl = "${host.connectionUrl}?journal_mode=WAL&busy_timeout=5000&synchronous=NORMAL"
             }
-            else -> error("Unsupported host: $host")
+            else -> {
+                jdbcUrl = host.connectionUrl?.takeIf { it.isNotBlank() } ?: error("Unsupported host: $host")
+            }
         }
         driverClassName = host.driverClass
     }

@@ -1,10 +1,13 @@
 package taboolib.expansion
 
+import taboolib.common.TabooLib
 import taboolib.common.io.newFile
 import taboolib.common.platform.function.getDataFolder
 import taboolib.common.platform.function.pluginId
 import taboolib.library.configuration.ConfigurationSection
+import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  *  创建 Redis 数据管理器
@@ -18,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
  *   database: minecraft
  *   table: elytra
  * Redis:
+ *   enable: false
  *   host: localhost
  *   port: 6379
  *   user: user
@@ -32,34 +36,35 @@ class RedisDatabaseHandler(
     clearFlags: Boolean = false,
     ssl: String? = null,
     dataFile: String = "data.db",
-) {
+) : Closeable {
 
     val database: Database
     private var connector: SingleRedisConnector? = null
     var connection: SingleRedisConnection? = null
+    private val closed = AtomicBoolean(false)
 
     /**
      * 玩家Redis数据容器。
-     *
-     * 该变量用于存储玩家的数据容器。它是一个线程安全的并发哈希映射，
-     * 以玩家的 UUID 为键，对应的 [DataContainer] 为值。
-     * 这允许快速、安全地访问和修改玩家的数据。
      */
     val redisDataContainer = ConcurrentHashMap<String, RedisDataContainer>()
 
     init {
-        table = conf.getConfigurationSection("Database")!!.getString("table", pluginId)!!
-        database = if (conf.getBoolean("enable")) {
-            buildPlayerDatabase(conf, table, flags, clearFlags, ssl)
+        val dbSection = conf.getConfigurationSection("Database") ?: error("Missing 'Database' section")
+        if (table.isBlank()) {
+            table = dbSection.getString("table", pluginId)!!
+        }
+        database = if (dbSection.getBoolean("enable")) {
+            buildPlayerDatabase(dbSection, table, flags, clearFlags, ssl)
         } else {
             buildPlayerDatabase(newFile(getDataFolder(), dataFile), table)
         }
-        val redis = conf.getConfigurationSection("Redis")!!
+        val redis = conf.getConfigurationSection("Redis") ?: error("Missing 'Redis' section")
         if (redis.getBoolean("enable")) {
             connector = AlkaidRedis.create().fromConfig(redis)
             connection?.close()
             connection = connector!!.connect().connection()
         }
+        TabooLib.activeContextOrNull()?.addCloseable(this)
     }
 
     /**
@@ -84,4 +89,13 @@ class RedisDatabaseHandler(
         redisDataContainer.remove(user)
     }
 
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { connection?.close() }
+        runCatching { connector?.close() }
+        runCatching { (database.dataSource as? AutoCloseable)?.close() }
+        connection = null
+        connector = null
+        redisDataContainer.clear()
+    }
 }

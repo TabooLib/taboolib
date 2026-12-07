@@ -275,7 +275,7 @@ class Scalpel(
                 return
             }
             if (BridgeClassLoader.INSTANCE.hasBodies(bodiesName)) return
-            BridgeClassLoader.INSTANCE.defineBodies(bodiesName, bodiesBytes)
+            BridgeClassLoader.INSTANCE.defineBodies(bodiesName, bodiesBytes, targetLoader)
             // 注册能解析目标类的 ClassLoader 为 delegate
             // contextClassLoader 不一定是插件 CL，所以多注册几个来源
             targetLoader?.let {

@@ -17,7 +17,9 @@ package taboolib.expansion
 
 import redis.clients.jedis.JedisPool
 import redis.clients.jedis.JedisPoolConfig
+import taboolib.common.TabooLib
 import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SingleRedisConnector: Closeable {
 
@@ -31,6 +33,7 @@ class SingleRedisConnector: Closeable {
 
     internal var pool: JedisPool? = null
     internal var config = JedisPoolConfig()
+    private val closeableRegistered = AtomicBoolean(false)
 
     /**
      * 连接到 Redis
@@ -39,11 +42,15 @@ class SingleRedisConnector: Closeable {
      */
     fun connect(): SingleRedisConnector {
         config.maxTotal = connect
+        pool?.destroy()
         pool = when {
             auth != null && pass != null -> JedisPool(config, host, port, timeout, auth, pass)
             auth != null -> JedisPool(config, host, port, timeout, auth, null)
             pass != null -> JedisPool(config, host, port, timeout, pass)
             else -> JedisPool(config, host, port, timeout)
+        }
+        if (closeableRegistered.compareAndSet(false, true)) {
+            TabooLib.activeContextOrNull()?.addCloseable(this)
         }
         return this
     }
@@ -53,6 +60,7 @@ class SingleRedisConnector: Closeable {
      */
     override fun close() {
         pool?.destroy()
+        pool = null
     }
 
     /**

@@ -1,0 +1,2 @@
+probe-greeting: '欢迎 {0}，等级 {1}'
+probe-fallback-key: '仅存在于默认语言的值'

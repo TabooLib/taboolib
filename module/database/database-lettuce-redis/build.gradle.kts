@@ -4,15 +4,36 @@ import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 // LettuceGithub： https://github.com/lettuce-io/lettuce-core
 
 dependencies {
-    // 使用 api 传递依赖
-    api("io.lettuce:lettuce-core:7.2.1.RELEASE")
+    compileOnly("io.lettuce:lettuce-core:7.2.1.RELEASE")
     compileOnly("org.apache.commons:commons-pool2:2.12.1")
 
-    compileOnly(project(":common"))
-    compileOnly(project(":common-env"))
-    compileOnly(project(":common-util"))
-    compileOnly(project(":common-platform-api"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-util"))
+    compileOnly(project(":common:common-platform-api"))
     compileOnly(project(":module:basic:basic-configuration"))
+
+    testImplementation("io.lettuce:lettuce-core:7.2.1.RELEASE")
+    testImplementation("org.apache.commons:commons-pool2:2.12.1")
+    testImplementation(rootProject.project(":common:common-core").sourceSets["main"].output)
+    testImplementation(rootProject.project(":common:common-util").sourceSets["main"].output)
+    testImplementation(rootProject.project(":common:common-legacy-api").sourceSets["main"].output)
+    testImplementation(rootProject.project(":common:common-platform-api").sourceSets["main"].output)
+    testImplementation(rootProject.project(":module:basic:basic-configuration").sourceSets["main"].output)
+    testImplementation(rootProject.project(":module:database:database-alkaid-redis").sourceSets["test"].output)
+    testImplementation("org.yaml:snakeyaml:2.6")
+    testImplementation("com.electronwill.night-config:core:3.6.7")
+    testImplementation("com.electronwill.night-config:core-conversion:6.0.0")
+}
+
+tasks.withType<Test> {
+    dependsOn(
+        ":common:common-core:classes",
+        ":common:common-util:classes",
+        ":common:common-legacy-api:classes",
+        ":common:common-platform-api:classes",
+        ":module:basic:basic-configuration:classes",
+        ":module:database:database-alkaid-redis:testClasses",
+    )
 }
 
 tasks {

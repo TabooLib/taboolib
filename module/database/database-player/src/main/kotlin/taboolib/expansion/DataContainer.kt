@@ -1,11 +1,15 @@
 package taboolib.expansion
 
-import taboolib.common.Inject
-import taboolib.common.platform.Schedule
+import taboolib.common.TabooLib
+import taboolib.common.platform.function.submit
 import taboolib.common.platform.function.submitAsync
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 缓存优先容器 Cache-First
@@ -22,6 +26,12 @@ class DataContainer(val user: String, val database: Database) {
 
     /** 存储需要更新的键值对及其更新时间 */
     val updateMap = ConcurrentHashMap<String, Long>()
+
+    private val ownerCtx = TabooLib.activeContextOrNull()
+
+    init {
+        ownerCtx?.let { ensureUpdateTask(it) }
+    }
 
     /**
      * 设置指定键的值并立即保存
@@ -67,7 +77,7 @@ class DataContainer(val user: String, val database: Database) {
      */
     fun setDelayed(key: String, value: Any, delay: Long = 3L, timeUnit: TimeUnit = TimeUnit.SECONDS) {
         source[key] = value.toString()
-        updateMap[key] = System.currentTimeMillis() - timeUnit.toMillis(delay)
+        updateMap[key] = System.currentTimeMillis() + timeUnit.toMillis(delay)
     }
 
     /**
@@ -113,21 +123,32 @@ class DataContainer(val user: String, val database: Database) {
      * @param key 键
      */
     fun save(key: String) {
-        submitAsync { database[user, key] = source[key]!! }
+        val value = source[key] ?: return
+        val ctx = ownerCtx ?: TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            submitAsync(executor = { database[user, key] = value }, ctx = ctx)
+        } else {
+            submitAsync { database[user, key] = value }
+        }
     }
 
     /**
      * 从数据库执行删除指定的键操作
      */
     fun delete(key: String) {
-        submitAsync { database.remove(user, key) }
+        val ctx = ownerCtx ?: taboolib.common.TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            submitAsync(executor = { database.remove(user, key) }, ctx = ctx)
+        } else {
+            submitAsync { database.remove(user, key) }
+        }
     }
 
     /**
      * 检查并更新需要保存的键值对
      */
     fun checkUpdate() {
-        updateMap.filterValues { it < System.currentTimeMillis() }.forEach { (t, _) ->
+        updateMap.filterValues { it <= System.currentTimeMillis() }.forEach { (t, _) ->
             updateMap.remove(t)
             save(t)
         }
@@ -145,15 +166,27 @@ class DataContainer(val user: String, val database: Database) {
     /**
      * 内部伴生对象，用于定期检查更新
      */
-    @Inject
     internal companion object {
 
+        private val TASK_STARTED_KEY = ContextKey.of<AtomicBoolean>("DataContainer.updateTaskStarted")
+
         /**
-         * 定期检查并更新所有 DataContainer 实例
+         * 按需为当前插件上下文启动一次延迟更新检查任务，避免未使用本模块的插件空转调度。
          */
-        @Schedule(period = 20)
-        fun checkUpdate() {
-            playerDataContainer.entries.forEach { it.value.checkUpdate() }
+        internal fun ensureUpdateTask(ctx: PluginContext) {
+            if (ctx.isClosed) return
+            val started = ctx.getOrPut(TASK_STARTED_KEY) { AtomicBoolean(false) }
+            if (started.compareAndSet(false, true)) {
+                submit(period = 20, executor = {
+                    if (ctx.isClosed) {
+                        cancel()
+                        return@submit
+                    }
+                    ScopedContext.runWith(ctx) {
+                        playerDataContainer.entries.forEach { it.value.checkUpdate() }
+                    }
+                }, ctx = ctx)
+            }
         }
     }
 }

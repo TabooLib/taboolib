@@ -4,8 +4,8 @@ import org.tabooproject.reflex.ReflexRemapper
 import taboolib.common.io.isDevelopmentMode
 import taboolib.common.io.newFile
 import taboolib.common.platform.function.getDataFolder
+import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.MinecraftVersion
-import taboolib.platform.bukkit.Exchanges
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -21,26 +21,19 @@ abstract class RemapReflex : ReflexRemapper {
     val isUniversal = MinecraftVersion.isUniversal
     val major = MinecraftVersion.major
 
-    // 缓存信息
-    val fieldRemapCacheMap = Exchanges.getOrPut("reflex_remap_field_cache") { ConcurrentHashMap<String, String>() }
-    val methodRemapCacheMap = Exchanges.getOrPut("reflex_remap_method_cache") { ConcurrentHashMap<String, String>() }
-    val descriptorTypeCacheMap = Exchanges.getOrPut("reflex_remap_descriptor_type_cache") { ConcurrentHashMap<String, List<Class<*>>>() }
+    // 缓存信息（共享内核进程内单例缓存）
+    val fieldRemapCacheMap = sharedFieldRemapCache
+    val methodRemapCacheMap = sharedMethodRemapCache
 
-    // 映射信息
-    val spigotMapping = MinecraftVersion.spigotMapping
-    val paperMapping = MinecraftVersion.paperMapping
-
-    init {
-        if (isDevelopmentMode) {
-            newFile(getDataFolder(), ".dev/remap.txt").delete()
-        }
-    }
+    // 映射信息（惰性初始化，避免插件 LOAD 阶段无条件解析整套 Spigot/Paper 映射表）
+    val spigotMapping by unsafeLazy { MinecraftVersion.spigotMapping }
+    val paperMapping by unsafeLazy { MinecraftVersion.paperMapping }
 
     fun saveField(namespace: String, old: String, new: String) {
         fieldRemapCacheMap[namespace] = new
         // 开发者模式下保存映射信息
         if (isDevelopmentMode) {
-            newFile(getDataFolder(), ".dev/remap.txt").appendText("f\t$namespace\t$old\t$new\n")
+            runCatching { newFile(getDataFolder(), ".dev/remap.txt").appendText("f\t$namespace\t$old\t$new\n") }
         }
     }
 
@@ -48,7 +41,7 @@ abstract class RemapReflex : ReflexRemapper {
         methodRemapCacheMap[namespace] = new
         // 开发者模式下保存映射信息
         if (isDevelopmentMode) {
-            newFile(getDataFolder(), ".dev/remap.txt").appendText("m\t$namespace\t$old\t$new\t$descriptor\n")
+            runCatching { newFile(getDataFolder(), ".dev/remap.txt").appendText("m\t$namespace\t$old\t$new\t$descriptor\n") }
         }
     }
 
@@ -72,5 +65,22 @@ abstract class RemapReflex : ReflexRemapper {
 
     fun translate(key: String): String {
         return MinecraftVersion.paperMapping.classMapSpigotToMojang[key.replace('/', '.')] ?: key
+    }
+
+    companion object {
+
+        private val sharedFieldRemapCache = ConcurrentHashMap<String, String>()
+        private val sharedMethodRemapCache = ConcurrentHashMap<String, String>()
+
+        /**
+         * 1.17+ 仅混淆 `net.minecraft.*`（及极少数 `com.mojang.*`）类，非 NMS 类直接快返，
+         * 避免对 `PluginCommand`、`CraftServer` 等普通类使用 Reflex 时提前触发整套 Paper/Spigot 映射解析。
+         */
+        internal fun isRemappableClass(name: String): Boolean {
+            return name.startsWith("net.minecraft.")
+                || name.startsWith("net/minecraft/")
+                || name.startsWith("com.mojang.")
+                || name.startsWith("com/mojang/")
+        }
     }
 }

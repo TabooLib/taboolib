@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -47,6 +46,9 @@ public class Ray extends ParticleObj implements Playable {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step) || maxLength <= 0 || !Double.isFinite(maxLength)) {
+            return;
+        }
         for (double i = 0; i < maxLength; i += step) {
             Vector vectorTemp = direction.clone().multiply(i);
             Location spawnLocation = getOrigin().clone().add(vectorTemp);
@@ -59,6 +61,9 @@ public class Ray extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || maxLength <= 0 || !Double.isFinite(maxLength)) {
+            return points;
+        }
 
         for (double i = 0; i < maxLength; i += step) {
             Vector vectorTemp = direction.clone().multiply(i);
@@ -84,10 +89,14 @@ public class Ray extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false , false , 0 , getPeriod() ,  platformTask -> {
+        if (step <= 0 || !Double.isFinite(step) || maxLength <= 0 || !Double.isFinite(maxLength)) {
+            return;
+        }
+        submitTask(false , false , 0 , getPeriod() ,  platformTask -> {
             // 进行关闭
             if (currentStep > maxLength) {
                 platformTask.cancel();
+                return Unit.INSTANCE;
             }
             currentStep += step;
             Vector vectorTemp = direction.clone().multiply(currentStep);

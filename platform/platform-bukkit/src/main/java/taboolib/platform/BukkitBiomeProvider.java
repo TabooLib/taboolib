@@ -5,7 +5,7 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * TabooLib
- * taboolib.platform.BukkitWorldGenerator
+ * taboolib.platform.BukkitBiomeProvider
  *
  * @author 坏黑
  * @since 2024/1/26 16:23

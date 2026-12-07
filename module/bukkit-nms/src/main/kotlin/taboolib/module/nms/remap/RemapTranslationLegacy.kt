@@ -39,9 +39,16 @@ open class RemapTranslationLegacy(
             // 这里肯定是非 Universal CraftBukkit 环境
             // 先尝试当作 Mojang Deobf 转为 Mojang obf，否则当作 Spigot Deobf 转为 Mojang obf
             // 这里有个好处是：Spigot 方法和字段的映射在 1.18+ 才提供，但是 Mojang Deobf 从 1.17 开始就提供了，可以直接使用
-            var mojangName = MinecraftVersion.paperMapping.fields.find { it.translateName == name && it.path in findPath }?.mojangName
+            var mojangName: String? = null
+            for (path in findPath) {
+                mojangName = MinecraftVersion.paperMapping.findFieldMojang(path, name)
+                if (mojangName != null) break
+            }
             if (mojangName == null) {
-                mojangName = MinecraftVersion.spigotMapping.fields.find { it.translateName == name && it.path in findPath }?.mojangName
+                for (path in findPath) {
+                    mojangName = MinecraftVersion.spigotMapping.findFieldMojang(path, name)
+                    if (mojangName != null) break
+                }
             }
             return mojangName ?: name
         }
@@ -67,16 +74,21 @@ open class RemapTranslationLegacy(
             // 这里肯定是非 Universal CraftBukkit 环境
             // 先尝试当作 Mojang Deobf 转为 Mojang obf，否则当作 Spigot Deobf 转为 Mojang obf
             // 这里有个好处是：Spigot 方法和字段的映射在 1.18+ 才提供，但是 Mojang Deobf 从 1.17 开始就提供了，可以直接使用
-            var mojangName = MinecraftVersion.paperMapping.methods.find {
-                // 根据复杂程度依次对比
-                it.translateName == name && it.path in findPath && runCatching { RemapHelper.checkParameterType(desc, it.descriptor) }.getOrDefault(false)
-            }?.mojangName
+            var mojangName: String? = null
+            for (path in findPath) {
+                mojangName = MinecraftVersion.paperMapping.findMethodByName(path, name) { md ->
+                    runCatching { RemapHelper.checkParameterType(desc, md) }.getOrDefault(false)
+                }?.mojangName
+                if (mojangName != null) break
+            }
             if (mojangName == null) {
                 // 1.18
-                mojangName = MinecraftVersion.spigotMapping.methods.find {
-                    // 根据复杂程度依次对比
-                    it.translateName == name && it.path in findPath && runCatching { RemapHelper.checkParameterType(desc, it.descriptor) }.getOrDefault(false)
-                }?.mojangName
+                for (path in findPath) {
+                    mojangName = MinecraftVersion.spigotMapping.findMethodByName(path, name) { md ->
+                        runCatching { RemapHelper.checkParameterType(desc, md) }.getOrDefault(false)
+                    }?.mojangName
+                    if (mojangName != null) break
+                }
             }
             return mojangName ?: name
         }

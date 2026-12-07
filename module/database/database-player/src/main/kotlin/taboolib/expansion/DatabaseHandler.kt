@@ -11,31 +11,46 @@ import java.io.File
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 
+private class PlayerDatabaseState {
+    @Volatile
+    var playerDatabase: Database? = null
+    val playerDataContainer = ConcurrentHashMap<UUID, DataContainer>()
+    val playerAutoDataContainer = ConcurrentHashMap<UUID, AutoDataContainer>()
+}
+
+private val PLAYER_DB_STATE_KEY = taboolib.common.runtime.ContextKey.of<PlayerDatabaseState>("PlayerDatabase.state")
+
+private fun currentPlayerDbState(): PlayerDatabaseState {
+    val ctx = taboolib.common.TabooLib.activeContext()
+    return ctx.getOrPut(PLAYER_DB_STATE_KEY) {
+        PlayerDatabaseState().also { state ->
+            ctx.addCloseable(AutoCloseable {
+                state.playerDataContainer.clear()
+                state.playerAutoDataContainer.clear()
+                state.playerDatabase = null
+            })
+        }
+    }
+}
+
 /**
  * 玩家数据库实例。
- *
- * 该变量用于存储玩家数据库的引用。初始值为 null，表示数据库尚未初始化。
- * 在设置数据库连接后，此变量将被赋予一个 [Database] 实例。
  */
-var playerDatabase: Database? = null
+var playerDatabase: Database?
+    get() = currentPlayerDbState().playerDatabase
+    set(value) { currentPlayerDbState().playerDatabase = value }
 
 /**
  * 玩家数据容器。
- *
- * 该变量用于存储玩家的数据容器。它是一个线程安全的并发哈希映射，
- * 以玩家的 UUID 为键，对应的 [DataContainer] 为值。
- * 这允许快速、安全地访问和修改玩家的数据。
  */
-val playerDataContainer = ConcurrentHashMap<UUID, DataContainer>()
+val playerDataContainer: ConcurrentHashMap<UUID, DataContainer>
+    get() = currentPlayerDbState().playerDataContainer
 
 /**
  * 玩家自动数据容器。
- *
- * 该变量用于存储玩家的自动数据容器。它是一个线程安全的并发哈希映射，
- * 以玩家的 UUID 为键，对应的 [AutoDataContainer] 为值。
- * 这允许自动同步和管理玩家的数据，提供了一种更高级的数据处理机制。
  */
-val playerAutoDataContainer = ConcurrentHashMap<UUID, AutoDataContainer>()
+val playerAutoDataContainer: ConcurrentHashMap<UUID, AutoDataContainer>
+    get() = currentPlayerDbState().playerAutoDataContainer
 
 /**
  * 设置玩家数据库

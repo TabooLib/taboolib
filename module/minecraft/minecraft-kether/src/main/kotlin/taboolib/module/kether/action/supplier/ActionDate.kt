@@ -1,9 +1,6 @@
 package taboolib.module.kether.action.supplier
 
 import org.apache.commons.lang3.time.DateFormatUtils
-import taboolib.common.Inject
-import taboolib.common.LifeCycle
-import taboolib.common.platform.Awake
 import taboolib.module.kether.*
 import java.util.concurrent.CompletableFuture
 
@@ -63,17 +60,22 @@ class ActionDate(val type: Type, val format: String? = null) : ScriptAction<Any>
         }
     }
 
-    @Inject
     internal companion object {
 
-        @Awake(LifeCycle.LOAD)
-        fun parser() {
-            Kether.addAction(arrayOf("year", "years"), Type.YEAR.toParser())
-            Kether.addAction(arrayOf("month", "months"), Type.MONTH.toParser())
-            Kether.addAction(arrayOf("hour", "hours"), Type.HOUR.toParser())
-            Kether.addAction(arrayOf("minute", "minutes"), Type.MINUTE.toParser())
-            Kether.addAction(arrayOf("second", "seconds"), Type.SECOND.toParser())
-        }
+        @KetherParser(["year", "years"])
+        fun parserYear() = Type.YEAR.toParser()
+
+        @KetherParser(["month", "months"])
+        fun parserMonth() = Type.MONTH.toParser()
+
+        @KetherParser(["hour", "hours"])
+        fun parserHour() = Type.HOUR.toParser()
+
+        @KetherParser(["minute", "minutes"])
+        fun parserMinute() = Type.MINUTE.toParser()
+
+        @KetherParser(["second", "seconds"])
+        fun parserSecond() = Type.SECOND.toParser()
 
         /**
          * time

@@ -1,34 +1,60 @@
-@file:Inject
-
 package taboolib.module.nms
 
 import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
-import taboolib.common.Inject
+import taboolib.common.TabooLib
 import taboolib.common.platform.Ghost
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.SubscribeEvent
+import taboolib.common.runtime.ContextKey
 import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.type.ChatColorFormat
 import taboolib.module.nms.type.PlayerScoreboard
 import taboolib.platform.util.PlayerSessionMap
+import taboolib.platform.util.getMeta
 import taboolib.platform.util.getMetaFirstOrNull
-import taboolib.platform.util.removeMeta
 import taboolib.platform.util.setMeta
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 玩家记分板缓存
+ * 玩家记分板缓存（按 PluginContext 隔离，避免首个插件卸载破坏全服其余插件记分板）
  */
-private val playerScoreboardMap = PlayerSessionMap<PlayerScoreboard>()
+private val PLAYER_SCOREBOARD_MAP_KEY = ContextKey.of<PlayerSessionMap<PlayerScoreboard>>("NMSScoreboard.playerScoreboardMap")
+private val activeScoreboardMaps = CopyOnWriteArraySet<PlayerSessionMap<PlayerScoreboard>>()
+private val fallbackScoreboardMapRef = AtomicReference<PlayerSessionMap<PlayerScoreboard>?>()
+
+private fun getScoreboardMap(): PlayerSessionMap<PlayerScoreboard> {
+    val ctx = TabooLib.activeContextOrNull()
+    if (ctx != null && !ctx.isClosed) {
+        return ctx.getOrPut(PLAYER_SCOREBOARD_MAP_KEY) {
+            PlayerSessionMap<PlayerScoreboard>().also { map ->
+                activeScoreboardMaps += map
+                ctx.addCloseable(AutoCloseable {
+                    activeScoreboardMaps -= map
+                    map.close()
+                })
+            }
+        }
+    }
+    fallbackScoreboardMapRef.get()?.let { return it }
+    val created = PlayerSessionMap<PlayerScoreboard>()
+    if (fallbackScoreboardMapRef.compareAndSet(null, created)) {
+        return created
+    }
+    created.close()
+    return fallbackScoreboardMapRef.get()!!
+}
 
 /**
  * 发送记分板数据包
  * @param content 记分板内容（设置为空时注销记分板）
  */
 fun Player.sendScoreboard(vararg content: String) {
-    val scoreboard = playerScoreboardMap.getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+    val scoreboard = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
     if (content.isEmpty()) {
         scoreboard.sendContent(emptyList())
     } else {
@@ -43,7 +69,7 @@ fun Player.sendScoreboard(vararg content: String) {
  * @param player 发包给的玩家,传入Null时为给全体发送
  */
 fun Player.setPrefix(prefix: String, player: Player?) {
-    val scoreboard = playerScoreboardMap.getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+    val scoreboard = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
     if (prefix.isNotEmpty()) {
         scoreboard.setPrefix(prefix, player)
     } else {
@@ -57,7 +83,7 @@ fun Player.setPrefix(prefix: String, player: Player?) {
  *  * @param player 发包给的玩家,传入Null时为给全体发送
  */
 fun Player.setSuffix(suffix: String, player: Player?) {
-    val scoreboard = playerScoreboardMap.getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+    val scoreboard = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
     if (suffix.isNotEmpty()) {
         scoreboard.setSuffix(suffix, player)
     } else {
@@ -71,27 +97,32 @@ fun Player.setSuffix(suffix: String, player: Player?) {
  * @param target 数据包接收单位, 传入 null 时为给全体发送
  */
 fun Player.setTeamColor(color: ChatColorFormat, target: Player? = null) {
-    playerScoreboardMap.getOrCreate(uniqueId) { PlayerScoreboard(this) }?.setColor(color, target)
+    getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) }?.setColor(color, target)
 }
 
 /**
  * 进入游戏时移除记分板标记
  */
 @Ghost
+@KernelScoped
 @SubscribeEvent(priority = EventPriority.LOWEST)
 private fun onJoin(e: PlayerJoinEvent) {
     e.player.setMeta("t_scoreboard_objective_name", UUID.randomUUID().toString().substring(0..7))
-    e.player.removeMeta("t_scoreboard_init")
+    e.player.getMeta("t_scoreboard_init").toList().forEach { meta ->
+        meta.owningPlugin?.let { e.player.removeMetadata("t_scoreboard_init", it) }
+    }
 }
 
 /**
  * 离开游戏时释放记分板缓存
  */
 @Ghost
+@KernelScoped
 @SubscribeEvent
 private fun onQuit(e: PlayerQuitEvent) {
-    // 移除记分板缓存
-    playerScoreboardMap.remove(e.player.uniqueId)
+    // 清理全部上下文中该玩家的记分板缓存
+    activeScoreboardMaps.forEach { it.remove(e.player.uniqueId) }
+    fallbackScoreboardMapRef.get()?.remove(e.player.uniqueId)
 }
 
 /**

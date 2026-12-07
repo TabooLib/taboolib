@@ -19,7 +19,9 @@ import org.bukkit.permissions.Permission
 import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.MinecraftVersion
 import taboolib.module.nms.nmsClass
+import org.tabooproject.reflex.Reflex.Companion.setProperty
 import java.lang.reflect.Constructor
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 
@@ -45,7 +47,13 @@ class PlayerFakeOpNMSImpl : PlayerFakeOpNMS() {
             val proxySource = Proxy.newProxyInstance(h.commandSourceClass.classLoader, arrayOf(h.commandSourceClass)) { _, method, args ->
                 if (method.name == "getBukkitSender") fakeOpPlayer else method.invoke(entityPlayer, *(args ?: emptyArray()))
             }
-            val finalCss = h.withSource.invoke(opCss, proxySource)
+            val finalCss = if (h.withSource != null) {
+                h.withSource.invoke(opCss, proxySource)
+            } else {
+                // 1.13~1.16.5 无 withSource 方法，withPermission 已返回新实例，直接替换其 ICommandListener 字段
+                opCss.setProperty(h.sourceField!!.name, proxySource)
+                opCss
+            }
             // NMS 同步派发
             val commands = h.getCommands.invoke(h.getServer.invoke(craftPlayer.server))
             h.dispatchCommand.invoke(commands, finalCss, command)
@@ -84,7 +92,8 @@ class PlayerFakeOpNMSImpl : PlayerFakeOpNMS() {
         val createCommandSourceStack: Method,
         val withPermission: Method,
         val permissionArg: Any,
-        val withSource: Method,
+        val withSource: Method?,
+        val sourceField: Field?,
         val commandSourceClass: Class<*>,
         val getServer: Method,
         val getCommands: Method,
@@ -92,43 +101,92 @@ class PlayerFakeOpNMSImpl : PlayerFakeOpNMS() {
     ) {
         companion object {
 
+            private fun isCommandSourceStack(type: Class<*>): Boolean {
+                if (type.isPrimitive || type == Any::class.java || type == String::class.java) return false
+                return type.methods.any { m ->
+                    m.name == "getBukkitSender" && m.parameterCount == 0 &&
+                        org.bukkit.command.CommandSender::class.java.isAssignableFrom(m.returnType)
+                }
+            }
+
+            private fun isCommandSourceInterface(type: Class<*>): Boolean {
+                if (!type.isInterface) return false
+                return type.methods.any { it.name == "getBukkitSender" }
+            }
+
             fun create(entityPlayer: Any, craftServer: CraftServer): DispatchHelper {
                 val epClass = entityPlayer.javaClass
-                val createCSS = find(epClass, "createCommandSourceStack") { it.parameterCount == 0 && !it.returnType.isPrimitive }
+                val createCSS = find(epClass, "createCommandSourceStack", "getCommandListener") {
+                    it.parameterCount == 0 && isCommandSourceStack(it.returnType)
+                }
                 val cssClass = createCSS.returnType
 
-                // withPermission：int（1.13~1.21.7）或 PermissionSet（1.21.8+）
-                val withPermInt = cssClass.methods.firstOrNull { m ->
+                // withPermission：Mojang/Paper 名优先，其次回退到 Spigot 混淆名 (int) -> cssClass
+                val withPermIntByName = cssClass.methods.firstOrNull { m ->
                     m.name == "withPermission" && m.parameterCount == 1 && m.parameterTypes[0] == Integer.TYPE && m.returnType == cssClass
+                }
+                val withPermSetByName = cssClass.methods.firstOrNull { m ->
+                    m.name == "withPermission" && m.parameterCount == 1 && m.returnType == cssClass &&
+                        m.parameterTypes[0] != Integer.TYPE &&
+                        runCatching { m.parameterTypes[0].getField("ALL_PERMISSIONS") }.isSuccess
                 }
                 val withPerm: Method
                 val permArg: Any
-                if (withPermInt != null) {
-                    withPerm = withPermInt
-                    permArg = 4
-                } else {
-                    withPerm = cssClass.methods.first { m ->
-                        m.name == "withPermission" && m.parameterCount == 1 && m.returnType == cssClass
+                when {
+                    withPermIntByName != null -> {
+                        withPerm = withPermIntByName
+                        permArg = 4
                     }
-                    permArg = withPerm.parameterTypes[0].getField("ALL_PERMISSIONS").get(null)!!
+                    withPermSetByName != null -> {
+                        withPerm = withPermSetByName
+                        permArg = withPermSetByName.parameterTypes[0].getField("ALL_PERMISSIONS").get(null)!!
+                    }
+                    else -> {
+                        withPerm = find(cssClass, "withPermission", "a") {
+                            it.parameterCount == 1 && it.parameterTypes[0] == Integer.TYPE && it.returnType == cssClass
+                        }
+                        permArg = 4
+                    }
                 }
 
-                // withSource(CommandSource)
-                val withSource = find(cssClass, "withSource") { it.parameterCount == 1 && it.returnType == cssClass && it.parameterTypes[0].isInterface }
+                // withSource(CommandSource/ICommandListener)，1.13~1.16.5 无该方法时回退到 ICommandListener 字段
+                val withSource = cssClass.methods.firstOrNull {
+                    it.name == "withSource" && it.parameterCount == 1 && it.returnType == cssClass && isCommandSourceInterface(it.parameterTypes[0])
+                } ?: cssClass.methods.firstOrNull {
+                    it.parameterCount == 1 && it.returnType == cssClass && isCommandSourceInterface(it.parameterTypes[0])
+                }
+                val sourceField: Field?
+                val commandSourceClass: Class<*>
+                if (withSource != null) {
+                    sourceField = null
+                    commandSourceClass = withSource.parameterTypes[0]
+                } else {
+                    sourceField = cssClass.declaredFields.firstOrNull { isCommandSourceInterface(it.type) }
+                        ?: error("Cannot find withSource method or ICommandListener field in ${cssClass.name}")
+                    commandSourceClass = sourceField.type
+                }
 
                 // CraftServer.getServer() → MinecraftServer
                 val getServer = craftServer.javaClass.getMethod("getServer")
                 val mcServer = getServer.invoke(craftServer)!!
 
-                // getCommands()
-                val getCommands = find(mcServer.javaClass, "getCommands", "vanillaCommandDispatcher") { it.parameterCount == 0 && !it.returnType.isPrimitive }
+                // getCommands()：返回类型必须具备 (cssClass, String) 派发方法
+                fun hasDispatchMethod(type: Class<*>): Boolean {
+                    if (type.isPrimitive || type == Any::class.java) return false
+                    return type.methods.any { m ->
+                        m.parameterCount == 2 && m.parameterTypes[0] == cssClass && m.parameterTypes[1] == String::class.java
+                    }
+                }
+                val getCommands = find(mcServer.javaClass, "getCommands", "vanillaCommandDispatcher") {
+                    it.parameterCount == 0 && hasDispatchMethod(it.returnType)
+                }
 
-                // performPrefixedCommand / performCommand
-                val dispatch = find(getCommands.returnType, "performPrefixedCommand", "performCommand") {
+                // performPrefixedCommand / performCommand / dispatchServerCommand / a(css, String)
+                val dispatch = find(getCommands.returnType, "performPrefixedCommand", "performCommand", "dispatchServerCommand", "a") {
                     it.parameterCount == 2 && it.parameterTypes[0] == cssClass && it.parameterTypes[1] == String::class.java
                 }
 
-                return DispatchHelper(createCSS, withPerm, permArg, withSource, withSource.parameterTypes[0], getServer, getCommands, dispatch)
+                return DispatchHelper(createCSS, withPerm, permArg, withSource, sourceField, commandSourceClass, getServer, getCommands, dispatch)
             }
 
             /** 按名称优先查找，回退到签名匹配 */
@@ -151,7 +209,7 @@ class PlayerFakeOpNMSImpl : PlayerFakeOpNMS() {
         val playerFakeOpClass: Class<out CraftPlayer>
         val playerFakeOpConstructor: Constructor<out CraftPlayer>
 
-        private lateinit var tempCraftPlayer: CraftPlayer
+        private val tempCraftPlayer = ThreadLocal<CraftPlayer>()
 
         init {
             // 26.1+ 非混淆服务端，Spigot/Paper 映射表为空，直接使用 Mojang Deobf 全限定名
@@ -200,12 +258,16 @@ class PlayerFakeOpNMSImpl : PlayerFakeOpNMS() {
         @RuntimeType
         fun whatever(@Pipe pipe: Forwarder<Any, CraftPlayer>, @FieldValue("craftPlayer") craftPlayer: CraftPlayer?): Any {
             // When the object is being initialized, its field craftPlayer will be null, so using tempCraftPlayer instead
-            return pipe.to(craftPlayer ?: tempCraftPlayer)
+            return pipe.to(craftPlayer ?: tempCraftPlayer.get()!!)
         }
 
         fun createProxy(player: CraftPlayer): CraftPlayer {
-            tempCraftPlayer = player
-            return playerFakeOpConstructor.newInstance(player.server, player.handle, player)
+            tempCraftPlayer.set(player)
+            return try {
+                playerFakeOpConstructor.newInstance(player.server, player.handle, player)
+            } finally {
+                tempCraftPlayer.remove()
+            }
         }
 
         interface Forwarder<T, S> {

@@ -3,8 +3,13 @@ package taboolib.module.navigation
 import org.bukkit.Material
 import org.bukkit.World
 import org.bukkit.util.Vector
+import taboolib.common.TabooLib
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
 import taboolib.module.navigation.handlers.*
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.ceil
 
 /**
@@ -125,27 +130,116 @@ open class PathTypeFactory(val entity: NodeEntity) {
 
     companion object {
 
+        private class PluginHandlerState {
+            val lock = Any()
+            val customHandlers = CopyOnWriteArrayList<BlockTypeHandler>()
+            val mergedHandlers = CopyOnWriteArrayList<BlockTypeHandler>()
+            val cache = ConcurrentHashMap<Material, BlockTypeHandler>()
+        }
+
+        private val PLUGIN_STATE_KEY = ContextKey.of<PluginHandlerState>("PathTypeFactory.state")
+        private val PLUGIN_CLOSEABLE_KEY = ContextKey.of<Boolean>("PathTypeFactory.closeable")
+        private val registryLock = Any()
+
         /** 邻居危险检测用缓存 */
         val dangerMaterials: EnumMap<Material, PathType> = EnumMap(Material::class.java)
 
-        /** 处理器列表 */
-        val handlers = mutableListOf<BlockTypeHandler>()
+        /** 处理器列表（全服默认基础处理器） */
+        val handlers: MutableList<BlockTypeHandler> = CopyOnWriteArrayList()
 
-        /** Material → Handler 缓存 */
-        val handlerCache = EnumMap<Material, BlockTypeHandler>(Material::class.java)
+        /** Material → Handler 缓存（全服默认缓存） */
+        val handlerCache: MutableMap<Material, BlockTypeHandler> = ConcurrentHashMap()
+
+        private fun rebuildGlobalHandlersLocked(update: () -> Unit) {
+            update()
+            val sorted = handlers.sortedByDescending { it.priority }
+            handlers.clear()
+            handlers.addAll(sorted)
+            handlerCache.clear()
+        }
+
+        private fun rebuildPluginHandlersLocked(state: PluginHandlerState) {
+            val merged = (state.customHandlers + handlers).sortedByDescending { it.priority }
+            state.mergedHandlers.clear()
+            state.mergedHandlers.addAll(merged)
+            state.cache.clear()
+        }
+
+        private fun stateOf(ctx: PluginContext): PluginHandlerState {
+            val state = ctx.getOrPut(PLUGIN_STATE_KEY) { PluginHandlerState() }
+            if (ctx.putIfAbsent(PLUGIN_CLOSEABLE_KEY, java.lang.Boolean.TRUE) == null) {
+                ctx.addCloseable(AutoCloseable {
+                    synchronized(state.lock) {
+                        state.customHandlers.clear()
+                        state.mergedHandlers.clear()
+                        state.cache.clear()
+                    }
+                })
+            }
+            return state
+        }
+
+        private fun resolveContext(handler: BlockTypeHandler): PluginContext? {
+            return TabooLib.activeContextOrNull() ?: TabooLib.contextOfOrNull(handler.javaClass)
+        }
+
+        private fun registerDefaultHandler(handler: BlockTypeHandler) {
+            synchronized(registryLock) {
+                rebuildGlobalHandlersLocked {
+                    handlers.add(handler)
+                }
+            }
+        }
 
         fun registerHandler(handler: BlockTypeHandler) {
-            handlers.add(handler)
-            handlers.sortByDescending { it.priority }
-            handlerCache.clear()
+            val ctx = resolveContext(handler)
+            if (ctx != null && !ctx.isClosed) {
+                val state = stateOf(ctx)
+                synchronized(state.lock) {
+                    state.customHandlers.add(handler)
+                    rebuildPluginHandlersLocked(state)
+                }
+                return
+            }
+            synchronized(registryLock) {
+                rebuildGlobalHandlersLocked {
+                    handlers.add(handler)
+                }
+            }
         }
 
         fun unregisterHandler(handler: BlockTypeHandler) {
-            handlers.remove(handler)
-            handlerCache.clear()
+            val ctx = resolveContext(handler)
+            if (ctx != null && !ctx.isClosed) {
+                val state = ctx.get(PLUGIN_STATE_KEY)
+                if (state != null) {
+                    synchronized(state.lock) {
+                        if (state.customHandlers.remove(handler)) {
+                            rebuildPluginHandlersLocked(state)
+                        }
+                    }
+                }
+            }
+            synchronized(registryLock) {
+                if (handlers.contains(handler)) {
+                    rebuildGlobalHandlersLocked {
+                        handlers.remove(handler)
+                    }
+                }
+            }
         }
 
         fun getHandler(material: Material): BlockTypeHandler {
+            val ctxState = TabooLib.activeContextOrNull()?.get(PLUGIN_STATE_KEY)
+            if (ctxState != null && ctxState.customHandlers.isNotEmpty()) {
+                ctxState.cache[material]?.let { return it }
+                for (handler in ctxState.mergedHandlers) {
+                    if (handler.canHandle(material)) {
+                        ctxState.cache[material] = handler
+                        return handler
+                    }
+                }
+            }
             handlerCache[material]?.let { return it }
             for (handler in handlers) {
                 if (handler.canHandle(material)) {
@@ -165,14 +259,14 @@ open class PathTypeFactory(val entity: NodeEntity) {
                 }
             }
             // 注册内置处理器
-            registerHandler(TrapdoorHandler())
-            registerHandler(DoorHandler())
-            registerHandler(FenceGateHandler())
-            registerHandler(CampfireHandler())
-            registerHandler(SlabHandler())
-            registerHandler(StairsHandler())
-            registerHandler(LilyPadHandler())
-            registerHandler(DefaultHandler())
+            registerDefaultHandler(TrapdoorHandler())
+            registerDefaultHandler(DoorHandler())
+            registerDefaultHandler(FenceGateHandler())
+            registerDefaultHandler(CampfireHandler())
+            registerDefaultHandler(SlabHandler())
+            registerDefaultHandler(StairsHandler())
+            registerDefaultHandler(LilyPadHandler())
+            registerDefaultHandler(DefaultHandler())
         }
 
         private fun classifyDanger(name: String): PathType? {

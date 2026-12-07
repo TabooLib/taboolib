@@ -1,18 +1,20 @@
 package taboolib.module.nms
 
+import org.bukkit.Bukkit
 import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
 import org.tabooproject.reflex.ClassMethod
 import org.tabooproject.reflex.Reflex.Companion.getProperty
 import org.tabooproject.reflex.ReflexClass
-import taboolib.common.Inject
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.platform.function.submit
 import taboolib.common.reflect.ClassHelper
 import java.lang.reflect.Constructor
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -22,16 +24,27 @@ import java.util.concurrent.ConcurrentHashMap
  * @author 坏黑
  * @since 2022/7/19 16:02
  */
-@Inject
+@KernelScoped
 @PlatformSide(Platform.BUKKIT)
 object PacketSender {
 
-    private val playerConnectionMap = ConcurrentHashMap<String, Any>()
-    private var sendPacketMethod: Any? = null
-    private var isFallbackMethod = false
+    private class ResolvedSendMethod(val method: Any, val isFallback: Boolean) {
+
+        fun invoke(connection: Any, packet: Any) {
+            if (isFallback) {
+                (method as java.lang.reflect.Method).invoke(connection, packet)
+            } else {
+                (method as ClassMethod).invoke(connection, packet)
+            }
+        }
+    }
+
+    private val playerConnectionMap = ConcurrentHashMap<UUID, Any>()
+
+    @Volatile
+    private var sendPacketMethod: ResolvedSendMethod? = null
 
     private var newPacketBundlePacket: Constructor<*>? = null
-    private var useMinecraftMethod = false
 
     init {
         try {
@@ -47,7 +60,6 @@ object PacketSender {
      */
     @Deprecated("没啥用了")
     fun useMinecraftMethod() {
-        useMinecraftMethod = true
     }
 
     /**
@@ -66,37 +78,34 @@ object PacketSender {
         // 使用原版方法发送数据包
         // 之前通过 TinyProtocol 的 channel.pipeline().writeAndFlush() 暴力发包会有概率出问题
         val connection = getConnection(player)
-        if (sendPacketMethod == null) {
-            // 在混合服务端下，直接使用原生反射避免触发类型加载
-            if (MinecraftVersion.isCatServer) {
-                sendPacketMethod = getSendPacketMethodHybrid(connection, packet)
-                isFallbackMethod = true
-            } else {
-                try {
-                    val reflexClass = ReflexClass.of(connection.javaClass)
-                    sendPacketMethod = if (MinecraftVersion.isHigherOrEqual(MinecraftVersion.V1_18)) {
-                        try {
-                            reflexClass.getMethod("send", true, true, packet)
-                        } catch (_: NoSuchMethodException) {
-                            reflexClass.getMethod("sendPacket", true, true, packet)
-                        }
-                    } else {
-                        reflexClass.getMethod("sendPacket", true, true, packet)
-                    }
-                    isFallbackMethod = false
-                } catch (e: Exception) {
-                    // 如果 ReflexClass 获取方法失败，使用回退方案
-                    sendPacketMethod = getSendPacketMethodHybrid(connection, packet)
-                    isFallbackMethod = true
-                }
-            }
+        var resolved = sendPacketMethod
+        if (resolved == null) {
+            resolved = resolveSendPacketMethod(connection, packet)
+            sendPacketMethod = resolved
         }
+        resolved.invoke(connection, packet)
+    }
 
-        // 根据方法类型调用
-        if (isFallbackMethod) {
-            (sendPacketMethod as java.lang.reflect.Method).invoke(connection, packet)
-        } else {
-            (sendPacketMethod as ClassMethod).invoke(connection, packet)
+    private fun resolveSendPacketMethod(connection: Any, packet: Any): ResolvedSendMethod {
+        // 在混合服务端下，直接使用原生反射避免触发类型加载
+        if (MinecraftVersion.isCatServer) {
+            return ResolvedSendMethod(getSendPacketMethodHybrid(connection, packet), isFallback = true)
+        }
+        return try {
+            val reflexClass = ReflexClass.of(connection.javaClass)
+            val method = if (MinecraftVersion.isHigherOrEqual(MinecraftVersion.V1_18)) {
+                try {
+                    reflexClass.getMethod("send", true, true, packet)
+                } catch (_: NoSuchMethodException) {
+                    reflexClass.getMethod("sendPacket", true, true, packet)
+                }
+            } else {
+                reflexClass.getMethod("sendPacket", true, true, packet)
+            }
+            ResolvedSendMethod(method, isFallback = false)
+        } catch (_: Exception) {
+            // 如果 ReflexClass 获取方法失败，使用回退方案
+            ResolvedSendMethod(getSendPacketMethodHybrid(connection, packet), isFallback = true)
         }
     }
 
@@ -155,9 +164,7 @@ object PacketSender {
      * 获取玩家的连接实例，如果不存在则会抛出 [NullPointerException]
      */
     fun getConnection(player: Player): Any {
-        return if (playerConnectionMap.containsKey(player.name)) {
-            playerConnectionMap[player.name]!!
-        } else {
+        return playerConnectionMap[player.uniqueId] ?: run {
             val connection = if (!MinecraftVersion.isCatServer) {
                 // 标准方式获取连接
                 if (MinecraftVersion.isUniversal) {
@@ -169,7 +176,7 @@ object PacketSender {
                 // 因为 getProperty 会尝试获取字段类型，触发 Class.forName() 导致 ClassNotFoundException
                 getConnectionHybrid(player)
             }
-            playerConnectionMap[player.name] = connection
+            playerConnectionMap[player.uniqueId] = connection
             connection
         }
     }
@@ -242,11 +249,17 @@ object PacketSender {
 
     @SubscribeEvent
     private fun onJoin(e: PlayerJoinEvent) {
-        playerConnectionMap.remove(e.player.name)
+        playerConnectionMap.remove(e.player.uniqueId)
     }
 
     @SubscribeEvent
     private fun onQuit(e: PlayerQuitEvent) {
-        submit(delay = 20) { playerConnectionMap.remove(e.player.name) }
+        val uuid = e.player.uniqueId
+        val connection = playerConnectionMap[uuid] ?: return
+        submit(delay = 20) {
+            if (Bukkit.getPlayer(uuid) == null) {
+                playerConnectionMap.remove(uuid, connection)
+            }
+        }
     }
 }

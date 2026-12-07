@@ -1,6 +1,5 @@
 package taboolib.module.kether
 
-import org.tabooproject.reflex.Reflex.Companion.setProperty
 import taboolib.library.kether.*
 import taboolib.module.kether.action.ActionGet
 import taboolib.module.kether.action.ActionLiteral
@@ -40,7 +39,7 @@ class KetherScriptLoader : SimpleQuestLoader() {
             skipBlank()
             return when (peek()) {
                 '{' -> {
-                    blockParser.setProperty("index", index)
+                    blockParser.setIndex(index)
                     val action = nextAnonAction()
                     index = blockParser.index
                     action as ParsedAction<T>

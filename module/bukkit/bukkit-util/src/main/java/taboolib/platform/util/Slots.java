@@ -1,6 +1,7 @@
 package taboolib.platform.util;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -77,6 +78,6 @@ public class Slots {
     public static final Integer LINE_6_RIGHT = 53;
 
     private static List<Integer> of(int... slots) {
-        return Arrays.stream(slots).boxed().collect(Collectors.toList());
+        return Collections.unmodifiableList(Arrays.stream(slots).boxed().collect(Collectors.toList()));
     }
 }

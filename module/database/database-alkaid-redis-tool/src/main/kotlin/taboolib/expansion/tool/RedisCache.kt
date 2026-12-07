@@ -6,15 +6,17 @@ import com.fasterxml.jackson.databind.json.JsonMapper
 import com.fasterxml.jackson.module.kotlin.KotlinFeature
 import com.fasterxml.jackson.module.kotlin.KotlinModule
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
-import taboolib.common.PrimitiveSettings
+import taboolib.common.TabooLib
 import taboolib.common.env.JarRelocation
 import taboolib.common.env.RuntimeDependencies
 import taboolib.common.env.RuntimeDependency
 import taboolib.common.env.RuntimeEnv
 import taboolib.common.platform.Awake
 import taboolib.common.platform.Schedule
+import taboolib.common.platform.function.warning
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.ScopedContext
 import taboolib.expansion.AlkaidRedis
 import taboolib.expansion.SingleRedisConnection
 import taboolib.expansion.SingleRedisConnector
@@ -32,7 +34,6 @@ import java.util.concurrent.TimeUnit
  *  使用 delPrefix() 来删除某个前缀的所有key
  *  使用 jsonMapper() 来获取 序列化工具 -- 基于 Jackson-Kotlin
  */
-@Inject
 @RuntimeDependencies(
     RuntimeDependency(
         "!com.fasterxml.jackson.core:jackson-core:2.17.2",
@@ -54,18 +55,77 @@ object RedisCache {
 
     @Awake(LifeCycle.LOAD)
     fun load() {
-        val rel: MutableList<JarRelocation> = ArrayList()
-        if (!PrimitiveSettings.IS_ISOLATED_MODE) {
-            rel.add(JarRelocation(RuntimeEnv.KOTLIN_ID + ".", PrimitiveSettings.getRelocatedKotlinVersion() + "."))
-            rel.add(JarRelocation(RuntimeEnv.KOTLIN_COROUTINES_ID + ".", PrimitiveSettings.getRelocatedKotlinCoroutinesVersion() + "."))
+        try {
+            Class.forName("com.fasterxml.jackson.module.kotlin.KotlinModule", false, RedisCache::class.java.classLoader)
+            return
+        } catch (_: ClassNotFoundException) {
         }
-        RuntimeEnv.ENV_DEPENDENCY.loadDependency("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2", false, rel)
+        val rel = ArrayList<JarRelocation>()
+        val relocatedKt = RuntimeEnv.getRelocatedKotlinPackage()
+        if (relocatedKt != RuntimeEnv.KOTLIN_ID) {
+            rel.add(JarRelocation(RuntimeEnv.KOTLIN_ID + ".", "$relocatedKt."))
+        }
+        val relocatedCoroutines = RuntimeEnv.getRelocatedKotlinCoroutinesPackage()
+        if (relocatedCoroutines != RuntimeEnv.KOTLIN_COROUTINES_ID) {
+            rel.add(JarRelocation(RuntimeEnv.KOTLIN_COROUTINES_ID + ".", "$relocatedCoroutines."))
+        }
+        // 共享核类自身引用 KotlinModule，必须挂载到共享核 ClassLoader 而非单插件 ClassLoader
+        RuntimeEnv.ENV_DEPENDENCY.loadDependency(
+            "com.fasterxml.jackson.module:jackson-module-kotlin:2.17.2",
+            false,
+            rel,
+            attachToSharedCore = true
+        )
     }
 
-    private var connector: SingleRedisConnector? = null
-    private var connection: SingleRedisConnection? = null
-    private var isEnable: Boolean = false
-    private val cache = ConcurrentHashMap<String, CacheData>()
+    private class State {
+        var connector: SingleRedisConnector? = null
+        var connection: SingleRedisConnection? = null
+        @Volatile
+        var isEnable: Boolean = false
+        val cache = ConcurrentHashMap<String, CacheData>()
+    }
+
+    private val STATE_KEY = ContextKey.of<State>("RedisCache.state")
+
+    private fun currentState(): State {
+        val ctx = TabooLib.activeContext()
+        return ctx.getOrPut(STATE_KEY) {
+            State().also { state ->
+                ctx.addCloseable(java.lang.AutoCloseable { releaseState(state) })
+            }
+        }
+    }
+
+    private fun releaseState(state: State) {
+        runCatching { state.connection?.close() }
+        runCatching { state.connector?.close() }
+        state.connection = null
+        state.connector = null
+        state.isEnable = false
+        state.cache.clear()
+    }
+
+    private var connector: SingleRedisConnector?
+        get() = currentState().connector
+        set(value) { currentState().connector = value }
+
+    private var redisConnection: SingleRedisConnection?
+        get() = currentState().connection
+        set(value) { currentState().connection = value }
+
+    private var isEnable: Boolean
+        get() = currentState().isEnable
+        set(value) { currentState().isEnable = value }
+
+    private val cache: ConcurrentHashMap<String, CacheData>
+        get() = currentState().cache
+
+    @Awake(LifeCycle.DISABLE)
+    fun close() {
+        val ctx = TabooLib.activeContextOrNull() ?: return
+        ctx.get(STATE_KEY)?.let { releaseState(it) }
+    }
 
     data class CacheData(
         var value: String,
@@ -93,12 +153,11 @@ object RedisCache {
      */
     @Schedule(delay = 1200, period = 1200, async = true)
     fun check() {
-        if (!isEnable) {
-            cache.keys.forEach {
-                if ((cache[it]?.overTime ?: 0) < System.currentTimeMillis()) {
-                    cache.remove(it)
-                }
-            }
+        val ctx = TabooLib.activeContextOrNull() ?: return
+        if (ctx.isClosed || isEnable) return
+        val now = System.currentTimeMillis()
+        cache.entries.removeIf { (_, data) ->
+            data.overTime > 0L && data.overTime < now
         }
     }
 
@@ -117,16 +176,31 @@ object RedisCache {
      *   timeout: 1000
      */
     fun link(configuration: Configuration) {
-        val redis = configuration.getConfigurationSection("redis")!!
+        val redis = configuration.getConfigurationSection("redis") ?: return
         if (redis.getBoolean("enable")) {
+            var newConnector: SingleRedisConnector? = null
+            var newConnection: SingleRedisConnection? = null
             try {
-                connector = AlkaidRedis.create().fromConfig(redis)
-                connection?.close()
-                connection = connector!!.connect().connection()
-                connection!!.setEx("test", "test", 1, TimeUnit.SECONDS)
+                newConnector = AlkaidRedis.create().fromConfig(redis)
+                newConnection = newConnector.connect().connection()
+                newConnection.setEx("test", "test", 1, TimeUnit.SECONDS)
+                runCatching { redisConnection?.close() }
+                runCatching { connector?.close() }
+                connector = newConnector
+                redisConnection = newConnection
                 isEnable = true
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                runCatching { newConnection?.close() }
+                runCatching { newConnector?.close() }
+                isEnable = false
+                runCatching { warning("Failed to connect RedisCache, falling back to local cache: ${ex.message}") }
             }
+        } else {
+            runCatching { redisConnection?.close() }
+            runCatching { connector?.close() }
+            redisConnection = null
+            connector = null
+            isEnable = false
         }
     }
 
@@ -134,12 +208,12 @@ object RedisCache {
      * 安全获取connection失败要重连
      */
     private fun getConnection(): SingleRedisConnection {
-        return try {
-            connection!!
-        } catch (_: Exception) {
-            connection = connector!!.connect().connection()
-            connection!!
+        val conn = redisConnection
+        if (conn != null) {
+            return conn
         }
+        val c = connector ?: error("RedisCache is not linked")
+        return c.connect().connection().also { redisConnection = it }
     }
 
     /**
@@ -221,7 +295,7 @@ object RedisCache {
                 until cursor == "0"
             """.trimIndent()
 
-            getConnection().eval(script, listOf("${prefix}*"), emptyList())
+            getConnection().eval(script, emptyList(), listOf("${prefix}*"))
         } else {
             cache.keys.forEach {
                 if (it.startsWith(prefix)) {

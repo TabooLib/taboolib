@@ -21,6 +21,13 @@ internal class SutureImpl(
     @Volatile
     override var state: Suture.State = Suture.State.ARMED
 
+    internal val entryCount: Int get() = entries.size
+
+    internal fun isOwnedBy(cl: ClassLoader): Boolean {
+        if (runCatching { holder.java.classLoader === cl }.getOrDefault(false)) return true
+        return entries.isNotEmpty() && entries.all { it.classLoader?.get() === cl }
+    }
+
     override fun heal(): Boolean {
         if (state == Suture.State.HEALED) return false
         // 先重算字节码再移除 handler；若物理回滚失败，保留当前 suture，避免留下必然 dispatch 失败的半卸载状态。

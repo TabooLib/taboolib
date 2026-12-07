@@ -4,8 +4,8 @@ import org.bukkit.GameMode
 import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerMoveEvent
 import org.bukkit.event.player.PlayerQuitEvent
-import taboolib.common.Inject
 import taboolib.common.event.CancelableInternalEvent
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.event.EventPriority
@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
  */
 class PlayerJumpEvent(val player: Player) : CancelableInternalEvent() {
 
-    @Inject
+    @KernelScoped
     @PlatformSide(Platform.BUKKIT)
     internal companion object {
 

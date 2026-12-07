@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -18,9 +19,40 @@ import java.util.concurrent.TimeUnit;
  */
 public class MessageReader {
 
-    private static final Cache<String, Message> queueMessages = CacheBuilder.newBuilder()
+    private static final MessageReader DEFAULT = new MessageReader();
+
+    private final Cache<String, Message> queueMessages = CacheBuilder.newBuilder()
             .expireAfterWrite(10, TimeUnit.SECONDS)
             .build();
+
+    public Message readPacket(byte[] packet) throws IOException {
+        return readPacket(new String(packet, StandardCharsets.UTF_8));
+    }
+
+    public Message readPacket(String packet) {
+        JsonObject json = new JsonParser().parse(packet).getAsJsonObject();
+        String uidStr = json.get("uid").getAsString();
+        Message message;
+        try {
+            message = queueMessages.get(uidStr, Message::new);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(e);
+        }
+        message.getMessages().add(new MessagePacket(
+                UUID.fromString(uidStr),
+                json.get("data").getAsString(),
+                json.get("index").getAsInt(),
+                json.get("total").getAsInt()
+        ));
+        if (message.isCompleted()) {
+            queueMessages.invalidate(uidStr);
+        }
+        return message;
+    }
+
+    public void clear() {
+        queueMessages.invalidateAll();
+    }
 
     /**
      * 将通讯数据读取为数据包
@@ -28,7 +60,7 @@ public class MessageReader {
      * @param packet 通讯数据（未经过处理的原始内容）
      */
     public static Message read(byte[] packet) throws IOException {
-        return read(new String(packet, StandardCharsets.UTF_8));
+        return DEFAULT.readPacket(packet);
     }
 
     /**
@@ -37,18 +69,6 @@ public class MessageReader {
      * @param packet 通讯数据（未经过处理的原始内容）
      */
     public static Message read(String packet) {
-        JsonObject json = new JsonParser().parse(packet).getAsJsonObject();
-        Message message = queueMessages.getIfPresent(json.get("uid").getAsString());
-        if (message == null) {
-            message = new Message();
-            queueMessages.put(json.get("uid").getAsString(), message);
-        }
-        message.getMessages().add(new MessagePacket(
-                UUID.fromString(json.get("uid").getAsString()),
-                json.get("data").getAsString(),
-                json.get("index").getAsInt(),
-                json.get("total").getAsInt()
-        ));
-        return message;
+        return DEFAULT.readPacket(packet);
     }
 }

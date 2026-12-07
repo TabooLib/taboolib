@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -41,8 +40,8 @@ public class Star extends ParticleObj implements Playable {
         this.radius = radius;
         this.step = step;
 
-        // 每条线的长度
-        this.length = Math.cos(Math.toRadians(36)) * radius * 2;
+        // 每条线的长度（圆内接正五角星弦长 2 * r * sin(72°) = 2 * r * cos(18°)）
+        this.length = Math.cos(Math.toRadians(18)) * radius * 2;
 
         changeableStart = new Vector(1, 0, 0);
         // 转弧度制
@@ -56,6 +55,9 @@ public class Star extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return points;
+        }
         double x = radius * Math.cos(Math.toRadians(72));
         double z = radius * Math.sin(Math.toRadians(72));
 
@@ -95,6 +97,9 @@ public class Star extends ParticleObj implements Playable {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return;
+        }
         double x = radius * Math.cos(Math.toRadians(72));
         double z = radius * Math.sin(Math.toRadians(72));
 
@@ -121,33 +126,16 @@ public class Star extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), platformTask -> {
-            // 转弧度制
-            final double radians = Math.toRadians(72);
-            final double x = radius * Math.cos(radians);
-            final double z = radius * Math.sin(radians);
-            Location end = getOrigin().clone().add(x, 0, z);
-            final Vector START = new Vector(radius * (Math.cos(Math.toRadians(72 * 3)) - x), 0, radius * (Math.sin(Math.toRadians(72 * 3)) - z));
-
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), platformTask -> {
             // 进行关闭
             if (currentSide >= 6) {
                 platformTask.cancel();
+                return Unit.INSTANCE;
             }
-            if (currentStep > length) {
-                // 切换到下一条边开始
-                currentSide += 1;
-                currentStep = 0;
-
-                Vector vectorTemp = START.clone().multiply(length);
-                end = end.clone().add(vectorTemp);
-
-                VectorUtils.rotateAroundAxisY(START, 144);
-            }
-            Vector vectorTemp = START.clone().multiply(currentStep);
-            Location spawnLocation = end.clone().add(vectorTemp);
-
-            spawnParticle(spawnLocation);
-            currentStep += step;
+            playNextPoint();
             return Unit.INSTANCE;
         });
     }

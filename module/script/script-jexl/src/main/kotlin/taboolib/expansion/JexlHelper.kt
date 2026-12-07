@@ -1,4 +1,3 @@
-@file:Inject
 @file:RuntimeDependency(
     "!org.apache.commons:commons-jexl3:3.2.1",
     test = "!org.apache.commons.jexl3_3_2_1.JexlEngine",
@@ -8,11 +7,22 @@
 
 package taboolib.expansion
 
-import taboolib.common.Inject
+import taboolib.common.TabooLib
 import taboolib.common.env.RuntimeDependency
-import taboolib.common.util.unsafeLazy
+import taboolib.common.runtime.ContextKey
 
-val defaultJexlCompiler by unsafeLazy { JexlCompiler.new() }
+private val COMPILER_KEY = ContextKey.of<JexlCompiler>("JexlHelper.defaultCompiler")
+private val fallbackJexlCompiler: JexlCompiler by lazy { JexlCompiler.new() }
+
+val defaultJexlCompiler: JexlCompiler
+    get() {
+        val ctx = TabooLib.activeContextOrNull() ?: return fallbackJexlCompiler
+        return ctx.getOrPut(COMPILER_KEY) {
+            JexlCompiler.new().loader(ctx.pluginClassLoader).also {
+                ctx.addCloseable(AutoCloseable { ctx.remove(COMPILER_KEY) })
+            }
+        }
+    }
 
 /**
  * 将字符串编译为 JexlScript

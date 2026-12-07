@@ -9,6 +9,7 @@ import org.bukkit.entity.Villager
 import org.tabooproject.reflex.Reflex.Companion.getProperty
 import org.tabooproject.reflex.Reflex.Companion.invokeMethod
 import org.tabooproject.reflex.Reflex.Companion.setProperty
+import taboolib.common.TabooLib
 import taboolib.common.Test
 import taboolib.module.ai.*
 import taboolib.module.nms.MinecraftVersion
@@ -191,7 +192,7 @@ object TestSimpleAi : Test() {
         results += sandbox("AI:navigationMove(Location)") {
             val origin = prepareNavigationLocation(world)
             val navigationEntity = world.spawnEntity(origin, EntityType.VILLAGER) as Villager
-            val plugin = Bukkit.getPluginManager().getPlugin("TabooLibE2E") ?: error("E2E plugin is unavailable")
+            val plugin = resolveSchedulerPlugin()
             // Paper 会拒绝为同 tick 内尚未完成落地的新实体创建路径，等待实体稳定后验证真实导航行为。
             Bukkit.getScheduler().runTaskLater(plugin, Runnable {
                 try {
@@ -216,7 +217,7 @@ object TestSimpleAi : Test() {
             val origin = prepareNavigationLocation(world)
             val navigationEntity = world.spawnEntity(origin, EntityType.VILLAGER) as Villager
             val target = world.spawnEntity(origin.clone().add(3.0, 0.0, 0.0), EntityType.VILLAGER) as Villager
-            val plugin = Bukkit.getPluginManager().getPlugin("TabooLibE2E") ?: error("E2E plugin is unavailable")
+            val plugin = resolveSchedulerPlugin()
             // 等待导航实体与目标实体进入可寻路状态，避免把服务端实体初始化差异当作 API 失败。
             Bukkit.getScheduler().runTaskLater(plugin, Runnable {
                 try {
@@ -251,14 +252,16 @@ object TestSimpleAi : Test() {
             }
         }
         results += sandbox("AI:controllerLookAt(Entity)") {
+            var tempTarget: org.bukkit.entity.Entity? = null
             try {
                 resetSelectors()
-                val target = Bukkit.getOnlinePlayers().firstOrNull() ?: error("AI player target is unavailable")
+                val target = Bukkit.getOnlinePlayers().firstOrNull() ?: world.spawnEntity(mob.location.clone().add(2.0, 0.0, 2.0), EntityType.COW).also { tempTarget = it }
                 mob.controllerLookAt(target)
                 val controller = pathfinderExecutor.getControllerLook(mob)
                 check(controller.getProperty<Double>(controllerWantedX, remap = controllerLookRemap) == target.location.x)
                 check(controller.getProperty<Double>(controllerWantedZ, remap = controllerLookRemap) == target.location.z)
             } finally {
+                tempTarget?.remove()
                 resetSelectors()
             }
         }
@@ -320,7 +323,7 @@ object TestSimpleAi : Test() {
                 repeat(10) { selector.invokeMethod<Void>(tickMethod, remap = false) }
             }
             // continueExecute 返回 false 后，由 NMS GoalSelector 真实触发 resetTask。
-            val plugin = Bukkit.getPluginManager().getPlugin("TabooLibE2E") ?: error("E2E plugin is unavailable")
+            val plugin = resolveSchedulerPlugin()
             Bukkit.getScheduler().runTaskLater(plugin, Runnable {
                 try {
                     if (didShouldExecute && didContinueExecute && didStartTask && didUpdateTask && didResetTask) {
@@ -340,6 +343,16 @@ object TestSimpleAi : Test() {
             resetSelectors()
             mob.remove()
         }
+    }
+
+    private fun resolveSchedulerPlugin(): org.bukkit.plugin.Plugin {
+        val fromCtx = TabooLib.activeContextOrNull()?.nativePlugin as? org.bukkit.plugin.Plugin
+        if (fromCtx != null && fromCtx.isEnabled) {
+            return fromCtx
+        }
+        return Bukkit.getPluginManager().getPlugin("TabooLibE2E")
+            ?: Bukkit.getPluginManager().plugins.firstOrNull { it.isEnabled }
+            ?: error("No enabled Bukkit plugin is available for TestSimpleAi scheduler")
     }
 
     private fun prepareNavigationLocation(world: World): Location {

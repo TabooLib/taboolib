@@ -20,7 +20,8 @@ fun SkullMeta.getSkullValue(): String? {
  * @return 头颅皮肤的 URL，如果无法获取则返回 null。
  */
 fun SkullMeta.getSkinUrl(): String? {
-    val json = Base64.getDecoder().decode(getSkullValue()).toString(StandardCharsets.UTF_8)
+    val value = getSkullValue() ?: return null
+    val json = Base64.getDecoder().decode(value).toString(StandardCharsets.UTF_8)
     val matcher = pattern.matcher(json)
     return if (matcher.find()) matcher.group(1) else null
 }

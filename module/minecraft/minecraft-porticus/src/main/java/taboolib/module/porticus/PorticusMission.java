@@ -2,6 +2,8 @@ package taboolib.module.porticus;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import taboolib.common.TabooLib;
+import taboolib.common.runtime.PluginContext;
 
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -18,6 +20,8 @@ import java.util.function.Consumer;
  */
 public abstract class PorticusMission {
 
+    @Nullable
+    protected final PluginContext ownerCtx;
     protected final UUID uid;
 
     protected Consumer<String[]> consumer;
@@ -27,10 +31,19 @@ public abstract class PorticusMission {
     private long start;
 
     public PorticusMission() {
-        this(UUID.randomUUID());
+        this(TabooLib.activeContextOrNull(), UUID.randomUUID());
     }
 
     public PorticusMission(UUID uid) {
+        this(TabooLib.activeContextOrNull(), uid);
+    }
+
+    public PorticusMission(@Nullable PluginContext ownerCtx) {
+        this(ownerCtx, UUID.randomUUID());
+    }
+
+    public PorticusMission(@Nullable PluginContext ownerCtx, @NotNull UUID uid) {
+        this.ownerCtx = ownerCtx;
         this.uid = uid;
     }
 
@@ -47,8 +60,15 @@ public abstract class PorticusMission {
      * @param target 发送目标，根据服务端类型传入对应玩家对象，当 API 类型为 SERVER 时传入 ProxyPlayer 类型，为 CLIENT 时则传入 Player 类型。
      */
     public void run(@NotNull Object target) {
+        if (ownerCtx != null && ownerCtx.isClosed()) {
+            return;
+        }
         if (consumer != null || runnable != null) {
-            Porticus.INSTANCE.getMissions().add(this);
+            if (ownerCtx != null) {
+                Porticus.missionsFor(ownerCtx).add(this);
+            } else {
+                Porticus.INSTANCE.getMissions().add(this);
+            }
         }
         this.start = System.currentTimeMillis();
     }
@@ -128,6 +148,11 @@ public abstract class PorticusMission {
 
     public long getStart() {
         return start;
+    }
+
+    @Nullable
+    public PluginContext getOwnerCtx() {
+        return ownerCtx;
     }
 
     public long getTimeout() {

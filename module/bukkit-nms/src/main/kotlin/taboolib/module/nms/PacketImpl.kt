@@ -5,7 +5,6 @@ import org.tabooproject.reflex.Reflex.Companion.setProperty
 import taboolib.common.platform.function.warning
 import taboolib.common.util.orNull
 import taboolib.common.util.t
-import taboolib.platform.bukkit.Exchanges
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 
@@ -110,7 +109,7 @@ class PacketImpl(override var source: Any) : Packet() {
 
     companion object {
 
-        val spigotNameCache = Exchanges.getOrPut("packet_spigot_name_cache") { ConcurrentHashMap<String, Optional<String>>() }
-        val mojangNameCache = Exchanges.getOrPut("packet_mojang_name_cache") { ConcurrentHashMap<String, Optional<String>>() }
+        val spigotNameCache = ConcurrentHashMap<String, Optional<String>>()
+        val mojangNameCache = ConcurrentHashMap<String, Optional<String>>()
     }
 }

@@ -1,6 +1,6 @@
 dependencies {
-    compileOnly(project(":common"))
-    compileOnly(project(":common-util"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-util"))
     compileOnly(project(":module:bukkit-nms"))
     // 服务端
     compileOnly("ink.ptms:nms-all:1.0.0")

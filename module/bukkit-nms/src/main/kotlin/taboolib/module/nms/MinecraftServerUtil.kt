@@ -7,23 +7,66 @@ import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
 import org.tabooproject.reflex.Reflex.Companion.getProperty
-import taboolib.common.Inject
-import taboolib.common.io.runningClassMapWithoutLibrary
+import taboolib.common.TabooLib
+import taboolib.common.io.getRunningClassNames
+import taboolib.common.io.runningClassNames
+import taboolib.common.io.taboolibPath
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.reflect.ClassHelper
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.kernel.KernelHooks
+import taboolib.common.runtime.kernel.KernelHostHandler
 import taboolib.common.util.unsafeLazy
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val nmsProxyClassMap = ConcurrentHashMap<String, Class<*>>()
 
 private val nmsProxyInstanceMap = ConcurrentHashMap<String, Any>()
 
-private val packetPool = ConcurrentHashMap<String, ExecutorService>()
+private val PLUGIN_NMS_CLASS_MAP_KEY = ContextKey.of<ConcurrentHashMap<String, Class<*>>>("MinecraftServerUtil.nmsProxyClassMap")
+
+private val PLUGIN_NMS_INSTANCE_MAP_KEY = ContextKey.of<ConcurrentHashMap<String, Any>>("MinecraftServerUtil.nmsProxyInstanceMap")
+
+private fun isCorePoolLoader(loader: ClassLoader?): Boolean {
+    return loader == null || loader === TabooLib::class.java.classLoader || loader === AsmClassTranslation::class.java.classLoader
+}
+
+private fun resolveProxyOwnerContext(clazz: Class<*>, bindClass: String): PluginContext? {
+    if (!isCorePoolLoader(clazz.classLoader)) {
+        val byClass = TabooLib.contextOfOrNull(clazz)
+        if (byClass != null && !byClass.isClosed) {
+            return byClass
+        }
+    }
+    if (!bindClass.startsWith(taboolibPath)) {
+        val active = TabooLib.activeContextOrNull()
+        val activeCl = active?.pluginClassLoader
+        if (active != null && !active.isClosed && activeCl != null && !isCorePoolLoader(activeCl)) {
+            if (activeCl.getResource(bindClass.replace('.', '/') + ".class") != null) {
+                return active
+            }
+        }
+    }
+    return null
+}
+
+private val packetPool = ConcurrentHashMap<UUID, ExecutorService>()
+
+private fun newPacketExecutor(playerName: String): ExecutorService {
+    return Executors.newSingleThreadExecutor { task ->
+        Thread(task, "taboolib-packet-$playerName").apply { isDaemon = true }
+    }
+}
 
 /**
  * 服务器是否在运行
@@ -78,10 +121,13 @@ fun <T> nmsProxy(clazz: Class<T>, bind: String = "{name}Impl", vararg parameter:
 
 @Synchronized
 fun <T> nmsProxy(clazz: Class<T>, bind: String = "{name}Impl", parent: List<String> = emptyList(), vararg parameter: Any): T {
+    val bindClass = bind.replace("{name}", clazz.name)
+    val ownerCtx = resolveProxyOwnerContext(clazz, bindClass)
+    val instanceMap = ownerCtx?.getOrPut(PLUGIN_NMS_INSTANCE_MAP_KEY) { ConcurrentHashMap() } ?: nmsProxyInstanceMap
     val key = "${clazz.name}:$bind:${parameter.joinToString(",") { it.javaClass.name.toString() }}"
     // 从缓存中获取
-    if (nmsProxyInstanceMap.containsKey(key)) {
-        return nmsProxyInstanceMap[key] as T
+    if (instanceMap.containsKey(key)) {
+        return instanceMap[key] as T
     }
     // 获取合适的构造函数并创建实例
     fun <T> createInstance(clazz: Class<T>, parameters: Array<out Any>): T {
@@ -107,7 +153,7 @@ fun <T> nmsProxy(clazz: Class<T>, bind: String = "{name}Impl", parent: List<Stri
     // 获取代理类并实例化
     val newInstance = createInstance(nmsProxyClass(clazz, bind, parent), parameter)
     // 缓存实例
-    nmsProxyInstanceMap[key] = newInstance!!
+    instanceMap[key] = newInstance!!
     return newInstance
 }
 
@@ -127,21 +173,98 @@ fun <T> nmsProxyClass(clazz: Class<T>, bind: String = "{name}Impl", parent: List
 
 @Synchronized
 fun <T> nmsProxyClass(clazz: Class<T>, bind: String = "{name}Impl"): Class<T> {
+    val bindClass = bind.replace("{name}", clazz.name)
+    val ownerCtx = resolveProxyOwnerContext(clazz, bindClass)
+    val classMap = ownerCtx?.getOrPut(PLUGIN_NMS_CLASS_MAP_KEY) { ConcurrentHashMap() } ?: nmsProxyClassMap
     val key = "${clazz.name}:$bind"
     // 从缓存中获取
-    if (nmsProxyClassMap.containsKey(key)) {
-        return nmsProxyClassMap[key] as Class<T>
+    if (classMap.containsKey(key)) {
+        return classMap[key] as Class<T>
     }
-    // 生成代理类
-    val bindClass = bind.replace("{name}", clazz.name)
-    val newClass = AsmClassTranslation(bindClass).createNewClass()
-    // 同时生成所有的内部类
-    runningClassMapWithoutLibrary.filter { (name, _) -> name.startsWith("$bindClass\$") }.forEach { (name, _) ->
-        nmsProxyClassMap["$name:$bind"] = AsmClassTranslation(name).createNewClass()
+    // 生成代理类（插件/轻插件类在各自 PluginContext 的隔离 ScopedAsmClassLoader 中定义，卸载零泄漏）
+    val targetLoader = ownerCtx?.pluginClassLoader ?: clazz.classLoader.takeIf { !isCorePoolLoader(it) }
+    val defineLoader = ownerCtx?.let { AsmClassLoader.forContext(it) }
+    val isOriginal = ownerCtx?.isChild == true
+    val newClass = AsmClassTranslation(bindClass, targetLoader, isOriginal).createNewClass(defineLoader, ownerCtx)
+    // 从 bindClass 实际所在的 JAR/目录（涵盖共享 CorePool 模块 JAR、常规插件 JAR 与轻插件 JAR）发现全部 $ 内部类与 Lambda，
+    // 登记为子优先延迟转译加载，避免开服阶段同步读盘/校验/定义数十个未执行的内部 Lambda 类。
+    val innerNames = LinkedHashSet<String>()
+    discoverInnerClasses(bindClass, targetLoader ?: clazz.classLoader ?: AsmClassTranslation::class.java.classLoader, innerNames)
+    val scannedNames = if (ownerCtx != null) getRunningClassNames(ownerCtx) else runCatching { runningClassNames }.getOrDefault(emptySet())
+    scannedNames.forEach { name ->
+        if (name.startsWith("$bindClass\$")) {
+            innerNames += name
+        }
+    }
+    innerNames.forEach { name ->
+        val supplier = {
+            val loaded = AsmClassTranslation(name, targetLoader, isOriginal).createNewClass(defineLoader, ownerCtx)
+            classMap["$name:$bind"] = loaded
+            loaded
+        }
+        if (defineLoader != null) {
+            defineLoader.registerLazy(name, supplier)
+        } else {
+            AsmClassLoader.registerLazy(name, supplier)
+        }
     }
     // 缓存代理类
-    nmsProxyClassMap[key] = newClass
+    classMap[key] = newClass
     return newClass as Class<T>
+}
+
+private val jarInnerClassesCache = ConcurrentHashMap<String, List<String>>()
+
+private fun discoverInnerClasses(bindClass: String, preferredLoader: ClassLoader?, out: MutableSet<String>) {
+    val internalName = bindClass.replace('.', '/')
+    val resourcePath = "$internalName.class"
+    val innerPrefix = "$internalName\$"
+    val loaders = listOfNotNull(
+        preferredLoader,
+        AsmClassTranslation::class.java.classLoader,
+        TabooLib::class.java.classLoader,
+    ).distinct()
+    val url = loaders.firstNotNullOfOrNull { it.getResource(resourcePath) } ?: return
+    when (url.protocol) {
+        "jar" -> {
+            runCatching {
+                val conn = url.openConnection() as java.net.JarURLConnection
+                val jarPath = java.io.File(conn.jarFileURL.toURI())
+                val cacheKey = "${jarPath.absolutePath}|${jarPath.length()}|${jarPath.lastModified()}"
+                val allInners = jarInnerClassesCache.computeIfAbsent(cacheKey) {
+                    val found = ArrayList<String>()
+                    java.util.jar.JarFile(jarPath).use { jar ->
+                        val entries = jar.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
+                            val entryName = entry.name
+                            if (!entry.isDirectory && entryName.indexOf('$') >= 0 && entryName.endsWith(".class")) {
+                                found.add(entryName)
+                            }
+                        }
+                    }
+                    found
+                }
+                for (entryName in allInners) {
+                    if (entryName.startsWith(innerPrefix)) {
+                        out += entryName.removeSuffix(".class").replace('/', '.')
+                    }
+                }
+            }
+        }
+        "file" -> {
+            runCatching {
+                val classFile = java.io.File(url.toURI())
+                val parentDir = classFile.parentFile ?: return@runCatching
+                val simplePrefix = internalName.substringAfterLast('/') + "$"
+                val pkgPrefix = bindClass.substringBeforeLast('.', "")
+                parentDir.listFiles { f -> f.isFile && f.name.startsWith(simplePrefix) && f.name.endsWith(".class") }?.forEach { f ->
+                    val simpleName = f.name.removeSuffix(".class")
+                    out += if (pkgPrefix.isEmpty()) simpleName else "$pkgPrefix.$simpleName"
+                }
+            }
+        }
+    }
 }
 
 inline fun <reified T> nmsProxyClass(bind: String = "{name}Impl", parent: List<String> = emptyList()): Class<T> {
@@ -173,15 +296,31 @@ fun Player.sendBundlePacket(packet: List<Any>): CompletableFuture<Void> {
  */
 fun Player.sendPacket(packet: Any): CompletableFuture<Void> {
     val future = CompletableFuture<Void>()
-    val pool = packetPool.computeIfAbsent(name) { Executors.newSingleThreadExecutor() }
-    pool.submit {
-        try {
-            sendPacketBlocking(packet)
-            future.complete(null)
-        } catch (e: Throwable) {
-            future.completeExceptionally(e)
-            e.printStackTrace()
+    if (!isOnline) {
+        future.completeExceptionally(IllegalStateException("Player $name is offline"))
+        return future
+    }
+    PoolListener.ensureRegistered()
+    val pool = packetPool.computeIfAbsent(uniqueId) { newPacketExecutor(name) }
+    if (!isOnline) {
+        if (packetPool.remove(uniqueId, pool)) {
+            pool.shutdownNow()
         }
+        future.completeExceptionally(IllegalStateException("Player $name is offline"))
+        return future
+    }
+    try {
+        pool.submit {
+            try {
+                sendPacketBlocking(packet)
+                future.complete(null)
+            } catch (e: Throwable) {
+                future.completeExceptionally(e)
+                e.printStackTrace()
+            }
+        }
+    } catch (e: RejectedExecutionException) {
+        future.completeExceptionally(e)
     }
     return future
 }
@@ -217,17 +356,41 @@ fun Player.sendPacketBlocking(packet: Any) {
 /**
  * 监听器
  */
-@Inject
+@KernelScoped
 @PlatformSide(Platform.BUKKIT)
 private object PoolListener {
 
+    private val hookRegistered = AtomicBoolean(false)
+
+    private val kernelHostHandler = object : KernelHostHandler {
+
+        override fun id(): String = "taboolib.module.nms.PacketPool"
+
+        override fun onKernelStart(hostContext: PluginContext) {}
+
+        override fun onHostHandoff(oldHost: PluginContext, newHost: PluginContext) {}
+
+        override fun onKernelStop(lastHost: PluginContext) {
+            val pools = ArrayList(packetPool.values)
+            packetPool.clear()
+            pools.forEach { runCatching { it.shutdownNow() } }
+        }
+    }
+
+    fun ensureRegistered() {
+        if (hookRegistered.compareAndSet(false, true)) {
+            KernelHooks.registerKernelHandler(kernelHostHandler)
+        }
+    }
+
     @SubscribeEvent
     private fun onJoin(e: PlayerJoinEvent) {
-        packetPool.computeIfAbsent(e.player.name) { Executors.newSingleThreadExecutor() }
+        ensureRegistered()
+        packetPool.computeIfAbsent(e.player.uniqueId) { newPacketExecutor(e.player.name) }
     }
 
     @SubscribeEvent
     private fun onQuit(e: PlayerQuitEvent) {
-        packetPool.remove(e.player.name)?.shutdownNow()
+        packetPool.remove(e.player.uniqueId)?.shutdownNow()
     }
 }

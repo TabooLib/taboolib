@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -90,6 +89,9 @@ public class Arc extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || !Double.isFinite(startAngle) || !Double.isFinite(angle)) {
+            return points;
+        }
         for (double i = startAngle; i < angle; i += step) {
             double radians = Math.toRadians(i);
             double x = radius * Math.cos(radians);
@@ -111,6 +113,9 @@ public class Arc extends ParticleObj implements Playable {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step) || !Double.isFinite(startAngle) || !Double.isFinite(angle)) {
+            return;
+        }
         for (double i = startAngle; i < angle; i += step) {
             double radians = Math.toRadians(i);
             double x = radius * Math.cos(radians);
@@ -121,9 +126,12 @@ public class Arc extends ParticleObj implements Playable {
 
     @Override
     public void play() {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         currentAngle = startAngle;
 
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
             if (currentAngle > angle) {
                 task.cancel();

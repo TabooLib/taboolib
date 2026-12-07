@@ -1,7 +1,6 @@
 package taboolib.module.effect.renderer;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -41,11 +40,15 @@ public class GeneralEquationRenderer extends ParticleObj implements Playable {
         this.minX = minX;
         this.maxX = maxX;
         this.dx = dx;
+        this.currentX = minX;
     }
 
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (dx <= 0 || !Double.isFinite(dx)) {
+            return points;
+        }
         for (double x = minX; x < maxX; x += dx) {
             points.add(getOrigin().clone().add(x, function.apply(x), 0));
         }
@@ -66,6 +69,9 @@ public class GeneralEquationRenderer extends ParticleObj implements Playable {
 
     @Override
     public void show() {
+        if (dx <= 0 || !Double.isFinite(dx)) {
+            return;
+        }
         for (double x = minX; x < maxX; x += dx) {
             spawnParticle(getOrigin().clone().add(x, function.apply(x), 0));
         }
@@ -73,13 +79,17 @@ public class GeneralEquationRenderer extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        if (dx <= 0 || !Double.isFinite(dx)) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
             if (currentX > maxX) {
                 task.cancel();
+                return Unit.INSTANCE;
             }
-            currentX += dx;
             spawnParticle(getOrigin().clone().add(currentX, function.apply(currentX), 0));
+            currentX += dx;
             return Unit.INSTANCE;
         });
     }

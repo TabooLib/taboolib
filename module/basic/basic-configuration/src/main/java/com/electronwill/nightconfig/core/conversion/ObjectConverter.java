@@ -8,6 +8,7 @@ import org.tabooproject.reflex.ClassMethod;
 import org.tabooproject.reflex.Reflex;
 import org.tabooproject.reflex.ReflexClass;
 import org.tabooproject.reflex.UnsafeAccess;
+import taboolib.common.TabooLib;
 import taboolib.module.configuration.*;
 
 import java.lang.reflect.Type;
@@ -181,7 +182,7 @@ public final class ObjectConverter {
                         destination.set(path, ((ConvertResult.Success) result).getValue());
                         continue;
                     } else if (result instanceof ConvertResult.Failure) {
-                        ((ConvertResult.Failure) result).getException().printStackTrace();
+                        TabooLib.warning("InnerConverter failed for field " + field + ": " + ((ConvertResult.Failure) result).getException().getMessage());
                         continue;
                     }
                 }
@@ -291,7 +292,7 @@ public final class ObjectConverter {
                         UnsafeAccess.INSTANCE.put(object, field, ((ConvertResult.Success) result).getValue());
                         continue;
                     } else if (result instanceof ConvertResult.Failure) {
-                        ((ConvertResult.Failure) result).getException().printStackTrace();
+                        TabooLib.warning("InnerConverter failed for field " + field + ": " + ((ConvertResult.Failure) result).getException().getMessage());
                         continue;
                     }
                 }
@@ -552,17 +553,7 @@ public final class ObjectConverter {
      * 获取字段的转换器
      */
     private Converter getConverter(Field field) {
-        // 优先获取 @Converter 注解
-        Converter converter = AnnotationUtils.getConverter(field);
-        if (converter != null) return converter;
-        // 已知的包装类型
-        if (UUID.class == field.getType()) {
-            return new UUIDConverter();
-        }
-        if (Map.class.isAssignableFrom(field.getType())) {
-            return new MapConverter();
-        }
-        return null;
+        return AnnotationUtils.getConverter(field);
     }
 
     /**

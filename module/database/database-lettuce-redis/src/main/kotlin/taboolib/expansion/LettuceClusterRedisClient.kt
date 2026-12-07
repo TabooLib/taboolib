@@ -18,244 +18,265 @@ import io.lettuce.core.support.AsyncConnectionPoolSupport
 import io.lettuce.core.support.BoundedAsyncPool
 import io.lettuce.core.support.ConnectionPoolSupport
 import org.apache.commons.pool2.impl.GenericObjectPool
+import taboolib.common.TabooLib
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.t
 import taboolib.expansion.lettuce.IRedisChannel
 import taboolib.expansion.lettuce.IRedisClient
 import taboolib.expansion.lettuce.cluster.IRedisClusterCommand
 import taboolib.expansion.lettuce.cluster.IRedisClusterPubSub
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
-import kotlin.collections.plusAssign
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.toJavaDuration
 
 @Suppress("DuplicatedCode")
-class LettuceClusterRedisClient(val redisConfig: LettuceRedisConfig): IRedisClient, IRedisChannel, IRedisClusterCommand, IRedisClusterPubSub {
+class LettuceClusterRedisClient(val redisConfig: LettuceRedisConfig) : IRedisClient, IRedisChannel, IRedisClusterCommand, IRedisClusterPubSub {
 
-    lateinit var client: RedisClusterClient
+    @Volatile
+    var client: RedisClusterClient? = null
+    @Volatile
+    var pool: GenericObjectPool<StatefulRedisClusterConnection<String, String>>? = null
+    @Volatile
+    var asyncPool: BoundedAsyncPool<StatefulRedisClusterConnection<String, String>>? = null
+    @Volatile
+    var pubSubConnection: StatefulRedisClusterPubSubConnection<String, String>? = null
+    @Volatile
+    var resources: DefaultClientResources? = null
 
-    lateinit var pool: GenericObjectPool<StatefulRedisClusterConnection<String, String>>
-    lateinit var asyncPool: BoundedAsyncPool<StatefulRedisClusterConnection<String, String>>
-
-    lateinit var pubSubConnection: StatefulRedisClusterPubSubConnection<String, String>
-    lateinit var resources: DefaultClientResources
+    private val stopped = AtomicBoolean(false)
 
     @OptIn(ExperimentalStdlibApi::class)
     override fun start(autoRelease: Boolean): CompletableFuture<Void> {
         val completableFuture = CompletableFuture<Void>()
-        val resource = DefaultClientResources.builder()
-
-        if (redisConfig.ioThreadPoolSize != 0) {
-            resource.ioThreadPoolSize(redisConfig.ioThreadPoolSize)
-        }
-        if (redisConfig.computationThreadPoolSize != 0) {
-            resource.computationThreadPoolSize(redisConfig.computationThreadPoolSize)
-        }
-
-        val cluster = redisConfig.cluster
-
-        val uris = cluster.nodes.map {
-            it.redisURIBuilder().build()
-        }
-        val clientOptions = ClusterClientOptions.builder()
-
-        if (redisConfig.ssl) {
-            clientOptions.sslOptions(redisConfig.sslOptions)
-        }
-
-        val topologyRefreshOptions = ClusterTopologyRefreshOptions.builder()
-            .enablePeriodicRefresh(cluster.enablePeriodicRefresh)
-            .refreshTriggersReconnectAttempts(cluster.refreshTriggersReconnectAttempts)
-            .dynamicRefreshSources(cluster.dynamicRefreshSources)
-            .closeStaleConnections(cluster.closeStaleConnections)
-
-        // Lettuce 7.0+ 默认启用所有自适应触发器，需要禁用未配置的触发器
-        val configuredTriggers = cluster.enableAdaptiveRefreshTrigger.toSet()
-        if (configuredTriggers.isEmpty()) {
-            // 如果未配置任何触发器，禁用所有
-            topologyRefreshOptions.disableAllAdaptiveRefreshTriggers()
-        } else {
-            // 禁用未配置的触发器
-            val triggersToDisable = ClusterTopologyRefreshOptions.RefreshTrigger.values()
-                .filter { it !in configuredTriggers }
-                .toTypedArray()
-            if (triggersToDisable.isNotEmpty()) {
-                topologyRefreshOptions.disableAdaptiveRefreshTrigger(*triggersToDisable)
+        stopped.set(false)
+        try {
+            val resource = DefaultClientResources.builder()
+            if (redisConfig.ioThreadPoolSize != 0) {
+                resource.ioThreadPoolSize(redisConfig.ioThreadPoolSize)
             }
-        }
+            if (redisConfig.computationThreadPoolSize != 0) {
+                resource.computationThreadPoolSize(redisConfig.computationThreadPoolSize)
+            }
 
-        cluster.adaptiveRefreshTriggersTimeout?.toJavaDuration()?.let { topologyRefreshOptions.adaptiveRefreshTriggersTimeout(it) }
-        cluster.refreshPeriod?.toJavaDuration()?.let { topologyRefreshOptions.refreshPeriod(it) }
-        clientOptions
-            .topologyRefreshOptions(topologyRefreshOptions.build())
-            .autoReconnect(redisConfig.autoReconnect)
-            .maxRedirects(cluster.maxRedirects)
-            .validateClusterNodeMembership(cluster.validateClusterNodeMembership)
-            .pingBeforeActivateConnection(redisConfig.pingBeforeActivateConnection)
+            val cluster = redisConfig.cluster
+            val uris = cluster.nodes.map { it.redisURIBuilder().build() }
+            val clientOptions = ClusterClientOptions.builder()
 
-        resources = resource.build()
-        client = RedisClusterClient.create(resources, uris)
-        client.setOptions(clientOptions.build())
+            if (redisConfig.ssl) {
+                clientOptions.sslOptions(redisConfig.sslOptions)
+            }
 
-        // 连接 pub/sub 通道
-        pubSubConnection = client.connectPubSub()
-        // 连接同步
-        pool = ConnectionPoolSupport.createGenericObjectPool(
-            { client.connect().apply {
-                if (redisConfig.enableSlaves) {
-                    val slaves = redisConfig.slaves
-                    readFrom = slaves.readFrom
+            val topologyRefreshOptions = ClusterTopologyRefreshOptions.builder()
+                .enablePeriodicRefresh(cluster.enablePeriodicRefresh)
+                .refreshTriggersReconnectAttempts(cluster.refreshTriggersReconnectAttempts)
+                .dynamicRefreshSources(cluster.dynamicRefreshSources)
+                .closeStaleConnections(cluster.closeStaleConnections)
+
+            val configuredTriggers = cluster.enableAdaptiveRefreshTrigger.toSet()
+            if (configuredTriggers.isEmpty()) {
+                topologyRefreshOptions.disableAllAdaptiveRefreshTriggers()
+            } else {
+                val triggersToDisable = ClusterTopologyRefreshOptions.RefreshTrigger.values()
+                    .filter { it !in configuredTriggers }
+                    .toTypedArray()
+                if (triggersToDisable.isNotEmpty()) {
+                    topologyRefreshOptions.disableAdaptiveRefreshTrigger(*triggersToDisable)
                 }
-            } },
-            redisConfig.pool.clusterPoolConfig()
-        )
-        // 连接异步
-        AsyncConnectionPoolSupport.createBoundedObjectPoolAsync(
-            { client.connectAsync(StringCodec.UTF8).whenComplete { v, _ ->
-                if (redisConfig.enableSlaves) {
-                    val slaves = redisConfig.slaves
-                    v.readFrom = slaves.readFrom
+            }
+
+            cluster.adaptiveRefreshTriggersTimeout?.toJavaDuration()?.let { topologyRefreshOptions.adaptiveRefreshTriggersTimeout(it) }
+            cluster.refreshPeriod?.toJavaDuration()?.let { topologyRefreshOptions.refreshPeriod(it) }
+            clientOptions
+                .topologyRefreshOptions(topologyRefreshOptions.build())
+                .autoReconnect(redisConfig.autoReconnect)
+                .maxRedirects(cluster.maxRedirects)
+                .validateClusterNodeMembership(cluster.validateClusterNodeMembership)
+                .pingBeforeActivateConnection(redisConfig.pingBeforeActivateConnection)
+
+            val builtResources = resource.build()
+            resources = builtResources
+            val createdClient = RedisClusterClient.create(builtResources, uris)
+            createdClient.setOptions(clientOptions.build())
+            client = createdClient
+            pubSubConnection = createdClient.connectPubSub()
+            if (autoRelease) {
+                LettuceRedis.clusterClients += this
+            }
+
+            pool = ConnectionPoolSupport.createGenericObjectPool(
+                {
+                    createdClient.connect().apply {
+                        if (redisConfig.enableSlaves) {
+                            val slaves = redisConfig.slaves
+                            readFrom = slaves.readFrom
+                        }
+                    }
+                },
+                redisConfig.pool.clusterPoolConfig()
+            )
+            AsyncConnectionPoolSupport.createBoundedObjectPoolAsync(
+                {
+                    createdClient.connectAsync(StringCodec.UTF8).whenComplete { v, _ ->
+                        if (v != null && redisConfig.enableSlaves) {
+                            val slaves = redisConfig.slaves
+                            v.readFrom = slaves.readFrom
+                        }
+                    }
+                },
+                redisConfig.asyncPool.poolConfig()
+            ).whenComplete { poolObj, err ->
+                if (err != null) {
+                    runCatching { stop() }
+                    completableFuture.completeExceptionally(err)
+                } else if (stopped.get()) {
+                    runCatching { poolObj?.close() }
+                    completableFuture.completeExceptionally(CancellationException("LettuceClusterRedisClient stopped during startup"))
+                } else {
+                    asyncPool = poolObj
+                    completableFuture.complete(null)
                 }
-            } },
-            redisConfig.asyncPool.poolConfig()
-        ).thenAccept {
-            asyncPool = it
-            completableFuture.complete(null)
-        }
-        if (autoRelease) {
-            LettuceRedis.clusterClients += this
+            }
+        } catch (t: Throwable) {
+            runCatching { stop() }
+            completableFuture.completeExceptionally(t)
         }
         return completableFuture
     }
 
     @OptIn(ExperimentalStdlibApi::class)
     override fun startSync(autoRelease: Boolean) {
-        val resource = DefaultClientResources.builder()
-
-        if (redisConfig.ioThreadPoolSize != 0) {
-            resource.ioThreadPoolSize(redisConfig.ioThreadPoolSize)
-        }
-        if (redisConfig.computationThreadPoolSize != 0) {
-            resource.computationThreadPoolSize(redisConfig.computationThreadPoolSize)
-        }
-
-        val cluster = redisConfig.cluster
-
-        val uris = cluster.nodes.map {
-            it.redisURIBuilder().build()
-        }
-        val clientOptions = ClusterClientOptions.builder()
-
-        if (redisConfig.ssl) {
-            clientOptions.sslOptions(redisConfig.sslOptions)
-        }
-
-        val topologyRefreshOptions = ClusterTopologyRefreshOptions.builder()
-            .enablePeriodicRefresh(cluster.enablePeriodicRefresh)
-            .refreshTriggersReconnectAttempts(cluster.refreshTriggersReconnectAttempts)
-            .dynamicRefreshSources(cluster.dynamicRefreshSources)
-            .closeStaleConnections(cluster.closeStaleConnections)
-
-        // Lettuce 7.0+ 默认启用所有自适应触发器，需要禁用未配置的触发器
-        val configuredTriggers = cluster.enableAdaptiveRefreshTrigger.toSet()
-        if (configuredTriggers.isEmpty()) {
-            // 如果未配置任何触发器，禁用所有
-            topologyRefreshOptions.disableAllAdaptiveRefreshTriggers()
-        } else {
-            // 禁用未配置的触发器
-            val triggersToDisable = ClusterTopologyRefreshOptions.RefreshTrigger.values()
-                .filter { it !in configuredTriggers }
-                .toTypedArray()
-            if (triggersToDisable.isNotEmpty()) {
-                topologyRefreshOptions.disableAdaptiveRefreshTrigger(*triggersToDisable)
+        stopped.set(false)
+        try {
+            val resource = DefaultClientResources.builder()
+            if (redisConfig.ioThreadPoolSize != 0) {
+                resource.ioThreadPoolSize(redisConfig.ioThreadPoolSize)
             }
-        }
+            if (redisConfig.computationThreadPoolSize != 0) {
+                resource.computationThreadPoolSize(redisConfig.computationThreadPoolSize)
+            }
 
-        cluster.adaptiveRefreshTriggersTimeout?.toJavaDuration()?.let { topologyRefreshOptions.adaptiveRefreshTriggersTimeout(it) }
-        cluster.refreshPeriod?.toJavaDuration()?.let { topologyRefreshOptions.refreshPeriod(it) }
-        clientOptions
-            .topologyRefreshOptions(topologyRefreshOptions.build())
-            .autoReconnect(redisConfig.autoReconnect)
-            .maxRedirects(cluster.maxRedirects)
-            .validateClusterNodeMembership(cluster.validateClusterNodeMembership)
-            .pingBeforeActivateConnection(redisConfig.pingBeforeActivateConnection)
+            val cluster = redisConfig.cluster
+            val uris = cluster.nodes.map { it.redisURIBuilder().build() }
+            val clientOptions = ClusterClientOptions.builder()
 
-        resources = resource.build()
-        client = RedisClusterClient.create(resources, uris)
-        client.setOptions(clientOptions.build())
+            if (redisConfig.ssl) {
+                clientOptions.sslOptions(redisConfig.sslOptions)
+            }
 
-        // 连接 pub/sub 通道
-        pubSubConnection = client.connectPubSub()
-        // 连接同步
-        pool = ConnectionPoolSupport.createGenericObjectPool(
-            { client.connect().apply {
-                if (redisConfig.enableSlaves) {
-                    val slaves = redisConfig.slaves
-                    readFrom = slaves.readFrom
+            val topologyRefreshOptions = ClusterTopologyRefreshOptions.builder()
+                .enablePeriodicRefresh(cluster.enablePeriodicRefresh)
+                .refreshTriggersReconnectAttempts(cluster.refreshTriggersReconnectAttempts)
+                .dynamicRefreshSources(cluster.dynamicRefreshSources)
+                .closeStaleConnections(cluster.closeStaleConnections)
+
+            val configuredTriggers = cluster.enableAdaptiveRefreshTrigger.toSet()
+            if (configuredTriggers.isEmpty()) {
+                topologyRefreshOptions.disableAllAdaptiveRefreshTriggers()
+            } else {
+                val triggersToDisable = ClusterTopologyRefreshOptions.RefreshTrigger.values()
+                    .filter { it !in configuredTriggers }
+                    .toTypedArray()
+                if (triggersToDisable.isNotEmpty()) {
+                    topologyRefreshOptions.disableAdaptiveRefreshTrigger(*triggersToDisable)
                 }
-            } },
-            redisConfig.pool.clusterPoolConfig()
-        )
-        // 连接异步（同步方式创建）
-        asyncPool = AsyncConnectionPoolSupport.createBoundedObjectPool(
-            { client.connectAsync(StringCodec.UTF8).whenComplete { v, _ ->
-                if (redisConfig.enableSlaves) {
-                    val slaves = redisConfig.slaves
-                    v.readFrom = slaves.readFrom
-                }
-            } },
-            redisConfig.asyncPool.poolConfig()
-        )
-        if (autoRelease) {
-            LettuceRedis.clusterClients += this
+            }
+
+            cluster.adaptiveRefreshTriggersTimeout?.toJavaDuration()?.let { topologyRefreshOptions.adaptiveRefreshTriggersTimeout(it) }
+            cluster.refreshPeriod?.toJavaDuration()?.let { topologyRefreshOptions.refreshPeriod(it) }
+            clientOptions
+                .topologyRefreshOptions(topologyRefreshOptions.build())
+                .autoReconnect(redisConfig.autoReconnect)
+                .maxRedirects(cluster.maxRedirects)
+                .validateClusterNodeMembership(cluster.validateClusterNodeMembership)
+                .pingBeforeActivateConnection(redisConfig.pingBeforeActivateConnection)
+
+            val builtResources = resource.build()
+            resources = builtResources
+            val createdClient = RedisClusterClient.create(builtResources, uris)
+            createdClient.setOptions(clientOptions.build())
+            client = createdClient
+            pubSubConnection = createdClient.connectPubSub()
+
+            pool = ConnectionPoolSupport.createGenericObjectPool(
+                {
+                    createdClient.connect().apply {
+                        if (redisConfig.enableSlaves) {
+                            val slaves = redisConfig.slaves
+                            readFrom = slaves.readFrom
+                        }
+                    }
+                },
+                redisConfig.pool.clusterPoolConfig()
+            )
+            asyncPool = AsyncConnectionPoolSupport.createBoundedObjectPool(
+                {
+                    createdClient.connectAsync(StringCodec.UTF8).whenComplete { v, _ ->
+                        if (v != null && redisConfig.enableSlaves) {
+                            val slaves = redisConfig.slaves
+                            v.readFrom = slaves.readFrom
+                        }
+                    }
+                },
+                redisConfig.asyncPool.poolConfig()
+            )
+            if (autoRelease) {
+                LettuceRedis.clusterClients += this
+            }
+        } catch (t: Throwable) {
+            runCatching { stop() }
+            throw t
         }
     }
 
     override fun stop() {
-        pubSubConnection.close()
-        asyncPool.close()
-        pool.close()
-        client.shutdown()
-        resources.shutdown()
+        if (!stopped.compareAndSet(false, true)) return
+        runCatching { pubSubConnection?.close() }
+        runCatching { asyncPool?.close() }
+        runCatching { pool?.close() }
+        runCatching { client?.shutdown() }
+        runCatching { resources?.shutdown() }
+        pubSubConnection = null
+        asyncPool = null
+        pool = null
+        client = null
+        resources = null
     }
 
     override fun <T> useCommands(block: (RedisClusterCommands<String, String>) -> T): T? {
-        return useConnection {
-            block(it.sync())
-        }
+        return useConnection(useCluster = { block(it.sync()) })
     }
 
     override fun <T> useAsyncCommands(block: (RedisClusterAsyncCommands<String, String>) -> T): CompletableFuture<T?> {
-        return useAsyncConnection {
-            block(it.async())
-        }
+        return useAsyncConnection(useCluster = { block(it.async()) })
     }
 
     override fun <T> useReactiveCommands(block: (RedisClusterReactiveCommands<String, String>) -> T): CompletableFuture<T?> {
-        return useAsyncConnection {
-            block(it.reactive())
-        }
+        return useAsyncConnection(useCluster = { block(it.reactive()) })
     }
 
     override fun <T> useClusterPubSubCommands(block: (RedisClusterPubSubCommands<String, String>) -> T): T? {
-        return block(pubSubConnection.sync())
+        return pubSubConnection?.let { block(it.sync()) }
     }
 
     override fun <T> useClusterPubSubAsyncCommands(block: (RedisClusterPubSubAsyncCommands<String, String>) -> T): T? {
-        return block(pubSubConnection.async())
+        return pubSubConnection?.let { block(it.async()) }
     }
 
     override fun <T> useClusterPubSubReactiveCommands(block: (RedisClusterPubSubReactiveCommands<String, String>) -> T): T? {
-        return block(pubSubConnection.reactive())
+        return pubSubConnection?.let { block(it.reactive()) }
     }
 
-    // sync
     override fun <T> useConnection(
         use: ((StatefulRedisConnection<String, String>) -> T)?,
         useCluster: ((StatefulRedisClusterConnection<String, String>) -> T)?
     ): T? {
-        if (useCluster == null) return null
+        if (useCluster == null || stopped.get()) return null
+        val targetPool = pool ?: return null
         val connection = try {
-            pool.borrowObject()
+            targetPool.borrowObject()
         } catch (e: Exception) {
             warning(
                 """
@@ -277,22 +298,38 @@ class LettuceClusterRedisClient(val redisConfig: LettuceRedisConfig): IRedisClie
             )
             null
         } finally {
-            pool.returnObject(connection)
+            targetPool.returnObject(connection)
         }
     }
 
-    // async
+    private fun logWarning(ctx: PluginContext?, message: String) {
+        runCatching {
+            if (ctx != null && !ctx.isClosed) {
+                ScopedContext.runWith(ctx) { warning(message) }
+            } else {
+                warning(message)
+            }
+        }
+    }
+
     override fun <T> useAsyncConnection(
         use: ((StatefulRedisConnection<String, String>) -> T)?,
         useCluster: ((StatefulRedisClusterConnection<String, String>) -> T)?
     ): CompletableFuture<T?> {
-        if (useCluster == null) return CompletableFuture.completedFuture(null)
+        if (useCluster == null || stopped.get()) return CompletableFuture.completedFuture(null)
+        val targetPool = asyncPool ?: return CompletableFuture.completedFuture(null)
+        val ctx = TabooLib.activeContextOrNull()
         return try {
-            asyncPool.acquire().thenApply { connection ->
+            targetPool.acquire().thenApply { connection ->
                 try {
-                    useCluster(connection)
+                    if (ctx != null && !ctx.isClosed) {
+                        ScopedContext.callWith(ctx) { useCluster(connection) }
+                    } else {
+                        useCluster(connection)
+                    }
                 } catch (e: Exception) {
-                    warning(
+                    logWarning(
+                        ctx,
                         """
                             Redis 操作失败 原因：${e.message}。
                             Redis operation failed: ${e.message}.
@@ -300,11 +337,21 @@ class LettuceClusterRedisClient(val redisConfig: LettuceRedisConfig): IRedisClie
                     )
                     null
                 } finally {
-                    asyncPool.release(connection)
+                    targetPool.release(connection)
                 }
+            }.exceptionally { e ->
+                logWarning(
+                    ctx,
+                    """
+                        获取连接失败 原因：${e.message}。
+                        Failed to acquire connection: ${e.message}.
+                    """.t()
+                )
+                null
             }
         } catch (e: Exception) {
-            warning(
+            logWarning(
+                ctx,
                 """
                     获取连接失败 原因：${e.message}。
                     Failed to borrow connection: ${e.message}.

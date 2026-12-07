@@ -1,7 +1,6 @@
 package taboolib.e2e
 
 import org.bukkit.event.player.PlayerJoinEvent
-import taboolib.common.Inject
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.platform.function.info
@@ -11,7 +10,6 @@ import taboolib.common.platform.function.info
  *
  * @author sky
  */
-@Inject
 object E2EPlayerListener {
 
     private var hasTriggered = false

@@ -4,21 +4,19 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.bukkit.entity.Player
 import org.tabooproject.reflex.Reflex.Companion.getProperty
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
-import taboolib.common.PrimitiveIO
+import taboolib.common.TabooLib
 import taboolib.common.io.digest
 import taboolib.common.io.newFile
 import taboolib.common.platform.Awake
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.function.info
-import taboolib.common.util.MatrixList
 import taboolib.common.util.t
-import taboolib.platform.bukkit.Exchanges
 import java.io.File
 import java.net.URL
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 获取玩家对应的语言文件
@@ -39,7 +37,6 @@ fun Player.getMinecraftLanguageFile(): MinecraftLanguage.LanguageFile? {
  * @author 坏黑
  * @since 2023/8/6 02:44
  */
-@Inject
 @PlatformSide(Platform.BUKKIT)
 object MinecraftLanguage {
 
@@ -128,68 +125,67 @@ object MinecraftLanguage {
     /** 支持的语言文件 */
     val supportedLanguage = arrayListOf("zh_cn", "zh_tw", "en_gb")
 
-    /** 语言文件 */
-    val files = hashMapOf<String, LanguageFile>()
+    private val _files = ConcurrentHashMap<String, LanguageFile>()
+
+    /** 语言文件（首次读取时按需加载，保持兼容直接访问 MinecraftLanguage.files 的旧用法） */
+    val files: ConcurrentHashMap<String, LanguageFile>
+        get() {
+            ensureLoaded()
+            return _files
+        }
+
+    @Volatile
+    private var loaded = false
 
     /**
-     * 获取语言文件
+     * 获取语言文件（按需首次加载，避免在插件 INIT 主线程或启动高负载期提前解析 ~1.7 MB 原版语言 JSON）
      */
     fun getLanguageFile(locale: String): LanguageFile? {
-        return if (locale == "en_us") files["en_gb"] else files[locale]
+        ensureLoaded()
+        return if (locale == "en_us") _files["en_gb"] else _files[locale]
     }
 
     /**
      * 获取默认语言文件
      */
     fun getDefaultLanguageFile(): LanguageFile? {
-        return files["zh_cn"]
+        ensureLoaded()
+        return _files["zh_cn"]
     }
 
-    @Awake(LifeCycle.INIT)
-    private fun init() {
-        // 访问内存中的共享文件
-        if (loadFilesFromExchange()) {
+    private fun ensureLoaded() {
+        if (loaded || _files.isNotEmpty()) {
             return
         }
-        // 检查本地文件是否有效
-        if (!checkFiles()) {
-            info(
-                """
-                    正在下载 Minecraft 语言文件 ...
-                    Downloading Minecraft language files ...
-                """.t()
-            )
-            try {
-                // 先从国内镜像源下载
-                downloadFiles()
-            } catch (_: Throwable) {
-                // 从国内镜像源下载出错, 再次尝试使用官方源下载
-                useMirror = false
-                downloadFiles()
-            }
-        }
-        // 加载本地文件
-        loadFiles()
-        saveExchanges()
+        loadSync()
     }
 
-    /** 从 Exchanges 空间中获取语言文件，跳过 I/O 过程 */
-    private fun loadFilesFromExchange(): Boolean {
-        if (Exchanges.MINECRAFT_LANGUAGE in Exchanges) {
-            val map = Exchanges.get<MatrixList<Any>>(Exchanges.MINECRAFT_LANGUAGE)
-            if (MinecraftVersion.isHigher(MinecraftVersion.V1_12)) {
-                map.forEach { files[it[0] as String] = LanguageFile.FormatJson(it[1] as File, it[2] as JsonObject) }
-            } else {
-                map.forEach { files[it[0] as String] = LanguageFile.FormatProperties(it[1] as File, it[2] as Properties) }
+    private fun loadSync() {
+        synchronized(this) {
+            if (loaded || _files.isNotEmpty()) {
+                return
             }
-            return true
+            // 检查本地文件是否有效
+            if (!checkFiles()) {
+                info(
+                    """
+                        正在下载 Minecraft 语言文件 ...
+                        Downloading Minecraft language files ...
+                    """.t()
+                )
+                try {
+                    // 先从国内镜像源下载
+                    downloadFiles()
+                } catch (_: Throwable) {
+                    // 从国内镜像源下载出错, 再次尝试使用官方源下载
+                    useMirror = false
+                    downloadFiles()
+                }
+            }
+            // 加载本地文件
+            loadFiles()
+            loaded = true
         }
-        return false
-    }
-
-    /** 将已加载的语言文件写入到 Exchange 空间 */
-    private fun saveExchanges() {
-        Exchanges[Exchanges.MINECRAFT_LANGUAGE] = files.map { (k, v) -> listOf(k, v.sourceFile, v.container) }
     }
 
     /** 检查语言文件 */
@@ -219,37 +215,40 @@ object MinecraftLanguage {
                         "minecraft/lang/$language.lang",
                         "minecraft/lang/$language.json",
                     )
+                    var found = false
                     for (name in names) {
                         if (objects[name] != null) {
+                            found = true
                             val langHash = objects[name].asJsonObject["hash"].asString
                             // 检查文件是否有效
                             val file = getFile(language)
                             if (file.exists() && file.length() > 0) {
                                 break
                             }
-                            PrimitiveIO.println(
+                            TabooLib.println(
                                 """
                                     正在下载语言文件 ... $language
                                     Downloading language ... $language
                                 """.t()
                             )
                             // 获取语言文件文本并写入本地文件
-                            newFile(file).writeText(URL("$resourceUrl/${langHash.substring(0, 2)}/$langHash").readText())
+                            newFile(file).writeText(readUrlText("$resourceUrl/${langHash.substring(0, 2)}/$langHash"))
                             break
-                        } else {
-                            PrimitiveIO.warning(
-                                """
-                                    未能找到 Minecraft 语言文件 ... $language
-                                    Minecraft language not found ... $language
-                                """.t()
-                            )
                         }
+                    }
+                    if (!found) {
+                        TabooLib.warning(
+                            """
+                                未能找到 Minecraft 语言文件 ... $language
+                                Minecraft language not found ... $language
+                            """.t()
+                        )
                     }
                 }
                 return
             }
         }
-        PrimitiveIO.warning(
+        TabooLib.warning(
             """
                 未能找到 Minecraft 语言文件。
                 Minecraft language not found.
@@ -260,11 +259,18 @@ object MinecraftLanguage {
 
     /** 加载语言文件 */
     private fun loadFiles() {
-        files += getFiles().mapValues { (_, v) -> if (MinecraftVersion.isHigher(MinecraftVersion.V1_12)) LanguageFile.FormatJson(v) else LanguageFile.FormatProperties(v) }
+        _files += getFiles().mapValues { (_, v) -> if (MinecraftVersion.isHigher(MinecraftVersion.V1_12)) LanguageFile.FormatJson(v) else LanguageFile.FormatProperties(v) }
     }
 
     private fun readJson(url: String): JsonObject {
-        return JsonParser().parse(URL(url).readText()).asJsonObject
+        return JsonParser().parse(readUrlText(url)).asJsonObject
+    }
+
+    private fun readUrlText(url: String): String {
+        val connection = URL(url).openConnection()
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 15_000
+        return connection.getInputStream().bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
     private fun getFile(locale: String): File {

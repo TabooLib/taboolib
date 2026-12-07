@@ -20,13 +20,11 @@ import taboolib.module.configuration.util.CommentedList
  */
 open class ConfigSection(var root: Config, override var name: String = "", override val parent: ConfigurationSection? = null) : ConfigurationSection {
 
-    private val configType = Type.getType(root.configFormat())
-
     override val primitiveConfig: Any
         get() = root
 
     override val type: Type
-        get() = configType
+        get() = Type.getType(root.configFormat())
 
     override fun getKeys(deep: Boolean): Set<String> {
         val keys = LinkedHashSet<String>()

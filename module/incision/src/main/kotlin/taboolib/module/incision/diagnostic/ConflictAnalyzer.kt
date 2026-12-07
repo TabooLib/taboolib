@@ -24,7 +24,7 @@ object ConflictAnalyzer {
 
     /** 分析当前已注册 chain，返回所有报告。 */
     fun analyze(target: MethodCoordinate): List<Report> {
-        val entries = TheatreDispatcher.chainOf(target).list()
+        val entries = TheatreDispatcher.findChain(target)?.list().orEmpty()
         if (entries.size < 2) return emptyList()
         val reports = mutableListOf<Report>()
         val excises = entries.filter { it.kind == AdviceKind.EXCISE }

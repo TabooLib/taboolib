@@ -48,19 +48,25 @@ public class Sphere extends ParticleObj {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (sample <= 0 || !Double.isFinite(radius)) {
+            return points;
+        }
+        if (sample == 1) {
+            points.add(getOrigin().clone().add(0, radius, 0));
+        } else {
+            for (int i = 0; i < sample; i++) {
+                // y goes from 1 to -1
+                double y = 1.0 - (i / (double) (sample - 1)) * 2.0;
+                // radius at y
+                double yRadius = Math.sqrt(Math.max(0.0, 1.0 - y * y));
+                // golden angle increment
+                double theta = phi * i;
+                double x = Math.cos(theta) * radius * yRadius;
+                double z = Math.sin(theta) * radius * yRadius;
+                y *= radius;
 
-        for (int i = 0; i < sample; i++) {
-            // y goes from 1 to -1
-            double y = 1 - (i / (sample - 1f)) * 2;
-            // radius at y
-            double yRadius = Math.sqrt(1 - y * y);
-            // golden angle increment
-            double theta = phi * i;
-            double x = Math.cos(theta) * radius * yRadius;
-            double z = Math.sin(theta) * radius * yRadius;
-            y *= radius;
-
-            points.add(getOrigin().clone().add(x, y, z));
+                points.add(getOrigin().clone().add(x, y, z));
+            }
         }
 
         // 做一个对 Matrix 和 Increment 的兼容
@@ -109,11 +115,18 @@ public class Sphere extends ParticleObj {
 
     public void resetLocations() {
         locations.clear();
+        if (sample <= 0 || !Double.isFinite(radius)) {
+            return;
+        }
+        if (sample == 1) {
+            locations.add(getOrigin().clone().add(0, radius, 0));
+            return;
+        }
         for (int i = 0; i < sample; i++) {
             // y goes from 1 to -1
-            double y = 1 - (i / (sample - 1f)) * 2;
+            double y = 1.0 - (i / (double) (sample - 1)) * 2.0;
             // radius at y
-            double yRadius = Math.sqrt(1 - y * y);
+            double yRadius = Math.sqrt(Math.max(0.0, 1.0 - y * y));
             // golden angle increment
             double theta = phi * i;
             double x = Math.cos(theta) * radius * yRadius;

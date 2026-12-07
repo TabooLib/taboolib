@@ -31,6 +31,9 @@ public class OctagonalStar extends ParticleObj {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return points;
+        }
         double x = radius * Math.cos(Math.toRadians(45));
         double z = radius * Math.sin(Math.toRadians(45));
 
@@ -71,6 +74,9 @@ public class OctagonalStar extends ParticleObj {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return;
+        }
         double x = radius * Math.cos(Math.toRadians(45));
         double z = radius * Math.sin(Math.toRadians(45));
 

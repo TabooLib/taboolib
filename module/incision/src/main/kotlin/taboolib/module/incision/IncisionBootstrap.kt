@@ -1,10 +1,11 @@
 package taboolib.module.incision
 
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
-import taboolib.common.env.RuntimeDependencies
-import taboolib.common.env.RuntimeDependency
+import taboolib.common.TabooLib
 import taboolib.common.platform.Awake
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.kernel.KernelHooks
+import taboolib.common.runtime.kernel.KernelHostHandler
 import taboolib.module.incision.diagnostic.Checkup
 import taboolib.module.incision.diagnostic.ConflictAnalyzer
 import taboolib.module.incision.diagnostic.Forensics
@@ -21,6 +22,7 @@ import taboolib.module.incision.remap.TabooLibNmsResolver
 import taboolib.module.incision.runtime.CanonicalBridge
 import taboolib.module.incision.runtime.SurgeryRegistry
 import taboolib.module.incision.runtime.TheatreDispatcher
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Incision 模块入口。
@@ -33,7 +35,6 @@ import taboolib.module.incision.runtime.TheatreDispatcher
  * 该入口仅做"调度与汇总"，具体逻辑分散到 SurgeryRegistry / Checkup / Scalpel 等组件。
  */
 @Awake
-@Inject
 object IncisionBootstrap {
 
     /** 当前 incision API 版本，用于网关版本协商 */
@@ -43,11 +44,27 @@ object IncisionBootstrap {
     private val backendProperty =
         String(charArrayOf('t', 'a', 'b', 'o', 'o', 'l', 'i', 'b')) + ".incision.backend"
 
+    private val constPrepared = AtomicBoolean(false)
+    private val kernelRegistered = AtomicBoolean(false)
+
+    private val kernelHandler = object : KernelHostHandler {
+        override fun id(): String = "taboolib.module.incision.IncisionBootstrap"
+
+        override fun onKernelStart(hostContext: PluginContext) = Unit
+
+        override fun onHostHandoff(oldHost: PluginContext, newHost: PluginContext) = Unit
+
+        override fun onKernelStop(lastHost: PluginContext) {
+            shutdownGlobal()
+        }
+    }
+
     init {
         prepareConst()
     }
 
     private fun prepareConst() {
+        if (!constPrepared.compareAndSet(false, true)) return
         // 0. asm-tree 运行时可用性自检（PrimitiveLoader bootstrap 新增）
         probeAsmTree()
         // 1. 尝试接入 TabooLib 的 NMS resolver（若 :module:bukkit-nms 在 classpath）
@@ -64,8 +81,13 @@ object IncisionBootstrap {
 
     @Awake(LifeCycle.ENABLE)
     fun onEnable() {
+        prepareConst()
+        if (kernelRegistered.compareAndSet(false, true)) {
+            KernelHooks.registerKernelHandler(kernelHandler)
+        }
+        AutoHealHandler.bindPluginContext(TabooLib.activeContextOrNull())
         Forensics.info("Incision ENABLE: gate / 诊断收尾开始")
-        // 1. 接入 / 创建 IncisionGate
+        // 1. 接入 / 创建 IncisionGate（幂等）
         try {
             val gate = IncisionGateLocator.locateOrCreate(API_VERSION)
             CanonicalBridge.bindSystemHost(gate)
@@ -92,19 +114,36 @@ object IncisionBootstrap {
 
     @Awake(LifeCycle.DISABLE)
     fun onDisable() {
-        Forensics.info("Incision DISABLE: 卸载本插件全部 advice")
-        // 卸载当前 ClassLoader 下所有 advice
+        val ctx = TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            val pluginCl = ctx.pluginClassLoader
+            if (pluginCl != null) {
+                Forensics.info("Incision DISABLE: 卸载插件 ${ctx.pluginId} 的全部 advice")
+                AutoHealHandler.healByClassLoader(pluginCl)
+                GateBootstrapper.current()?.let { runCatching { it.healByClassLoader(pluginCl) } }
+                taboolib.module.incision.weaver.BridgeClassLoader.INSTANCE.unregisterDelegate(pluginCl)
+            }
+            return
+        }
+        shutdownGlobal()
+    }
+
+    private fun shutdownGlobal() {
+        Forensics.info("Incision SHUTDOWN: 卸载全局全部 advice 并释放底层后端")
         AutoHealHandler.healByClassLoader(IncisionBootstrap::class.java.classLoader)
         SurgeryRegistry.list().toList().forEach { it.heal() }
         Scalpel.shutdown()
         TheatreDispatcher.clear()
+        taboolib.module.incision.weaver.BridgeClassLoader.INSTANCE.clear()
         SurgeryRegistry.clear()
         PipelineBackend.clear()
         InstrumentationBackend.clearTransformers()
-        // 解绑本插件在桥上的本地 dispatcher 缓存
+        // 解绑共享核在桥上的本地 dispatcher 缓存
         CanonicalBridge.unregisterDispatcher(IncisionBootstrap::class.java.classLoader)
         GateBootstrapper.release(IncisionBootstrap::class.java.classLoader)
         JvmtiBackend.dispose()
+        constPrepared.set(false)
+        kernelRegistered.set(false)
     }
 
     private fun probeAsmTree() {

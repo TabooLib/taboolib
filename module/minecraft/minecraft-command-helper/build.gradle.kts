@@ -1,18 +1,18 @@
 dependencies {
-    compileOnly(project(":common"))
-    compileOnly(project(":common-util"))
-    compileOnly(project(":common-platform-api"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-util"))
+    compileOnly(project(":common:common-platform-api"))
     compileOnly(project(":module:minecraft:minecraft-chat"))
     compileOnly(project(":module:minecraft:minecraft-i18n"))
-    testImplementation(project(":common"))
-    testImplementation(project(":common-util"))
-    testImplementation(project(":common-platform-api"))
+    testImplementation(project(":common:common-core"))
+    testImplementation(project(":common:common-util"))
+    testImplementation(project(":common:common-platform-api"))
 }
 
 tasks.withType<Test> {
     dependsOn(
-        project(":common").tasks.named("shadowJar"),
-        project(":common-util").tasks.named("shadowJar"),
-        project(":common-platform-api").tasks.named("shadowJar")
+        project(":common:common-core").tasks.named("shadowJar"),
+        project(":common:common-util").tasks.named("shadowJar"),
+        project(":common:common-platform-api").tasks.named("shadowJar")
     )
 }

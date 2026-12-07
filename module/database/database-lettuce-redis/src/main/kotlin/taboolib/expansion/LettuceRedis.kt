@@ -1,12 +1,10 @@
 package taboolib.expansion
 
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
 import taboolib.common.env.RuntimeDependencies
 import taboolib.common.env.RuntimeDependency
 import taboolib.common.platform.Awake
 
-@Inject
 @RuntimeDependencies(
     RuntimeDependency(
         "!io.lettuce:lettuce-core:7.2.1.RELEASE",
@@ -107,16 +105,37 @@ import taboolib.common.platform.Awake
 )
 object LettuceRedis {
 
-    internal val clients = mutableListOf<LettuceRedisClient>()
-    internal val clusterClients = mutableListOf<LettuceClusterRedisClient>()
+    private class State {
+        val clients = java.util.concurrent.CopyOnWriteArrayList<LettuceRedisClient>()
+        val clusterClients = java.util.concurrent.CopyOnWriteArrayList<LettuceClusterRedisClient>()
+    }
+
+    private val STATE_KEY = taboolib.common.runtime.ContextKey.of<State>("LettuceRedis.state")
+
+    private fun stateOf(ctx: taboolib.common.runtime.PluginContext): State {
+        return ctx.getOrPut(STATE_KEY) {
+            State().also { state ->
+                ctx.addCloseable(AutoCloseable { releaseState(state) })
+            }
+        }
+    }
+
+    internal val clients: MutableList<LettuceRedisClient>
+        get() = stateOf(taboolib.common.TabooLib.activeContext()).clients
+
+    internal val clusterClients: MutableList<LettuceClusterRedisClient>
+        get() = stateOf(taboolib.common.TabooLib.activeContext()).clusterClients
+
+    private fun releaseState(state: State) {
+        state.clients.forEach { runCatching { it.stop() } }
+        state.clusterClients.forEach { runCatching { it.stop() } }
+        state.clients.clear()
+        state.clusterClients.clear()
+    }
 
     @Awake(LifeCycle.DISABLE)
     internal fun stop() {
-        clients.forEach {
-            it.stop()
-        }
-        clusterClients.forEach {
-            it.stop()
-        }
+        val ctx = taboolib.common.TabooLib.activeContextOrNull() ?: return
+        ctx.get(STATE_KEY)?.let { releaseState(it) }
     }
 }

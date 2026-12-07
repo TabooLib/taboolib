@@ -1,6 +1,8 @@
 package taboolib.module.ui
 
 import org.bukkit.inventory.Inventory
+import taboolib.common.TabooLib
+import taboolib.common.runtime.ContextKey
 import taboolib.common.util.t
 import taboolib.module.ui.type.*
 import taboolib.module.ui.type.impl.*
@@ -17,6 +19,7 @@ interface Menu {
     companion object {
 
         private val impl = ConcurrentHashMap<Class<*>, Class<*>>()
+        private val PLUGIN_IMPL_KEY = ContextKey.of<ConcurrentHashMap<Class<*>, Class<*>>>("Menu.impl")
 
         init {
             impl[Anvil::class.java] = AnvilImpl::class.java
@@ -28,12 +31,20 @@ interface Menu {
 
         /** 注册实现 */
         fun registerImplementation(clazz: Class<*>, implementation: Class<*>) {
-            impl[clazz] = implementation
+            val ctx = TabooLib.activeContextOrNull()
+            if (ctx != null && !ctx.isClosed) {
+                ctx.getOrPut(PLUGIN_IMPL_KEY) { ConcurrentHashMap() }[clazz] = implementation
+            } else {
+                impl[clazz] = implementation
+            }
         }
 
         /** 获取实现 */
         fun getImplementation(clazz: Class<*>): Class<*> {
-            return impl[clazz] ?: error(
+            val resolved = TabooLib.activeContextOrNull()?.get(PLUGIN_IMPL_KEY)?.get(clazz)
+                ?: TabooLib.contextOfOrNull(clazz)?.get(PLUGIN_IMPL_KEY)?.get(clazz)
+                ?: impl[clazz]
+            return resolved ?: error(
                 """
                     未能找到 ${clazz.name} 的实现。
                     Cannot find implementation for ${clazz.name}

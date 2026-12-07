@@ -1,6 +1,6 @@
 package taboolib.module.incision.diagnostic
 
-import taboolib.common.PrimitiveSettings
+import taboolib.boot.Environment
 import taboolib.common.platform.function.debug as platformDebug
 import taboolib.common.platform.function.info as platformInfo
 import taboolib.common.platform.function.warning as platformWarning
@@ -15,9 +15,9 @@ import taboolib.common.platform.function.warning as platformWarning
  */
 object Forensics {
 
-    /** 是否开启调试输出 — 跟随 TabooLib 的 PrimitiveSettings debug 开关。 */
+    /** 是否开启调试输出 — 跟随 TabooLib 的 Environment debug 开关。 */
     val DEBUG: Boolean
-        get() = PrimitiveSettings.IS_DEBUG_MODE
+        get() = Environment.isDebugMode()
 
     fun info(message: String) {
         if (DEBUG) emitSafely("[Incision] $message", false) { platformInfo(it) }

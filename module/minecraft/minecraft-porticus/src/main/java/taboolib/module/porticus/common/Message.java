@@ -5,6 +5,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonParser;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
@@ -24,8 +25,9 @@ public class Message {
     @NotNull
     public String[] build() {
         StringBuilder builder = new StringBuilder();
-        messages.sort(Comparator.comparingInt(MessagePacket::getIndex));
-        messages.forEach(message -> builder.append(message.getData()));
+        List<MessagePacket> snapshot = new ArrayList<>(messages);
+        snapshot.sort(Comparator.comparingInt(MessagePacket::getIndex));
+        snapshot.forEach(message -> builder.append(message.getData()));
         JsonArray json = new JsonParser().parse(ByteUtils.deSerialize(builder.toString())).getAsJsonArray();
         String[] args = new String[json.size()];
         for (int i = 0; i < json.size(); i++) {

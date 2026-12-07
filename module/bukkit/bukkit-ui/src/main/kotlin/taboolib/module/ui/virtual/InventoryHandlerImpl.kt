@@ -70,6 +70,7 @@ class InventoryHandlerImpl : InventoryHandler() {
                 }
             } catch (ex: NoSuchMethodError) {
                 ex.printStackTrace()
+                Craft16ChatMessage.fromString(source)[0]
             } catch (ex: Throwable) {
                 Craft16ChatMessage.fromString(source)[0]
             }

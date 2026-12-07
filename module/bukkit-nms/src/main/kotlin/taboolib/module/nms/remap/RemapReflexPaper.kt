@@ -13,6 +13,7 @@ package taboolib.module.nms.remap
 class RemapReflexPaper : RemapReflex() {
 
     override fun field(name: String, field: String): String {
+        if (!isRemappableClass(name)) return field
         val namespace = "$name#$field"
         return if (fieldRemapCacheMap.containsKey(namespace)) {
             fieldRemapCacheMap[namespace]!!
@@ -22,16 +23,17 @@ class RemapReflexPaper : RemapReflex() {
                 saveField(namespace, field, field)
                 return field
             }
-            // 还原
-            val obf = spigotMapping.fields.find { it.path == spigotName && (it.translateName == field || it.mojangName == field) }?.mojangName
+            // 还原（O(1) 按类名索引，零中间对象分配）
+            val obf = spigotMapping.findFieldMojang(spigotName, field, matchMojangToo = true)
             // 重映射
-            val deobf = paperMapping.fields.find { it.path == mojangName && it.mojangName == obf }?.translateName ?: field
+            val deobf = if (obf != null) paperMapping.findFieldTranslate(mojangName, obf) ?: field else field
             saveField(namespace, field, deobf)
             deobf
         }
     }
 
     override fun method(name: String, method: String, vararg parameter: Any?): String {
+        if (!isRemappableClass(name)) return method
         val namespace = "$name#$method(${parameter.joinToString(",") { it?.javaClass?.name.toString() }})"
         return if (methodRemapCacheMap.containsKey(namespace)) {
             methodRemapCacheMap[namespace]!!
@@ -42,15 +44,14 @@ class RemapReflexPaper : RemapReflex() {
                 return method
             }
             val pArray: Array<Any?> = arrayOf(*parameter)
-            // 还原
-            val findObf = spigotMapping.methods.find {
-                // 判断方法描述符获取准确方法
-                it.path == spigotName && (it.translateName == method || it.mojangName == method) && RemapHelper.checkParameterType(pArray, it.descriptor)
+            // 还原（O(1) 按类名索引，零中间对象分配）
+            val findObf = spigotMapping.findMethodByName(spigotName, method, matchMojangToo = true) { desc ->
+                RemapHelper.checkParameterType(pArray, desc)
             }
             val obf = findObf?.mojangName ?: method
             // 重映射
-            val findDeobf = paperMapping.methods.find {
-                it.path == mojangName && it.mojangName == obf && RemapHelper.checkParameterType(pArray, it.descriptor)
+            val findDeobf = paperMapping.findMethodByMojang(mojangName, obf) { desc ->
+                RemapHelper.checkParameterType(pArray, desc)
             }
             val deobf = findDeobf?.translateName ?: method
             saveMethod(namespace, method, deobf, "${findObf?.descriptor}->${findDeobf?.descriptor} (${parameter.joinToString(",") { p -> p?.javaClass?.name.toString() }})")

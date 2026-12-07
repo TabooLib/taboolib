@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -22,7 +23,14 @@ public class MetricsBase {
      */
     public static final String METRICS_VERSION = "2.2.1";
 
-    private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1, task -> new Thread(task, "bStats-Metrics"));
+    private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1, task -> {
+        Thread thread = new Thread(task, "bStats-Metrics");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private volatile ScheduledFuture<?> initialTask;
+    private volatile ScheduledFuture<?> periodicTask;
 
     private static final String REPORT_URL = "https://bStats.org/api/v2/data/%s";
 
@@ -112,11 +120,22 @@ public class MetricsBase {
         this.customCharts.add(chart);
     }
 
+    public void shutdown() {
+        ScheduledFuture<?> t1 = this.initialTask;
+        if (t1 != null) {
+            t1.cancel(false);
+        }
+        ScheduledFuture<?> t2 = this.periodicTask;
+        if (t2 != null) {
+            t2.cancel(false);
+        }
+    }
+
     private void startSubmitting() {
         final Runnable submitTask = () -> {
             if (!enabled || !checkServiceEnabledSupplier.get()) {
                 // Submitting data or service is disabled
-                scheduler.shutdown();
+                shutdown();
                 return;
             }
             if (submitTaskConsumer != null) {
@@ -133,8 +152,8 @@ public class MetricsBase {
         // WARNING: Modifying this code will get your plugin banned on bStats. Just don't do it!
         long initialDelay = (long) (1000 * 60 * (3 + Math.random() * 3));
         long secondDelay = (long) (1000 * 60 * (Math.random() * 30));
-        scheduler.schedule(submitTask, initialDelay, TimeUnit.MILLISECONDS);
-        scheduler.scheduleAtFixedRate(submitTask, initialDelay + secondDelay, 1000 * 60 * 30, TimeUnit.MILLISECONDS);
+        this.initialTask = scheduler.schedule(submitTask, initialDelay, TimeUnit.MILLISECONDS);
+        this.periodicTask = scheduler.scheduleAtFixedRate(submitTask, initialDelay + secondDelay, 1000 * 60 * 30, TimeUnit.MILLISECONDS);
     }
 
     private void submitData() {
@@ -171,6 +190,8 @@ public class MetricsBase {
         }
         String url = String.format(REPORT_URL, platform);
         HttpsURLConnection connection = (HttpsURLConnection) new URL(url).openConnection();
+        connection.setConnectTimeout(10_000);
+        connection.setReadTimeout(15_000);
         // Compress the data to save bandwidth
         byte[] compressedData = compress(data.toString());
         connection.setRequestMethod("POST");

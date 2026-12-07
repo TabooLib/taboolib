@@ -1,20 +1,18 @@
 package taboolib.module.kether.action.transform
 
 import org.apache.commons.lang3.time.DateFormatUtils
-import taboolib.common.Inject
 import taboolib.common5.Coerce
 import taboolib.common5.util.printed
 import taboolib.module.kether.*
 import kotlin.math.roundToInt
 
-@Inject
 internal object Actions {
 
     /**
      * 格式化数字
      */
     @KetherParser(["scale", "scaled"])
-    fun actionScale() = combinationParser {
+    fun actionScale() = lazyCombinationParser {
         it.group(double()).apply(it) { d -> now { Coerce.format(d) }}
     }
 
@@ -22,7 +20,7 @@ internal object Actions {
      * 取整
      */
     @KetherParser(["round"])
-    fun actionRound() = combinationParser {
+    fun actionRound() = lazyCombinationParser {
         it.group(double()).apply(it) { d -> now { d.roundToInt() }}
     }
 
@@ -30,7 +28,7 @@ internal object Actions {
      * 拆分字符串
      */
     @KetherParser(["split"])
-    fun actionSplit() = combinationParser {
+    fun actionSplit() = lazyCombinationParser {
         it.group(text(), command("by", "with", then = text()).option()).apply(it) { t, s ->
             now { if (s != null) t.split(s.toRegex()) else t.toCharArray().map { c -> c.toString() }.toMutableList() }
         }
@@ -40,7 +38,7 @@ internal object Actions {
      * 格式化时间
      */
     @KetherParser(["format"])
-    fun actionFormat() = combinationParser {
+    fun actionFormat() = lazyCombinationParser {
         it.group(long(), command("by", "with", then = text()).option()).apply(it) { t, s ->
             now { DateFormatUtils.format(t, s ?: "yyyy/MM/dd HH:mm") }
         }
@@ -50,7 +48,7 @@ internal object Actions {
      * 将字符串转换为打字机效果
      */
     @KetherParser(["printed"])
-    fun actionPrinted() = combinationParser {
+    fun actionPrinted() = lazyCombinationParser {
         it.group(text(), command("by", "with", then = text()).option()).apply(it) { t, s ->
             now { t.printed(s ?: "_").toMutableList() }
         }
@@ -60,7 +58,7 @@ internal object Actions {
      * 比较
      */
     @KetherParser(["check"])
-    fun actionCheck() = combinationParser {
+    fun actionCheck() = lazyCombinationParser {
         it.group(any(), symbol(), any()).apply(it) { l, s, r ->
             val ct = CheckType.fromString(s)
             now { ct.check(l, r) }
@@ -71,9 +69,14 @@ internal object Actions {
      * 内联函数
      */
     @KetherParser(["inline", "function"])
-    fun actionFunction() = combinationParser {
+    fun actionFunction() = lazyCombinationParser {
         it.group(text()).apply(it) { f ->
-            now { runKether(f) { KetherFunction.parse(f, sender = script().sender, vars = KetherShell.VariableMap(deepVars())) } }
+            now {
+                val options = ScriptOptions(sender = script().sender).apply {
+                    vars.map.putAll(deepVars())
+                }
+                runKether(f) { KetherFunction.parse(f, options) }
+            }
         }
     }
 
@@ -81,7 +84,7 @@ internal object Actions {
      * 可能为空的值
      */
     @KetherParser(["optional"])
-    fun actionOptional() = combinationParser {
+    fun actionOptional() = lazyCombinationParser {
         it.group(any(), command("else", then = action()).option()).apply(it) { t, e ->
             future {
                 when {
@@ -97,7 +100,7 @@ internal object Actions {
      * 取一个范围内的数字
      */
     @KetherParser(["range"])
-    fun actionRange() = combinationParser {
+    fun actionRange() = lazyCombinationParser {
         it.group(
             double(),
             command("to", then = double()),
@@ -110,9 +113,16 @@ internal object Actions {
                     val intStep = s.toInt().toDouble() == s
                     val array = arrayListOf<Any>()
                     var i = from
-                    while (i <= to) {
-                        array.add(if (intStep) i.toInt() else i)
-                        i += s
+                    if (s > 0.0) {
+                        while (i <= to) {
+                            array.add(if (intStep) i.toInt() else i)
+                            i += s
+                        }
+                    } else {
+                        while (i >= to) {
+                            array.add(if (intStep) i.toInt() else i)
+                            i += s
+                        }
                     }
                     array
                 }

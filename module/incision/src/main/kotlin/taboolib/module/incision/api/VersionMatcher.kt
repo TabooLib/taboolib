@@ -108,9 +108,9 @@ object VersionMatchers {
     /**
      * 多 ClassLoader 探查 —— 顺序：thread context → VersionMatchers 自身 CL → system CL。
      *
-     * 必要性：incision 模块由 IsolatedClassLoader 加载，看不到承载它的插件类。
+     * 必要性：incision 模块由全服共享 CorePool 加载，看不到下游插件类。
      * 用户在自己插件里写 @Version(matcher = "com.foo.MyMatcher") 时，MyMatcher 在插件 CL，
-     * 必须穿透 system / context CL 才能解析到。
+     * 必须通过 definingLoader / 插件 CL 才能解析到。
      */
     fun resolve(fqcn: String, definingLoader: ClassLoader): VersionMatcher {
         if (fqcn.isBlank()) return MinecraftVersionMatcher

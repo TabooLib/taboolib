@@ -21,6 +21,7 @@ object TheatreDispatcher {
     @JvmField
     val BYPASS_MISS: Any = CanonicalBridge.bypassMiss()
 
+    private val registryLock = Any()
     private val chains = ConcurrentHashMap<String, AdviceChain>()
     private val wildcardEntries = ConcurrentHashMap<String, MutableList<AdviceEntry>>()
 
@@ -35,11 +36,25 @@ object TheatreDispatcher {
         if (predicateWarnedIds.putIfAbsent(id, true) == null) block()
     }
 
-    // bodies 方法缓存：ClassLoader + baseSig → Method（未命中时缓存为 null 的 Optional 包装）。
-    // 同名目标类在不同插件 ClassLoader 下可能各自有 bodies 类，不能只按 baseSig 缓存。
-    private val bodyInvokerCache = ConcurrentHashMap<BodyInvokerKey, java.util.Optional<java.lang.reflect.Method>>()
+    // bodies 方法缓存：按 ClassLoader 弱键隔离 + WeakReference<Method> 避免泄漏目标 ClassLoader。
+    private class CachedBodyMethod(val methodRef: java.lang.ref.WeakReference<java.lang.reflect.Method>?)
 
-    private data class BodyInvokerKey(val loader: ClassLoader?, val baseSig: String)
+    private val bodyInvokerLock = Any()
+    private val bodyInvokerCache = java.util.WeakHashMap<ClassLoader, ConcurrentHashMap<String, CachedBodyMethod>>()
+    private val nullLoaderBodyInvokerCache = ConcurrentHashMap<String, CachedBodyMethod>()
+
+    private fun bodyCacheFor(loader: ClassLoader?): ConcurrentHashMap<String, CachedBodyMethod> {
+        if (loader == null) return nullLoaderBodyInvokerCache
+        synchronized(bodyInvokerLock) {
+            return bodyInvokerCache.getOrPut(loader) { ConcurrentHashMap() }
+        }
+    }
+
+    private fun invalidateBodyCache(baseSig: String) {
+        nullLoaderBodyInvokerCache.remove(baseSig)
+        val maps = synchronized(bodyInvokerLock) { bodyInvokerCache.values.toList() }
+        maps.forEach { it.remove(baseSig) }
+    }
 
     /**
      * 从目标 ClassLoader 或 BridgeClassLoader 中查找 bodies 类的对应方法。
@@ -48,9 +63,12 @@ object TheatreDispatcher {
      * @return bodies 类中的 static Method，或 null
      */
     fun resolveBodyInvoker(baseSig: String, targetLoader: ClassLoader?): java.lang.reflect.Method? {
-        val key = BodyInvokerKey(targetLoader, baseSig)
-        val cached = bodyInvokerCache[key]
-        if (cached != null) return cached.orElse(null)
+        val cache = bodyCacheFor(targetLoader)
+        val cached = cache[baseSig]
+        if (cached != null) {
+            val ref = cached.methodRef ?: return null
+            ref.get()?.let { return it }
+        }
         val resolved: java.lang.reflect.Method? = try {
             val parsed = parseOwnerAndMethod(baseSig)
             if (parsed == null) {
@@ -67,7 +85,7 @@ object TheatreDispatcher {
             Forensics.debug("resolveBodyInvoker 未命中: $baseSig loader=${targetLoader?.javaClass?.name} — ${t.message}")
             null
         }
-        bodyInvokerCache[key] = java.util.Optional.ofNullable(resolved)
+        cache[baseSig] = CachedBodyMethod(resolved?.let { java.lang.ref.WeakReference(it) })
         return resolved
     }
 
@@ -103,29 +121,39 @@ object TheatreDispatcher {
         return ParsedSig(owner, name, desc)
     }
 
-    fun chainOf(target: MethodCoordinate): AdviceChain =
-        chains.computeIfAbsent(target.signature) { AdviceChain(target) }
+    fun findChain(target: MethodCoordinate): AdviceChain? = chains[target.signature]
+
+    fun chainOf(target: MethodCoordinate): AdviceChain {
+        chains[target.signature]?.let { return it }
+        synchronized(registryLock) {
+            return chains.computeIfAbsent(target.signature) { AdviceChain(target) }
+        }
+    }
 
     fun register(entry: AdviceEntry) {
-        // owner 的 defining loader 可能属于 Leaf、AuraSkills 或其他第三方插件；按签名登记声明方才能精确回调。
-        CanonicalBridge.registerTarget(TheatreDispatcher::class.java, entry.target.signature)
-        val desc = entry.target.descriptor
-        if (desc.contains('*')) {
-            val ownerName = "${entry.target.owner}.${entry.target.name}"
-            wildcardEntries.computeIfAbsent(ownerName) { java.util.concurrent.CopyOnWriteArrayList() }.add(entry)
-            // 也在 chains 中创建通配签名对应的 chain，保证 weaver 用通配签名 LDC 时能命中
-            chainOf(entry.target).add(entry)
-            for ((sig, chain) in chains) {
-                if (sig == entry.target.signature) continue
-                if (chain.target.owner == entry.target.owner && chain.target.name == entry.target.name) {
-                    chain.add(entry)
+        synchronized(registryLock) {
+            // owner 的 defining loader 可能属于 Leaf、AuraSkills 或其他第三方插件；按签名登记声明方才能精确回调。
+            CanonicalBridge.registerTarget(TheatreDispatcher::class.java, entry.target.signature)
+            val desc = entry.target.descriptor
+            if (desc.contains('*')) {
+                val ownerName = "${entry.target.owner}.${entry.target.name}"
+                val wildcards = wildcardEntries.computeIfAbsent(ownerName) { java.util.concurrent.CopyOnWriteArrayList() }
+                wildcards.removeIf { it.id == entry.id }
+                wildcards.add(entry)
+                // 也在 chains 中创建通配签名对应的 chain，保证 weaver 用通配签名 LDC 时能命中
+                chains.computeIfAbsent(entry.target.signature) { AdviceChain(entry.target) }.add(entry)
+                for ((sig, chain) in chains) {
+                    if (sig == entry.target.signature) continue
+                    if (chain.target.owner == entry.target.owner && chain.target.name == entry.target.name) {
+                        chain.add(entry)
+                    }
                 }
+            } else {
+                val chain = chains.computeIfAbsent(entry.target.signature) { AdviceChain(entry.target) }
+                chain.add(entry)
+                val ownerName = "${entry.target.owner}.${entry.target.name}"
+                wildcardEntries[ownerName]?.forEach { w -> chain.add(w) }
             }
-        } else {
-            val chain = chainOf(entry.target)
-            chain.add(entry)
-            val ownerName = "${entry.target.owner}.${entry.target.name}"
-            wildcardEntries[ownerName]?.forEach { w -> chain.add(w) }
         }
     }
 
@@ -137,29 +165,72 @@ object TheatreDispatcher {
      */
     internal fun registerRuntimeAlias(runtimeTarget: MethodCoordinate, entries: List<AdviceEntry>) {
         if (entries.isEmpty()) return
-        CanonicalBridge.registerTarget(TheatreDispatcher::class.java, runtimeTarget.signature)
-        val chain = chainOf(runtimeTarget)
-        entries.forEach(chain::add)
+        synchronized(registryLock) {
+            CanonicalBridge.registerTarget(TheatreDispatcher::class.java, runtimeTarget.signature)
+            val chain = chains.computeIfAbsent(runtimeTarget.signature) { AdviceChain(runtimeTarget) }
+            entries.forEach(chain::add)
+        }
     }
 
     fun unregister(target: MethodCoordinate, id: String): Boolean {
-        var removed = false
-        // 一个 entry 可能同时存在于声明坐标和 remap 后运行时坐标；按 id 清理全部投影。
-        for ((signature, chain) in chains) {
-            removed = chain.remove(id) || removed
-            if (chain.isEmpty() && chains.remove(signature, chain)) {
-                CanonicalBridge.unregisterTarget(TheatreDispatcher::class.java.classLoader, signature)
-                bodyInvokerCache.keys.removeIf { it.baseSig == signature }
+        synchronized(registryLock) {
+            var removed = false
+            // 一个 entry 可能同时存在于声明坐标和 remap 后运行时坐标；按 id 清理全部投影。
+            for ((signature, chain) in chains.entries.toList()) {
+                removed = chain.remove(id) || removed
+                if (chain.isEmpty() && chains.remove(signature, chain)) {
+                    CanonicalBridge.unregisterTarget(TheatreDispatcher::class.java.classLoader, signature)
+                    invalidateBodyCache(signature)
+                }
             }
+            val ownerName = "${target.owner}.${target.name}"
+            wildcardEntries[ownerName]?.let { entries ->
+                removed = entries.removeIf { it.id == id } || removed
+                if (entries.isEmpty()) wildcardEntries.remove(ownerName, entries)
+            }
+            predicateWarnedIds.remove(id)
+            invalidateBodyCache(target.signature)
+            return removed
         }
-        val ownerName = "${target.owner}.${target.name}"
-        wildcardEntries[ownerName]?.let { entries ->
-            removed = entries.removeIf { it.id == id } || removed
-            if (entries.isEmpty()) wildcardEntries.remove(ownerName, entries)
+    }
+
+    /**
+     * 按插件 ClassLoader 清理所有残留 advice（含直接注册、运行时别名与通配条目），并同步回收空链、桥路由与 bodies 缓存。
+     */
+    fun unregisterByClassLoader(cl: ClassLoader): Int {
+        synchronized(registryLock) {
+            val removedIds = HashSet<String>()
+            var removedCount = 0
+            for ((signature, chain) in chains.entries.toList()) {
+                val matchedIds = chain.list().filter { it.classLoader?.get() === cl }.map { it.id }
+                if (matchedIds.isNotEmpty()) {
+                    removedIds.addAll(matchedIds)
+                    removedCount += chain.removeByClassLoader(cl)
+                }
+                if (chain.isEmpty() && chains.remove(signature, chain)) {
+                    CanonicalBridge.unregisterTarget(TheatreDispatcher::class.java.classLoader, signature)
+                    invalidateBodyCache(signature)
+                }
+            }
+            for ((ownerName, entries) in wildcardEntries.entries.toList()) {
+                entries.removeIf { e ->
+                    if (e.classLoader?.get() === cl) {
+                        removedIds.add(e.id)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (entries.isEmpty()) wildcardEntries.remove(ownerName, entries)
+            }
+            for (id in removedIds) {
+                predicateWarnedIds.remove(id)
+            }
+            synchronized(bodyInvokerLock) {
+                bodyInvokerCache.remove(cl)
+            }
+            return removedCount
         }
-        predicateWarnedIds.remove(id)
-        bodyInvokerCache.keys.removeIf { it.baseSig == target.signature }
-        return removed
     }
 
     /**
@@ -227,24 +298,25 @@ object TheatreDispatcher {
 
     @JvmStatic
     fun dispatchBypass(targetSig: String, self: Any?, args: Array<Any?>): Any? {
+        val miss = CanonicalBridge.bypassMiss()
         if (taboolib.module.incision.reflex.IncisionReflex.isCurrentlySuppressed()) {
-            return BYPASS_MISS
+            return miss
         }
         val parsedSig = DispatchSignatureCodec.parse(targetSig)
         val baseSig = parsedSig.baseSig
         val adviceId = parsedSig.adviceId
         val phase = parsedSig.phase
-        val chain = chains[baseSig] ?: return BYPASS_MISS
+        val chain = chains[baseSig] ?: return miss
         val entries = chain.list().filter { e ->
             if (!e.enabled) return@filter false
             if (adviceId != null) return@filter e.id == adviceId
             if (phase == null) return@filter e.kind == AdviceKind.BYPASS
             matchesPhase(e, phase)
         }
-        if (entries.isEmpty()) return BYPASS_MISS
+        if (entries.isEmpty()) return miss
         val ctx = TheatreImpl(chain.target, self, args, entries, null)
         val result = ctx.runChain()
-        return if (ctx.wasIntercepted()) result else BYPASS_MISS
+        return if (ctx.wasIntercepted()) result else miss
     }
 
     private fun matchesPhase(entry: AdviceEntry, phase: String): Boolean = when (phase) {
@@ -257,10 +329,15 @@ object TheatreDispatcher {
     }
 
     fun clear() {
-        chains.clear()
-        wildcardEntries.clear()
-        predicateWarnedIds.clear()
-        bodyInvokerCache.clear()
+        synchronized(registryLock) {
+            chains.clear()
+            wildcardEntries.clear()
+            predicateWarnedIds.clear()
+            nullLoaderBodyInvokerCache.clear()
+            synchronized(bodyInvokerLock) {
+                bodyInvokerCache.clear()
+            }
+        }
     }
 
     /** 内部 Theatre + Resume 实现 — 链式驱动 */
@@ -281,7 +358,7 @@ object TheatreDispatcher {
         private var idx = 0
         private var skipResult: Any? = null
         private var skipped = false
-        private var explicitControlUsed = false
+        private var controlCount = 0
         private var hasProceeded = false
         private var resultAvailable = false
         private var currentResult: Any? = UNSET
@@ -327,14 +404,14 @@ object TheatreDispatcher {
         override fun proceed(vararg args: Any?): Any? = proceedInternal(args, useExistingResult = false)
 
         override fun proceedResult(returnValue: Any?): Any? {
-            explicitControlUsed = true
+            controlCount++
             resultAvailable = true
             currentResult = returnValue
             return proceedInternal(args, useExistingResult = true)
         }
 
         override fun skip(returnValue: Any?): Any? {
-            explicitControlUsed = true
+            controlCount++
             skipResult = returnValue
             skipped = true
             return returnValue
@@ -343,7 +420,7 @@ object TheatreDispatcher {
         private fun proceedInternal(callArgs: Array<out Any?>, useExistingResult: Boolean): Any? {
             if (skipped) return skipResult
             applyArgs(callArgs)
-            explicitControlUsed = true
+            controlCount++
             hasProceeded = true
             return continueChain(useExistingResult)
         }
@@ -391,13 +468,17 @@ object TheatreDispatcher {
         }
 
         private fun handleSpliceLike(cur: AdviceEntry): Any? {
-            val explicitBefore = explicitControlUsed
+            val controlBefore = controlCount
             val idxBefore = idx
             val resultAvailableBefore = resultAvailable
             val currentResultBefore = currentResult
             val result = cur.handler(this)
             if (skipped) return skipResult
-            if (explicitControlUsed != explicitBefore || idx != idxBefore) {
+            if (controlCount != controlBefore || idx != idxBefore) {
+                if (result != null && result !== Unit) {
+                    currentResult = result
+                    resultAvailable = true
+                }
                 return if (skipped) skipResult else currentResolvedResult()
             }
             if (result != null) {
@@ -424,7 +505,7 @@ object TheatreDispatcher {
 
         private fun currentResolvedResult(): Any? = if (resultAvailable && currentResult !== UNSET) currentResult else null
 
-        internal fun wasIntercepted(): Boolean = skipped || explicitControlUsed
+        internal fun wasIntercepted(): Boolean = skipped || controlCount > 0
 
         private fun applyArgs(callArgs: Array<out Any?>) {
             val limit = minOf(callArgs.size, args.size)

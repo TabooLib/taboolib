@@ -52,13 +52,21 @@ fun Player.getPrimaryGroup(): String {
 
 object VaultService {
 
-    var economy: Economy? = null
-    var permission: Permission? = null
+    val economy: Economy?
+        get() = resolveService(Economy::class.java)
 
-    init {
-        if (Bukkit.getServer().pluginManager.getPlugin("Vault") != null) {
-            economy = Bukkit.getServer().servicesManager.getRegistration(Economy::class.java)?.provider
-            permission = Bukkit.getServer().servicesManager.getRegistration(Permission::class.java)?.provider
+    val permission: Permission?
+        get() = resolveService(Permission::class.java)
+
+    private fun <T> resolveService(service: Class<T>): T? {
+        val server = Bukkit.getServer()
+        if (server.pluginManager.getPlugin("Vault") == null) {
+            return null
+        }
+        return try {
+            server.servicesManager.getRegistration(service)?.provider
+        } catch (_: NoClassDefFoundError) {
+            null
         }
     }
 }

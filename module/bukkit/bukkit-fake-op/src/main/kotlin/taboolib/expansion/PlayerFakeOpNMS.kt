@@ -1,12 +1,10 @@
 package taboolib.expansion
 
 import org.bukkit.entity.Player
-import taboolib.common.Inject
 import taboolib.common.env.RuntimeDependency
 import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.nmsProxy
 
-@Inject
 @RuntimeDependency(
     value = "!net.bytebuddy:byte-buddy:1.14.9",
     relocate = ["!net.bytebuddy", "!net.bytebuddy_1_14_9"],

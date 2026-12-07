@@ -1,7 +1,6 @@
 package taboolib.module.effect.renderer;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -85,11 +84,15 @@ public class ParametricEquationRenderer extends ParticleObj implements Playable 
         this.minT = minT;
         this.maxT = maxT;
         this.dt = dT;
+        this.currentT = minT;
     }
 
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (dt <= 0 || !Double.isFinite(dt)) {
+            return points;
+        }
         for (double t = minT; t < maxT; t += dt) {
             double x = xFunction.apply(t);
             double y = yFunction.apply(t);
@@ -113,6 +116,9 @@ public class ParametricEquationRenderer extends ParticleObj implements Playable 
 
     @Override
     public void show() {
+        if (dt <= 0 || !Double.isFinite(dt)) {
+            return;
+        }
         for (double t = minT; t < maxT; t += dt) {
             double x = xFunction.apply(t);
             double y = yFunction.apply(t);
@@ -123,17 +129,20 @@ public class ParametricEquationRenderer extends ParticleObj implements Playable 
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        if (dt <= 0 || !Double.isFinite(dt)) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
             if (currentT > maxT) {
                 task.cancel();
+                return Unit.INSTANCE;
             }
-            currentT += dt;
-
             double x = xFunction.apply(currentT);
             double y = yFunction.apply(currentT);
             double z = zFunction.apply(currentT);
             spawnParticle(getOrigin().clone().add(x, y, z));
+            currentT += dt;
             return Unit.INSTANCE;
         });
     }

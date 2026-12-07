@@ -1,13 +1,12 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 
 dependencies {
-    compileOnly(project(":common"))
-    compileOnly(project(":common-util"))
-    compileOnly(project(":common-legacy-api"))
-    compileOnly(project(":common-platform-api"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-util"))
+    compileOnly(project(":common:common-legacy-api"))
+    compileOnly(project(":common:common-platform-api"))
     compileOnly(project(":module:bukkit-nms"))
     compileOnly(project(":module:bukkit:bukkit-util"))
-    compileOnly(project(":platform:platform-bukkit-impl"))
     compileOnly(project(":platform:platform-bukkit"))
     // 服务端
     compileOnly("ink.ptms:nms-all:1.0.0")

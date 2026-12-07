@@ -1,7 +1,7 @@
 package taboolib.module.nms;
 
-import taboolib.common.PrimitiveIO;
 import taboolib.common.TabooLib;
+import taboolib.common.runtime.PluginContext;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -57,40 +57,37 @@ public class MeteorReflection {
         }
     }
 
-    private static boolean isBukkitAvailable() {
-        return getBukkitServerOrNull() != null;
-    }
-
     public static boolean isMojangMapping() {
         return isMojangMapping;
     }
 
     /**
-     * 由 "extra.properties" 启动，依赖加载后迅速接管 TabooLib 类查找器
+     * 共享运行时模式按插件上下文注册隔离的 Paper/Spigot ClassFinder（通过 {@code ContextKey} 存入 {@code PluginContext}，卸载随上下文清理，绝不污染共享核）。
      */
-    static void init() {
-        if (!isBukkitAvailable()) {
-            PrimitiveIO.debug("PaperClassFinder 未启用：当前环境不存在 Bukkit。");
+    public static void initForContext(PluginContext ctx) {
+        if (ctx == null || ctx.isClosed()) {
             return;
         }
+        final ClassLoader defaultLoader = ctx.getPluginClassLoader() != null
+                ? ctx.getPluginClassLoader()
+                : TabooLib.class.getClassLoader();
         TabooLib.setClassFinder(new TabooLib.ClassFinder() {
 
             @Override
             public Class<?> getClass(String name) throws ClassNotFoundException {
-                return forName(name, true, TabooLib.class.getClassLoader());
+                return forName(name, true, defaultLoader);
             }
 
             @Override
             public Class<?> getClass(String name, boolean initialize) throws ClassNotFoundException {
-                return forName(name, initialize, TabooLib.class.getClassLoader());
+                return forName(name, initialize, defaultLoader);
             }
 
             @Override
             public Class<?> getClass(String name, boolean initialize, ClassLoader classLoader) throws ClassNotFoundException {
-                return forName(name, initialize, classLoader);
+                return forName(name, initialize, classLoader != null ? classLoader : defaultLoader);
             }
-        });
-        PrimitiveIO.debug("PaperClassFinder 已生效。");
+        }, ctx);
     }
 
     /**
@@ -104,7 +101,17 @@ public class MeteorReflection {
             } catch (IllegalAccessException e) {
                 throw new RuntimeException(e);
             } catch (InvocationTargetException e) {
-                throw new RuntimeException(e);
+                Throwable cause = e.getCause();
+                if (cause instanceof ClassNotFoundException) {
+                    throw (ClassNotFoundException) cause;
+                }
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new RuntimeException(cause);
             }
         } else {
             /**
@@ -121,13 +128,23 @@ public class MeteorReflection {
              */
             if (!isMojangMapping) {
                 // 为不带版本的 obc 包名添加版本号
-                if (!"UNKNOWN".equals(minecraftVersion) && name.startsWith("org.bukkit.craftbukkit") && !name.startsWith("org.bukkit.craftbukkit.v1")) {
-                    name = name.replace("org.bukkit.craftbukkit.", "org.bukkit.craftbukkit." + minecraftVersion);
+                if (!"UNKNOWN".equals(minecraftVersion) && name.startsWith("org.bukkit.craftbukkit.") && !name.startsWith("org.bukkit.craftbukkit.v1_")) {
+                    name = "org.bukkit.craftbukkit." + minecraftVersion + "." + name.substring("org.bukkit.craftbukkit.".length());
                 }
-                // 处理 nms 类
-                if (name.startsWith("net.minecraft")) {
-                    final String translatedName = name.replace("\\.", "/");
-                    name = MinecraftVersion.INSTANCE.getPaperMapping().getClassMapMojangToSpigot().getOrDefault(translatedName, translatedName).replace("/", "\\.");
+                // 处理 nms 类（同时兼容点分与斜杠键格式）
+                if (name.startsWith("net.minecraft.")) {
+                    java.util.Map<String, String> classMap = MinecraftVersion.INSTANCE.getPaperMapping().getClassMapMojangToSpigot();
+                    String mapped = classMap.get(name);
+                    if (mapped == null) {
+                        String slashName = name.replace('.', '/');
+                        String slashMapped = classMap.get(slashName);
+                        if (slashMapped != null) {
+                            mapped = slashMapped.replace('/', '.');
+                        }
+                    }
+                    if (mapped != null) {
+                        name = mapped;
+                    }
                 }
             }
             return Class.forName(name, initialize, loader);

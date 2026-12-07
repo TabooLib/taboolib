@@ -1,15 +1,12 @@
 package taboolib.platform
 
-import org.apache.commons.lang3.time.DateFormatUtils
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import taboolib.common.Inject
-import taboolib.common.env.RuntimeDependency
+import taboolib.common.TabooLib
 import taboolib.common.io.newFile
-import taboolib.common.platform.Awake
-import taboolib.common.platform.Platform
-import taboolib.common.platform.PlatformSide
+import taboolib.common.platform.Plugin
 import taboolib.common.platform.service.PlatformIO
+import taboolib.common.runtime.PluginContext
 import java.io.File
 
 /**
@@ -19,35 +16,26 @@ import java.io.File
  * @author Ling556
  * @since 2024/5/09 23:51
  */
-@Awake
-@Inject
-@PlatformSide(Platform.AFYBROKER)
-@RuntimeDependency(
-    value = "!org.apache.commons:commons-lang3:3.5",
-    test = "!org.apache.commons.lang3.concurrent.BasicThreadFactory"
-)
-class AfyBrokerIO : PlatformIO {
+class AfyBrokerIO(private val context: PluginContext) : PlatformIO {
 
-    val date: String
-        get() = DateFormatUtils.format(System.currentTimeMillis(), "HH:mm:ss")
+    constructor() : this(TabooLib.activeContext())
 
     private val logger: Logger by lazy {
         LoggerFactory.getLogger(pluginId)
+    }
 
-    }
-    override val pluginId: String by lazy {
-        AfyBrokerPlugin.getInstance().description.name
-    }
-    override val pluginVersion: String by lazy {
-        AfyBrokerPlugin.getInstance().description.version
-    }
+    override val pluginId: String
+        get() = (context.nativePlugin as? net.afyer.afybroker.server.plugin.Plugin)?.description?.name ?: context.pluginId
+
+    override val pluginVersion: String
+        get() = (context.nativePlugin as? net.afyer.afybroker.server.plugin.Plugin)?.description?.version ?: context.pluginVersion
 
     override val isPrimaryThread: Boolean
         get() = true
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> server(): T {
-        return AfyBrokerPlugin.getInstance().server as T
+        return AfyBrokerRuntime.brokerServer(context) as T
     }
 
     override fun info(vararg message: Any?) {
@@ -67,19 +55,19 @@ class AfyBrokerIO : PlatformIO {
         if (file.exists() && !replace) {
             return file
         }
-        newFile(file).writeBytes(
-            javaClass.classLoader.getResourceAsStream(source)?.readBytes()
-                ?: error("resource not found: $source")
-        )
+        val bytes = (context.pluginClassLoader?.getResourceAsStream(source)
+            ?: javaClass.classLoader.getResourceAsStream(source))?.use { it.readBytes() }
+            ?: error("resource not found: $source")
+        newFile(file).writeBytes(bytes)
         return file
     }
 
     override fun getJarFile(): File {
-        return AfyBrokerPlugin.getPluginInstance()?.nativeJarFile() ?: AfyBrokerPlugin.getInstance().file
+        return Plugin.getInstance(context)?.nativeJarFile() ?: context.jarFile ?: AfyBrokerRuntime.nativePlugin(context).file
     }
 
     override fun getDataFolder(): File {
-        return AfyBrokerPlugin.getPluginInstance()?.nativeDataFolder() ?: AfyBrokerPlugin.getInstance().dataFolder
+        return Plugin.getInstance(context)?.nativeDataFolder() ?: context.dataFolder ?: AfyBrokerRuntime.nativePlugin(context).dataFolder
     }
 
     override fun getPlatformData(): Map<String, Any> {

@@ -1,5 +1,7 @@
 package taboolib.platform.util
 
-import taboolib.platform.AfyBrokerPlugin
+import net.afyer.afybroker.server.plugin.Plugin
+import taboolib.common.TabooLib
 
-val afyBrokerPlugin = AfyBrokerPlugin.getInstance()
+val afyBrokerPlugin: Plugin
+    get() = TabooLib.activeContext().nativePlugin as Plugin

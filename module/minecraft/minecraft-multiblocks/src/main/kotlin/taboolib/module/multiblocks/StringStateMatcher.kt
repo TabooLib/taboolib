@@ -4,6 +4,7 @@ import org.bukkit.Bukkit
 import org.bukkit.Material
 import org.bukkit.Tag
 import org.bukkit.block.Block
+import org.bukkit.block.data.BlockData
 
 /**
  * 字符串解析的状态匹配器
@@ -60,15 +61,19 @@ object StringStateMatcher {
      */
     private class BlockDataMatcher(val blockDataString: String) : IStateMatcher {
 
+        private val expected: BlockData? by lazy {
+            try {
+                Bukkit.createBlockData(blockDataString)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
         override val displayName: String get() = blockDataString
 
         override fun test(block: Block): Boolean {
-            return try {
-                val expected = Bukkit.createBlockData(blockDataString)
-                block.blockData.matches(expected)
-            } catch (_: Exception) {
-                false
-            }
+            val data = expected ?: return false
+            return block.blockData.matches(data)
         }
     }
 
@@ -77,12 +82,16 @@ object StringStateMatcher {
      */
     private class TagMatcher(val tagName: String) : IStateMatcher {
 
+        private val tag: Tag<Material>? by lazy {
+            Bukkit.getTags(Tag.REGISTRY_BLOCKS, Material::class.java).firstOrNull {
+                it.key.toString() == tagName
+            }
+        }
+
         override val displayName: String get() = "#$tagName"
 
         override fun test(block: Block): Boolean {
-            return Bukkit.getTags(Tag.REGISTRY_BLOCKS, Material::class.java).any { tag ->
-                tag.key.toString() == tagName && tag.isTagged(block.type)
-            }
+            return tag?.isTagged(block.type) == true
         }
     }
 }

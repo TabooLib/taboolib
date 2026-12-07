@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -51,10 +50,16 @@ public class NRankBezierCurve extends ParticleObj implements Playable {
         super(spawner);
         this.locations = locations;
         this.step = step;
+        if (locations != null && !locations.isEmpty()) {
+            setOrigin(locations.get(0));
+        }
         resetLocation();
     }
 
     private static Location calculateCurve(List<Location> locList, double t) {
+        if (locList.size() == 1) {
+            return locList.get(0).clone();
+        }
         if (locList.size() == 2) {
             return locList.get(0).clone().add(locList.get(1).clone().subtract(locList.get(0)).toVector().multiply(t));
         }
@@ -76,6 +81,9 @@ public class NRankBezierCurve extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (locations == null || locations.isEmpty() || step <= 0 || !Double.isFinite(step)) {
+            return points;
+        }
         for (double t = 0; t < 1; t += step) {
             Location location = calculateCurve(locations, t);
             points.add(location);
@@ -107,21 +115,27 @@ public class NRankBezierCurve extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        if (points.isEmpty()) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
-            if (currentSample + 1 == points.size()) {
+            if (currentSample >= points.size()) {
                 task.cancel();
+                return Unit.INSTANCE;
             }
-            currentSample++;
-
             spawnParticle(points.get(currentSample));
+            currentSample++;
             return Unit.INSTANCE;
         });
     }
 
     @Override
     public void playNextPoint() {
-        if (currentSample + 1 == points.size()) {
+        if (points.isEmpty()) {
+            return;
+        }
+        if (currentSample >= points.size()) {
             currentSample = 0;
         }
         spawnParticle(points.get(currentSample));
@@ -130,6 +144,9 @@ public class NRankBezierCurve extends ParticleObj implements Playable {
 
     public void resetLocation() {
         points.clear();
+        if (locations == null || locations.isEmpty() || step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
 
         for (double t = 0; t < 1; t += step) {
             Location location = calculateCurve(locations, t);

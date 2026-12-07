@@ -1,9 +1,9 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 
 dependencies {
-    compileOnly(project(":common"))
-    compileOnly(project(":common-util"))
-    compileOnly(project(":common-env"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-util"))
+    compileOnly(project(":common:common-platform-api"))
     // 表达式
     compileOnly("org.apache.commons:commons-jexl3:3.2.1")
 }

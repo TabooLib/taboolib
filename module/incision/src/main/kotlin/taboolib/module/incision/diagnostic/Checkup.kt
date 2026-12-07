@@ -5,7 +5,7 @@ import taboolib.module.incision.runtime.SurgeryRegistry
 /**
  * 启动期一次性体检 — 汇总所有已注册切术，输出一张表格。
  *
- * 实际的"扫描 @Surgeon / @SurgeryDesk"工作由 TabooLib 自身的 @Awake / @Inject
+ * 实际的"扫描 @Surgeon / @SurgeryDesk"工作由 TabooLib 自身的 @Awake
  * 机制完成（object 被触达时 provideDelegate 触发注册）。本类负责在启动期、
  * advice 完成注册后做一次汇总与错误收集，不做重复扫描。
  */

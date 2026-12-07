@@ -3,17 +3,22 @@ package taboolib.platform.lang
 import org.bukkit.Bukkit
 import org.bukkit.boss.BarColor
 import org.bukkit.boss.BarStyle
-import taboolib.common.Inject
+import org.bukkit.boss.BossBar
 import taboolib.common.LifeCycle
+import taboolib.common.TabooLib
 import taboolib.common.platform.*
 import taboolib.common.platform.function.submit
 import taboolib.common.platform.function.warning
+import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.runtime.ContextKey
 import taboolib.common.util.replaceWithOrder
 import taboolib.common.util.t
 import taboolib.common5.cdouble
 import taboolib.common5.clong
 import taboolib.module.lang.Language
 import taboolib.module.lang.Type
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * TabooLib
@@ -65,14 +70,34 @@ class TypeBossBar : Type {
             val bossBar = Bukkit.createBossBar(text!!.translate(sender, *args).replaceWithOrder(*args), color, style)
             bossBar.progress = if (method == "INCREASE") 0.0 else 1.0
             bossBar.addPlayer(sender.cast())
-            submit(period = period) {
+            val ctx = TabooLib.activeContextOrNull()
+            val activeBars = if (ctx != null && !ctx.isClosed) {
+                ctx.getOrPut(ACTIVE_BARS_KEY) { ConcurrentHashMap.newKeySet() }.also { set ->
+                    if (ctx.putIfAbsent(CLOSEABLE_KEY, java.lang.Boolean.TRUE) == null) {
+                        ctx.addCloseable(AutoCloseable {
+                            set.forEach { bar -> runCatching { bar.removeAll() } }
+                            set.clear()
+                        })
+                    }
+                    set.add(bossBar)
+                }
+            } else {
+                null
+            }
+            val runner: PlatformExecutor.PlatformTask.() -> Unit = {
                 val progress = bossBar.progress + if (method == "INCREASE") step else -step
-                if (progress in 0.0..1.0) {
+                if (progress in 0.0..1.0 && (ctx == null || !ctx.isClosed)) {
                     bossBar.progress = progress
                 } else {
                     bossBar.removeAll()
+                    activeBars?.remove(bossBar)
                     cancel()
                 }
+            }
+            if (ctx != null) {
+                submit(period = period, executor = runner, ctx = ctx)
+            } else {
+                submit(period = period, executor = runner)
             }
         } else {
             sender.sendMessage(toString())
@@ -82,14 +107,24 @@ class TypeBossBar : Type {
     override fun toString(): String {
         return "TypeBossBar(text=$text, color=$color, style=$style, step=$step, period=$period, method='$method')"
     }
+
+    companion object {
+
+        private val ACTIVE_BARS_KEY = ContextKey.of<MutableSet<BossBar>>("TypeBossBar.activeBars")
+        private val CLOSEABLE_KEY = ContextKey.of<Boolean>("TypeBossBar.closeable")
+    }
 }
 
-@Inject
 @PlatformSide(Platform.BUKKIT)
 internal object TypeBossBarLoader {
 
+    private val initialized = AtomicBoolean(false)
+
     @Awake(LifeCycle.CONST)
     fun init() {
+        if (!initialized.compareAndSet(false, true)) {
+            return
+        }
         try {
             Language.languageType["boss"] = TypeBossBar::class.java
             Language.languageType["bossbar"] = TypeBossBar::class.java

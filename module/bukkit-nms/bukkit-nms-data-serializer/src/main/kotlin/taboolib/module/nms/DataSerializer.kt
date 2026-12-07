@@ -1,10 +1,10 @@
 package taboolib.module.nms
 
-import com.google.common.base.Charsets
 import com.google.common.collect.ForwardingMultimap
 import io.netty.handler.codec.EncoderException
 import org.tabooproject.reflex.Reflex.Companion.getProperty
 import java.io.DataOutput
+import java.nio.charset.StandardCharsets
 import java.util.*
 
 /**
@@ -96,9 +96,9 @@ interface DataSerializer {
     }
 
     fun writeString(string: String): DataSerializer {
-        val arr = string.toByteArray(Charsets.UTF_8)
+        val arr = string.toByteArray(StandardCharsets.UTF_8)
         if (arr.size > 32767) {
-            throw EncoderException("String too big (was ${string.length} bytes encoded, max 32767)")
+            throw EncoderException("String too big (was ${arr.size} bytes encoded, max 32767)")
         } else {
             writeVarInt(arr.size)
             writeBytes(arr)
@@ -108,7 +108,7 @@ interface DataSerializer {
 
     fun writeUtf(string: String, length: Int = 32767): DataSerializer {
         if (string.length > length) {
-            throw EncoderException("String too big (was ${string.length} bytes encoded, max 32767)")
+            throw EncoderException("String too big (was ${string.length} characters, max $length)")
         } else {
             val arr = string.encodeToByteArray()
             val maxEncodedUtfLength = length * 3

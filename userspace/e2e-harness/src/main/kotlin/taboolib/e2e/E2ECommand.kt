@@ -1,6 +1,5 @@
 package taboolib.e2e
 
-import taboolib.common.Inject
 import taboolib.common.platform.ProxyCommandSender
 import taboolib.common.platform.command.CommandBody
 import taboolib.common.platform.command.CommandHeader
@@ -12,7 +11,6 @@ import taboolib.common.platform.command.subCommand
  *
  * @author sky
  */
-@Inject
 @CommandHeader(name = "tbtest", aliases = ["e2etest", "taboolib-test"], description = "TabooLib E2E Version Test")
 object E2ECommand {
 

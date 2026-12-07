@@ -1,6 +1,8 @@
 package taboolib.module.porticus.bungeeside;
 
 import org.jetbrains.annotations.NotNull;
+import taboolib.common.TabooLib;
+import taboolib.common.runtime.PluginContext;
 import taboolib.module.porticus.API;
 import taboolib.module.porticus.APIType;
 import taboolib.module.porticus.PorticusMission;
@@ -16,7 +18,17 @@ import java.util.UUID;
  */
 public class PorticusAPI extends API {
 
-    private static final PorticusListener listener = new PorticusListener();
+    private final PluginContext ownerCtx;
+    private final PorticusListener listener;
+
+    public PorticusAPI() {
+        this(TabooLib.activeContext());
+    }
+
+    public PorticusAPI(@NotNull PluginContext ownerCtx) {
+        this.ownerCtx = ownerCtx;
+        this.listener = new PorticusListener(ownerCtx);
+    }
 
     @NotNull
     @Override
@@ -27,12 +39,12 @@ public class PorticusAPI extends API {
     @NotNull
     @Override
     public PorticusMission createMission() {
-        return new MissionBungee();
+        return new MissionBungee(ownerCtx);
     }
 
     @NotNull
     @Override
     public PorticusMission createMission(@NotNull UUID uid) {
-        return new MissionBungee(uid);
+        return new MissionBungee(ownerCtx, uid);
     }
 }

@@ -4,10 +4,9 @@ import net.minecrell.terminalconsole.SimpleTerminalConsole
 import org.jline.reader.Candidate
 import org.jline.reader.LineReader
 import org.jline.reader.LineReaderBuilder
-import taboolib.common.Inject
-import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
 import taboolib.common.platform.Awake
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.ProxyCommandSender
@@ -15,27 +14,56 @@ import taboolib.common.platform.command.command
 import taboolib.common.platform.function.info
 import taboolib.common.platform.function.pluginId
 import taboolib.common.platform.function.pluginVersion
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
+import taboolib.common.runtime.kernel.KernelHooks
+import taboolib.common.runtime.kernel.KernelHostHandler
 
 /**
  * @author Score2
  * @since 2022/06/08 13:37
  */
 @Awake
-@Inject
+@KernelScoped
 @PlatformSide(Platform.APPLICATION)
 object AppConsole : SimpleTerminalConsole(), ProxyCommandSender {
 
-    // val logger: Logger = LogManager.getLogger(AppConsole::class.java)
+    private val threadLock = Any()
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var consoleThread: Thread? = null
+
+    private val hostHandler = object : KernelHostHandler {
+        override fun id(): String {
+            return "taboolib:app-console"
+        }
+
+        override fun onKernelStart(hostContext: PluginContext) {
+            registerBuiltInCommands()
+            startReaderThread()
+        }
+
+        override fun onHostHandoff(oldHost: PluginContext, newHost: PluginContext) {
+            registerBuiltInCommands()
+        }
+
+        override fun onKernelStop(lastHost: PluginContext) {
+            stopReaderThread()
+        }
+    }
+
+    init {
+        KernelHooks.registerKernelHandler(hostHandler)
+    }
 
     override var isOp = true
     override val name = "CONSOLE"
     override val origin: Any = this
 
-    @Awake(LifeCycle.LOAD)
-    fun load() {
-        // System.setOut(IoBuilder.forLogger(logger).setLevel(Level.INFO).buildPrintStream())
-        // System.setErr(IoBuilder.forLogger(logger).setLevel(Level.WARN).buildPrintStream())
-        // 注册命令
+    private fun registerBuiltInCommands() {
         command("about", description = "about this server") {
             execute<ProxyCommandSender> { sender, _, _ ->
                 sender.sendMessage("$pluginId v$pluginVersion")
@@ -46,54 +74,95 @@ object AppConsole : SimpleTerminalConsole(), ProxyCommandSender {
             execute<ProxyCommandSender> { sender, _, _ ->
                 sender.sendMessage("Commands:")
                 AppCommand.commands.forEach {
-                    // 别名
                     val alias = if (it.command.aliases.isNotEmpty()) " (${it.command.aliases.joinToString(",")})" else ""
-                    // 描述
                     val desc = if (it.command.description.isNotBlank()) " - ${it.command.description}" else ""
-                    // 发送帮助信息
                     sender.sendMessage("✦ ${it.command.name}$alias$desc")
                 }
             }
         }
         command("stop", aliases = listOf("shutdown"), description = "stop the server") {
             execute<ProxyCommandSender> { _, _, _ ->
-                App.shutdown()
+                this@AppConsole.shutdown()
             }
         }
     }
 
-    @Awake(LifeCycle.ENABLE)
-    fun enable() {
-        object : Thread("console handler") {
-            override fun run() {
-                AppConsole.start()
+    private fun startReaderThread() {
+        synchronized(threadLock) {
+            running = true
+            val existing = consoleThread
+            if (existing != null && existing.isAlive) {
+                return
             }
-        }.run {
-            isDaemon = true
-            start()
+            val thread = object : Thread("console handler") {
+                override fun run() {
+                    try {
+                        AppConsole.start()
+                    } finally {
+                        synchronized(threadLock) {
+                            if (consoleThread === this) {
+                                consoleThread = null
+                            }
+                        }
+                    }
+                }
+            }
+            thread.isDaemon = true
+            consoleThread = thread
+            thread.start()
+        }
+    }
+
+    private fun stopReaderThread() {
+        val toInterrupt: Thread?
+        synchronized(threadLock) {
+            running = false
+            toInterrupt = consoleThread
+            consoleThread = null
+        }
+        toInterrupt?.interrupt()
+    }
+
+    private inline fun <T> withHostContext(crossinline block: () -> T): T? {
+        val active = TabooLib.activeContextOrNull()
+        if (active != null && !active.isClosed) {
+            return block()
+        }
+        val host = KernelHooks.getCurrentHost()?.takeIf { !it.isClosed } ?: return null
+        return ScopedContext.callWith(host) {
+            block()
         }
     }
 
     override fun isRunning(): Boolean {
-        return !TabooLib.isStopped()
+        if (!running) {
+            return false
+        }
+        val ctx = TabooLib.activeContextOrNull() ?: KernelHooks.getCurrentHost() ?: return false
+        return !ctx.isClosed && !TabooLib.isStopped(ctx)
     }
 
     override fun buildReader(builder: LineReaderBuilder): LineReader {
+        val appName = withHostContext { pluginId } ?: "application"
         builder
-            .appName(pluginId)
+            .appName(appName)
             .completer { _, line, candidates ->
                 val buffer = line.line()
-                AppCommand.suggest(buffer).forEach { candidates.add(Candidate(it)) }
-            }.option(LineReader.Option.COMPLETE_IN_WORD, true);
+                withHostContext {
+                    AppCommand.suggest(buffer).forEach { candidates.add(Candidate(it)) }
+                }
+            }.option(LineReader.Option.COMPLETE_IN_WORD, true)
         return super.buildReader(builder)
     }
 
     override fun runCommand(command: String) {
-        AppCommand.runCommand(command)
+        withHostContext {
+            AppCommand.runCommand(command)
+        }
     }
 
     override fun shutdown() {
-        App.shutdown()
+        withHostContext { (TabooLib.activeContext().nativePlugin as AutoCloseable).close() }
     }
 
     override fun hasPermission(permission: String): Boolean {
@@ -105,16 +174,16 @@ object AppConsole : SimpleTerminalConsole(), ProxyCommandSender {
     }
 
     override fun performCommand(command: String): Boolean {
-        AppCommand.runCommand(command)
-        return true
+        return withHostContext {
+            AppCommand.runCommand(command)
+            true
+        } ?: false
     }
 
     override fun sendMessage(message: String) {
-        // 移除颜色代码
-        if (message.contains("§")) {
-            info(stripColor(message))
-        } else {
-            info(message)
+        val text = if (message.contains("§")) stripColor(message) else message
+        if (withHostContext { info(text) } == null) {
+            println(text)
         }
     }
 

@@ -1,9 +1,11 @@
 package taboolib.module.incision.pred;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
@@ -233,12 +235,31 @@ public final class PredOps {
     /** 把 boolean 装回 Object，方便 cmp/and/or 中转。 */
     public static Object box(boolean b) { return Boolean.valueOf(b); }
 
-    // ---- 类型查找（缓存） ----
+    // ---- 类型查找（按 ClassLoader 弱引用缓存，防热重载泄漏与命中旧类） ----
 
-    private static final ConcurrentHashMap<String, Class<?>> classCache = new ConcurrentHashMap<String, Class<?>>();
+    private static final WeakHashMap<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>> classCache =
+        new WeakHashMap<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>>();
+    private static final ConcurrentHashMap<String, WeakReference<Class<?>>> nullLoaderClassCache =
+        new ConcurrentHashMap<String, WeakReference<Class<?>>>();
+
+    private static ConcurrentHashMap<String, WeakReference<Class<?>>> cacheFor(ClassLoader cl) {
+        if (cl == null) {
+            return nullLoaderClassCache;
+        }
+        synchronized (classCache) {
+            ConcurrentHashMap<String, WeakReference<Class<?>>> map = classCache.get(cl);
+            if (map == null) {
+                map = new ConcurrentHashMap<String, WeakReference<Class<?>>>();
+                classCache.put(cl, map);
+            }
+            return map;
+        }
+    }
 
     public static Class<?> resolveType(String name, ClassLoader cl) {
-        Class<?> c = classCache.get(name);
+        ConcurrentHashMap<String, WeakReference<Class<?>>> cache = cacheFor(cl);
+        WeakReference<Class<?>> ref = cache.get(name);
+        Class<?> c = ref != null ? ref.get() : null;
         if (c != null) return c;
         ClassLoader[] loaders = new ClassLoader[] {
             cl,
@@ -250,7 +271,7 @@ public final class PredOps {
             if (loader == null) continue;
             try {
                 c = Class.forName(name, false, loader);
-                classCache.put(name, c);
+                cache.put(name, new WeakReference<Class<?>>(c));
                 return c;
             } catch (Throwable ignored) {
             }

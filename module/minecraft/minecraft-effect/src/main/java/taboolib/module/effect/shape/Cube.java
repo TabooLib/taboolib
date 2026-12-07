@@ -81,6 +81,9 @@ public class Cube extends ParticleObj {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step)) {
+            return points;
+        }
         // 获得最大最小的两个点
         double minX = Math.min(minLoc.getX(), maxLoc.getX());
         double minY = Math.min(minLoc.getY(), maxLoc.getY());
@@ -142,6 +145,9 @@ public class Cube extends ParticleObj {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         // 获得最大最小的两个点
         double minX = Math.min(minLoc.getX(), maxLoc.getX());
         double minY = Math.min(minLoc.getY(), maxLoc.getY());

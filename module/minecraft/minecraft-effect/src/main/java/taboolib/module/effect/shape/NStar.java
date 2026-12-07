@@ -24,8 +24,8 @@ public class NStar extends ParticleObj {
 
     public NStar(Location origin, int corner, double radius, double step, ParticleSpawner spawner) {
         super(spawner);
-        if (corner % 2 == 0) {
-            throw new IllegalArgumentException("N角星的 corner 参数必须为一个奇数整数!");
+        if (corner < 3 || corner % 2 == 0) {
+            throw new IllegalArgumentException("N角星的 corner 参数必须为大于等于3的奇数整数!");
         }
         setOrigin(origin);
         this.corner = corner;
@@ -38,6 +38,9 @@ public class NStar extends ParticleObj {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return points;
+        }
         double x = radius * Math.cos(Math.toRadians(angle));
         double z = radius * Math.sin(Math.toRadians(angle));
 
@@ -78,6 +81,9 @@ public class NStar extends ParticleObj {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step) || radius <= 0 || !Double.isFinite(radius)) {
+            return;
+        }
         double x = radius * Math.cos(Math.toRadians(angle));
         double z = radius * Math.sin(Math.toRadians(angle));
 

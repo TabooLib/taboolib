@@ -25,6 +25,14 @@ public abstract class AbstractQuestContext<T extends AbstractQuestContext<T>> im
         this.executor = new QuestExecutor(this);
     }
 
+    protected Runnable wrapContinuation(Runnable runnable) {
+        return runnable;
+    }
+
+    protected <V> CompletableFuture<V> wrapFuture(CompletableFuture<V> future) {
+        return future;
+    }
+
     protected abstract Executor createExecutor();
 
     protected Frame createRootFrame() {
@@ -162,12 +170,16 @@ public abstract class AbstractQuestContext<T extends AbstractQuestContext<T>> im
 
         @Override
         public void close() {
-            if (this.future == null) return;
+            CompletableFuture<?> pending = this.future;
+            if (pending == null) return;
+            this.future = null;
             for (Frame frame : this.frames) {
                 frame.close();
             }
             this.cleanup();
-            this.future = null;
+            if (!pending.isDone()) {
+                pending.complete(null);
+            }
         }
 
         @Override
@@ -240,9 +252,13 @@ public abstract class AbstractQuestContext<T extends AbstractQuestContext<T>> im
         public <T> CompletableFuture<T> run() {
             Preconditions.checkState(this.future == null, "already running");
             varTable.initialize(this);
-            future = new CompletableFuture<>();
-            process(future);
-            return (CompletableFuture<T>) future;
+            CompletableFuture<?> result = new CompletableFuture<>();
+            this.future = result;
+            process(result);
+            if (!result.isDone() && questContext instanceof AbstractQuestContext<?>) {
+                result = ((AbstractQuestContext<?>) questContext).wrapFuture(result);
+            }
+            return (CompletableFuture<T>) result;
         }
 
         @SuppressWarnings("unchecked")
@@ -253,17 +269,66 @@ public abstract class AbstractQuestContext<T extends AbstractQuestContext<T>> im
                 Optional<? extends ParsedAction<?>> optional = nextAction();
                 if (optional.isPresent()) {
                     ParsedAction<?> action = optional.get();
-                    CompletableFuture<?> newFuture = action.process(this);
+                    CompletableFuture<?> newFuture;
+                    try {
+                        newFuture = action.process(this);
+                    } catch (Throwable t) {
+                        CompletableFuture<?> target = this.future;
+                        if (target != null && !target.isDone()) {
+                            target.completeExceptionally(t);
+                        }
+                        throw t;
+                    }
+                    if (newFuture.isCompletedExceptionally()) {
+                        CompletableFuture<?> target = this.future;
+                        if (target != null && !target.isDone()) {
+                            newFuture.whenComplete((ignored, ex) -> {
+                                if (ex != null) {
+                                    target.completeExceptionally(ex);
+                                }
+                            });
+                        }
+                        return;
+                    }
                     if (!newFuture.isDone()) {
-                        newFuture.thenRun(() -> this.process(newFuture));
+                        Runnable cont = () -> this.process(newFuture);
+                        if (context() instanceof AbstractQuestContext<?>) {
+                            cont = ((AbstractQuestContext<?>) context()).wrapContinuation(cont);
+                        }
+                        final Runnable wrappedCont = cont;
+                        newFuture.whenComplete((ignored, ex) -> {
+                            if (ex != null) {
+                                CompletableFuture<?> target = this.future;
+                                if (target != null) {
+                                    target.completeExceptionally(ex);
+                                }
+                            } else {
+                                try {
+                                    wrappedCont.run();
+                                } catch (Throwable t) {
+                                    CompletableFuture<?> target = this.future;
+                                    if (target != null) {
+                                        target.completeExceptionally(t);
+                                    }
+                                }
+                            }
+                        });
                         return;
                     } else {
                         future = newFuture;
                     }
                 } else {
-                    ((CompletableFuture<Object>) this.future).complete(future != null && future.isDone() ? future.join() : null);
+                    CompletableFuture<Object> target = (CompletableFuture<Object>) this.future;
+                    if (target != null && !target.isDone()) {
+                        target.complete(future != null && future.isDone() ? future.join() : null);
+                    }
                     return;
                 }
+            }
+            // 因 exit / terminate 提前退出循环时，确保挂起的 future 正常结束，防止调用方永久挂死
+            CompletableFuture<Object> target = (CompletableFuture<Object>) this.future;
+            if (target != null && !target.isDone()) {
+                target.complete(null);
             }
         }
 
@@ -312,7 +377,11 @@ public abstract class AbstractQuestContext<T extends AbstractQuestContext<T>> im
         public <T> CompletableFuture<T> run() {
             Preconditions.checkState(this.future == null, "already running");
             this.varTable.initialize(this);
-            return (CompletableFuture<T>) (this.future = this.action.process(this));
+            CompletableFuture<T> raw = (CompletableFuture<T>) this.action.process(this);
+            if (!raw.isDone() && questContext instanceof AbstractQuestContext<?>) {
+                raw = ((AbstractQuestContext<?>) questContext).wrapFuture(raw);
+            }
+            return (CompletableFuture<T>) (this.future = raw);
         }
     }
 

@@ -226,6 +226,40 @@ class CommandHelperTest {
     }
 
     @Test
+    fun optionalArgumentsAndInheritedDescriptionsShareTheSameLayout() {
+        val add = literal("add", description = "@help")
+        val player = dynamic("@player", optional = true)
+        add.children.add(player)
+        player.children.add(dynamic("count"))
+        val roots = listOf(add, literal("list"))
+        val layout = "§cUsage: /test\n        §7├── §cadd §8[<目标>] §8[<count>]"
+        val last = "\n        §7└── §clist"
+        val translations = mapOf("player" to "目标", "help" to "添加玩家")
+        assertEquals(layout + last, CommandHelper.buildHelperText("test", roots, translations::getValue))
+        assertEquals("$layout §7- §c添加玩家$last", CommandHelper.buildDescriptionHelperText("test", roots, translations::getValue))
+    }
+
+    @Test
+    fun nestedBranchesContinueUntilTheirLastSibling() {
+        val data = literal("data")
+        data.children.addAll(listOf(literal("set"), literal("clear")))
+        val quest = literal("quest")
+        quest.children.addAll(listOf(data, literal("info")))
+        val roots = listOf(quest, literal("reload"))
+        val expected = listOf(
+            "§cUsage: /chemdah",
+            "        §7├── §cquest",
+            "        §7│   §7├── §cdata",
+            "        §7│   §7│   §7├── §cset",
+            "        §7│   §7│   §7└── §cclear",
+            "        §7│   §7└── §cinfo",
+            "        §7└── §creload",
+        ).joinToString("\n")
+        assertEquals(expected, CommandHelper.buildHelperText("chemdah", roots))
+        assertEquals(expected, CommandHelper.buildDescriptionHelperText("chemdah", roots))
+    }
+
+    @Test
     fun complexCommandTreeFormatsCorrectly() {
         // 复杂命令树：模拟一个带多层子命令的插件管理命令
         // 预期结构：

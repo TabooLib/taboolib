@@ -357,7 +357,7 @@ def main():
     parser.add_argument("--plugins", type=int, default=1)
     parser.add_argument("--classes", type=int, default=0)
     parser.add_argument("--padding-mb", type=int, default=0)
-    parser.add_argument("--modules", default="platform-bukkit-impl", help="逗号分隔的模块，full 保留 Harness 全模块")
+    parser.add_argument("--modules", default="platform-bukkit", help="逗号分隔的模块，full 保留 Harness 全模块")
     parser.add_argument("--shared-group", action="store_true", help="让所有插件共用 groupId，验证缓存隔离")
     parser.add_argument("--isolated", action="store_true", help="启用完全隔离类加载器")
     parser.add_argument("--debug", action="store_true", help="启用 TabooLib 调试日志与阶段计时")

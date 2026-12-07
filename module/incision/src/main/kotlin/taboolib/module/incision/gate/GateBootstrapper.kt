@@ -4,7 +4,6 @@ import taboolib.module.incision.diagnostic.Forensics
 import taboolib.module.incision.diagnostic.Trauma
 import taboolib.module.incision.loader.InstrumentationBackend
 import taboolib.module.incision.runtime.CanonicalBridge
-import taboolib.platform.bukkit.Exchanges
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.instrument.Instrumentation
@@ -20,8 +19,7 @@ import java.util.jar.Manifest
  * gate jar 推入系统 ClassLoader，使 `taboolib.incision.gate.IncisionGate$V<N>`
  * 成为 JVM 唯一类。
  *
- * Fallback：若 Bukkit `Exchanges` 可用，则共享 [DefaultIncisionGate] 实例；
- * 否则退回进程内单例。
+ * Fallback：退回 6.5 共享内核进程内单例 [DefaultIncisionGate]。
  *
  * 由于跨 ClassLoader 类型不能直接传递，所有调用都通过 `IncisionGateApi` 的
  * **基础类型签名** 进行（避免 IncisionGateApi 自身的类装载冲突，proxy 时通过
@@ -62,12 +60,12 @@ object GateBootstrapper {
                 try {
                     bootstrapViaSystemClassLoader(inst, apiVersion)
                 } catch (t: Throwable) {
-                    Forensics.warn("通过系统 ClassLoader 启动 gate 失败：${t.javaClass.name}: ${t.message}")
+                    Forensics.warn("通过系统 ClassLoader 启动 gate 失败，退回共享核进程内单例：${t.javaClass.name}: ${t.message}")
                     if (Forensics.DEBUG) t.printStackTrace()
-                    bootstrapViaExchanges(apiVersion)
+                    DefaultIncisionGate(apiVersion)
                 }
             } else {
-                bootstrapViaExchanges(apiVersion)
+                DefaultIncisionGate(apiVersion)
             }
             bound = gate
             return gate
@@ -115,20 +113,6 @@ object GateBootstrapper {
         val gate = DefaultIncisionGate(apiVersion)
         cls.getMethod("setDelegate", Object::class.java).invoke(null, gate)
         return gate
-    }
-
-    /**
-     * fallback 路径：通过 Bukkit Exchanges 共享 gate；若当前平台不可用则退回进程内单例。
-     */
-    private fun bootstrapViaExchanges(apiVersion: Int): IncisionGateApi {
-        val key = "incision.gate.v$apiVersion"
-        val instance = try {
-            Exchanges.getOrPut(key) { DefaultIncisionGate(apiVersion) }
-        } catch (t: Throwable) {
-            Forensics.warn("Exchanges 不可用，使用进程内单例：${t.message}")
-            DefaultIncisionGate(apiVersion)
-        }
-        return wrapAsApi(instance, apiVersion)
     }
 
     /** 把跨 ClassLoader 的对象包成 IncisionGateApi（通过 java.lang.reflect.Proxy） */

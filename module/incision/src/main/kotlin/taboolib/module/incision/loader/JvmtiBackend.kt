@@ -51,12 +51,16 @@ object JvmtiBackend : Backend {
 
     override fun addTransformer(className: String, transformer: (ByteArray) -> ByteArray?): Backend.BackendToken {
         val key = className.replace('.', '/')
-        transformers.computeIfAbsent(key) { CopyOnWriteArrayList() }.add(transformer)
+        transformers.compute(key) { _, existing ->
+            val list = existing ?: CopyOnWriteArrayList()
+            list.add(transformer)
+            list
+        }
         return object : Backend.BackendToken {
             override fun remove() {
-                transformers[key]?.remove(transformer)
-                if (transformers[key].isNullOrEmpty()) {
-                    transformers.remove(key)
+                transformers.computeIfPresent(key) { _, list ->
+                    list.remove(transformer)
+                    if (list.isEmpty()) null else list
                 }
             }
         }
@@ -111,8 +115,12 @@ object JvmtiBackend : Backend {
             Forensics.debug("JvmtiBackend.onClassFileLoad: $name → changed=$changed (${cur.size} bytes)")
             return if (changed) cur else null
         } finally {
-            taboolib.module.incision.weaver.Scalpel.currentTransformLoader.set(prevLoader)
-            reentrantGuard.set(false)
+            if (prevLoader == null) {
+                taboolib.module.incision.weaver.Scalpel.currentTransformLoader.remove()
+            } else {
+                taboolib.module.incision.weaver.Scalpel.currentTransformLoader.set(prevLoader)
+            }
+            reentrantGuard.remove()
         }
     }
 

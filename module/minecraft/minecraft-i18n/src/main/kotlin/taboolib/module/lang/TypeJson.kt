@@ -62,7 +62,8 @@ class TypeJson : Type {
                         // text: '[commands.drop.success.single]'
                         // args:
                         // - type: translate:1:Stone
-                        showType == "translate" -> appendTranslation(showText, *showType.substringAfter(':').split(':').toTypedArray())
+                        showType == "translate" -> appendTranslation(showText)
+                        showType.startsWith("translate:") -> appendTranslation(showText, *showType.substringAfter(':').split(':').toTypedArray())
                         // 分数
                         showType == "score" -> appendScore(showText.substringBefore(':'), showText.substringAfter(':'))
                         // 渐变颜色文本

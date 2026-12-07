@@ -1,7 +1,5 @@
 package taboolib.library.kether;
 
-import taboolib.module.kether.RemoteQuestAction;
-
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -63,16 +61,12 @@ public class ParsedAction<A> {
         if (this == o) return true;
         if (!(o instanceof ParsedAction)) return false;
         ParsedAction<?> that = (ParsedAction<?>) o;
-        return Objects.equals(getAction(this), getAction(that)) && Objects.equals(getProperties(), that.getProperties());
+        return Objects.equals(this.action, that.action) && Objects.equals(getProperties(), that.getProperties());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(getAction(this), getProperties());
-    }
-
-    private Object getAction(ParsedAction<?> action) {
-        return action.action instanceof RemoteQuestAction ? ((RemoteQuestAction<?>) action.action).getSource() : action.action;
+        return Objects.hash(this.action, getProperties());
     }
 
     public static <T> ParsedAction<T> noop() {

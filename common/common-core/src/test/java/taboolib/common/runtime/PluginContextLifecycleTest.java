@@ -1,0 +1,393 @@
+package taboolib.common.runtime;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import taboolib.common.runtime.kernel.KernelHostHandler;
+import taboolib.loader.ModuleLoader;
+import taboolib.common.TabooLib;
+import taboolib.common.runtime.kernel.KernelHooks;
+
+import java.lang.ref.WeakReference;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * {@code :common:common-core} 极简微内核单元测试：
+ * 覆盖上下文生命周期与并发关闭、{@link ScopedContext} 嵌套栈与 Fail-Fast、
+ * {@link KernelHooks} 宿主交接、Multi-Release 前缀解析及基础设置。
+ */
+public class PluginContextLifecycleTest {
+
+    @TempDir
+    Path tempDir;
+
+    @AfterEach
+    void tearDown() {
+        KernelHooks.resetForTesting();
+    }
+
+    private PluginContext newContext(String id) {
+        return new PluginContext(
+                id, "1.0.0", tempDir.toFile(), null, getClass().getClassLoader(), new Object()
+        );
+    }
+
+    @Test
+    void testAddCloseableAfterCloseClosesImmediately() {
+        PluginContext ctx = newContext("TestPlugin");
+        AtomicInteger closeCalls = new AtomicInteger(0);
+
+        assertEquals("TestPlugin", ctx.getPluginId());
+        assertEquals("1.0.0", ctx.getPluginVersion());
+
+        ctx.close();
+        assertTrue(ctx.isClosed());
+
+        ctx.addCloseable(closeCalls::incrementAndGet);
+        ctx.close();
+
+        assertEquals(1, closeCalls.get(), "Resource registered after close() must be closed immediately exactly once");
+    }
+
+    @Test
+    void testConcurrentAddCloseableWithCloseNeverDropsOrDoubleClosesResources() throws Exception {
+        PluginContext ctx = newContext("ConcurrentPlugin");
+        int threads = 8;
+        int perThread = 50;
+        List<AtomicInteger> counters = new ArrayList<>(threads * perThread);
+        for (int i = 0; i < threads * perThread; i++) {
+            counters.add(new AtomicInteger(0));
+        }
+
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch go = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int t = 0; t < threads; t++) {
+                final int base = t * perThread;
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                    } catch (InterruptedException ignored) {
+                    }
+                    for (int i = 0; i < perThread; i++) {
+                        final AtomicInteger counter = counters.get(base + i);
+                        ctx.addCloseable(counter::incrementAndGet);
+                    }
+                }));
+            }
+            ready.await();
+            go.countDown();
+            Thread.sleep(2);
+            ctx.close();
+            for (Future<?> f : futures) {
+                f.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertTrue(ctx.isClosed());
+        for (int i = 0; i < counters.size(); i++) {
+            assertEquals(1, counters.get(i).get(), "Resource #" + i + " must be closed exactly once without loss");
+        }
+    }
+
+    @Test
+    void testScopedContextNestingAndFailFastWithoutContext() {
+        assertNull(ScopedContext.currentOrNull());
+        assertThrows(MissingPluginContextException.class, TabooLib::activeContext);
+
+        PluginContext a = newContext("Alpha");
+        PluginContext b = newContext("Beta");
+        String inner = ScopedContext.callWith(a, () -> {
+            assertSame(a, TabooLib.activeContext());
+            String nested = ScopedContext.callWith(b, () -> {
+                assertSame(b, TabooLib.activeContext());
+                return TabooLib.activeContext().getPluginId();
+            });
+            assertSame(a, TabooLib.activeContext());
+            return nested + ":" + TabooLib.activeContext().getPluginId();
+        });
+        assertEquals("Beta:Alpha", inner);
+        assertNull(ScopedContext.currentOrNull());
+        a.close();
+        b.close();
+    }
+
+    @Test
+    void testKernelHooksHostHandoff() {
+        List<String> events = new ArrayList<>();
+        KernelHooks.registerKernelHandler(new KernelHostHandler() {
+            @Override public String id() { return "test-injector"; }
+            @Override public void onKernelStart(PluginContext host) { events.add("start:" + host.getPluginId()); }
+            @Override public void onHostHandoff(PluginContext oldHost, PluginContext newHost) {
+                events.add("handoff:" + oldHost.getPluginId() + "->" + newHost.getPluginId());
+            }
+            @Override public void onKernelStop(PluginContext lastHost) { events.add("stop:" + lastHost.getPluginId()); }
+        });
+
+        PluginContext a = newContext("Alpha");
+        PluginContext b = newContext("Beta");
+
+        KernelHooks.onPluginAttach(a);
+        KernelHooks.onPluginAttach(b);
+        assertEquals(2, KernelHooks.activePluginCount());
+        assertSame(a, KernelHooks.getCurrentHost());
+
+        KernelHooks.onPluginDetach(a);
+        assertEquals(1, KernelHooks.activePluginCount());
+        assertSame(b, KernelHooks.getCurrentHost());
+
+        KernelHooks.onPluginDetach(b);
+        assertEquals(0, KernelHooks.activePluginCount());
+        assertNull(KernelHooks.getCurrentHost());
+
+        assertEquals(
+                Arrays.asList("start:Alpha", "handoff:Alpha->Beta", "stop:Beta"),
+                events
+        );
+        a.close();
+        b.close();
+    }
+
+    @Test
+    void testMultiReleasePrefixHelperAndEnvironment() {
+        assertEquals("META-INF/versions/17/", ModuleLoader.extractMultiReleasePrefix("META-INF/versions/17/foo/Bar.class"));
+        assertEquals("", ModuleLoader.extractMultiReleasePrefix("META-INF/versions/abc/foo/Bar.class"));
+        assertEquals("", ModuleLoader.extractMultiReleasePrefix("taboolib/common/TabooLib.class"));
+
+        assertNotEquals("skip", taboolib.boot.Environment.version());
+
+        java.util.Properties env = new java.util.Properties();
+        env.setProperty("repo-central", "https://example.invalid/central");
+        env.setProperty("file-libs", "custom-libs");
+        env.setProperty("taboolib-dev", "true");
+        ModuleLoader.Config cfg = ModuleLoader.Config.fromProperties(env, getClass().getClassLoader());
+        assertEquals("https://example.invalid/central", cfg.repoCentral);
+        assertEquals("custom-libs", cfg.libraryDir.getPath());
+        assertTrue(cfg.devMode);
+        assertTrue(taboolib.boot.Environment.isDevMode(env));
+
+        env.setProperty("taboolib-dev", "false");
+        assertFalse(ModuleLoader.Config.fromProperties(env, getClass().getClassLoader()).devMode);
+        assertFalse(taboolib.boot.Environment.isDevMode(env));
+    }
+
+    @Test
+    void testContextKeyTypeSafetyIdentityIsolationNestedGetOrPutAndCloseCleanup() {
+        PluginContext ctx = newContext("ScopedData");
+        ContextKey<String> keyA = ContextKey.of("same.name");
+        ContextKey<Integer> keyB = ContextKey.of("same.name");
+        ContextKey<String> outer = ContextKey.of("outer");
+        ContextKey<String> inner = ContextKey.of("inner");
+
+        assertNull(ctx.get(keyA));
+        assertNull(ctx.putIfAbsent(keyA, "hello"));
+        assertEquals("hello", ctx.putIfAbsent(keyA, "ignored"));
+        assertNull(ctx.put(keyB, 42));
+
+        // 同名不同 ContextKey 实例基于对象身份隔离，绝不互相覆盖
+        assertEquals("hello", ctx.get(keyA));
+        assertEquals(Integer.valueOf(42), ctx.get(keyB));
+
+        // 嵌套 getOrPut 不触发 ConcurrentHashMap Recursive update
+        String computed = ctx.getOrPut(outer, () -> "wrap:" + ctx.getOrPut(inner, () -> "core"));
+        assertEquals("wrap:core", computed);
+        assertEquals("core", ctx.get(inner));
+
+        assertEquals("hello", ctx.remove(keyA));
+        assertNull(ctx.get(keyA));
+
+        ctx.close();
+        assertNull(ctx.get(keyB));
+        assertNull(ctx.get(outer));
+        assertNull(ctx.get(inner));
+    }
+
+    @Test
+    void testClassValueInlineContextOfAttachLoaderAndUnloadGc() throws Exception {
+        byte[] alphaBytes = generateCallerClass("com/ctxtest/AlphaCaller");
+        byte[] betaBytes = generateCallerClass("com/ctxtest/BetaCaller");
+        byte[] isoBytes = generateCallerClass("com/ctxtest/taboolib/IsoCaller");
+
+        InMemoryClassLoader clB = new InMemoryClassLoader(getClass().getClassLoader(), "com.ctxtest.BetaCaller", betaBytes);
+        PluginContext ctxB = new PluginContext("Beta", "1.0", tempDir.toFile(), null, clB, new Object());
+
+        try {
+            Class<?> betaCls = clB.loadClass("com.ctxtest.BetaCaller");
+            assertEquals("Beta", CompletableFuture.supplyAsync(() -> invokeCaller(betaCls)).join());
+
+            // 在独立栈帧中运行插件 A（含附属 IsolatedClassLoader）并关闭卸载，验证脱栈路由、词法优先、解绑 Fail-Fast 与 GC 回收
+            WeakReference<ClassLoader>[] refs = runAlphaInIsolatedFrame(alphaBytes, isoBytes, ctxB);
+
+            // 共享核类（AppClassLoader）不绑定单插件，正确回退到 ScopedContext
+            assertEquals("Beta", ScopedContext.callWith(ctxB, () -> TabooLib.contextOf(PluginContextLifecycleTest.class).getPluginId()));
+
+            // 卸载 A 后 B 不受影响
+            assertEquals("Beta", CompletableFuture.supplyAsync(() -> invokeCaller(betaCls)).join());
+
+            // 校验卸载的 clA 与 isoA 可完整 GC
+            for (int i = 0; i < 15 && (refs[0].get() != null || refs[1].get() != null); i++) {
+                System.gc();
+                Thread.sleep(25);
+            }
+            assertNull(refs[0].get(), "Unloaded plugin ClassLoader must be GC-collected after context close");
+            assertNull(refs[1].get(), "Unloaded isolated ClassLoader must be GC-collected after context close");
+        } finally {
+            ctxB.close();
+            clB.close();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private WeakReference<ClassLoader>[] runAlphaInIsolatedFrame(byte[] alphaBytes, byte[] isoBytes, PluginContext ctxB) throws Exception {
+        InMemoryClassLoader clA = new InMemoryClassLoader(getClass().getClassLoader(), "com.ctxtest.AlphaCaller", alphaBytes);
+        InMemoryClassLoader isoA = new InMemoryClassLoader(getClass().getClassLoader(), "com.ctxtest.taboolib.IsoCaller", isoBytes);
+        PluginContext ctxA = new PluginContext("Alpha", "1.0", tempDir.toFile(), null, clA, new Object());
+        ctxA.attachClassLoader(isoA);
+        try {
+            final Class<?> alphaCls = clA.loadClass("com.ctxtest.AlphaCaller");
+            final Class<?> isoCls = isoA.loadClass("com.ctxtest.taboolib.IsoCaller");
+
+            // 1. 脱栈独立线程：inline 传入 MethodHandles.lookup().lookupClass() O(1) ClassValue 命中；
+            //    未绑定 ScopedContext 的裸 activeContext() 不走栈遍历，直接返回 null / Fail-Fast
+            assertEquals("Alpha", CompletableFuture.supplyAsync(() -> invokeCaller(alphaCls)).join());
+            assertEquals("Alpha", CompletableFuture.supplyAsync(() -> invokeCaller(isoCls)).join());
+            assertNull(CompletableFuture.supplyAsync(TabooLib::activeContextOrNull).join());
+
+            // 2. 词法绑定优先于线程 ScopedContext：当 ctxB 在线程上活跃时，插件 A 代码调用 contextOf(AlphaCaller) 仍精准返回 ctxA
+            assertEquals("Alpha", ScopedContext.callWith(ctxB, () -> TabooLib.contextOf(alphaCls).getPluginId()));
+
+            // 3. 卸载 A 后立即解绑（脱栈调用 Fail-Fast 抛 MissingPluginContextException）
+            ctxA.close();
+            assertNull(TabooLib.contextOfOrNull(alphaCls));
+            assertNull(TabooLib.contextOfOrNull(isoCls));
+            assertThrows(MissingPluginContextException.class, () -> TabooLib.contextOf(alphaCls));
+            return new WeakReference[]{new WeakReference<>(clA), new WeakReference<>(isoA)};
+        } finally {
+            ctxA.close();
+            clA.close();
+            isoA.close();
+        }
+    }
+
+    private static String invokeCaller(Class<?> cls) {
+        try {
+            return (String) cls.getMethod("resolve").invoke(null);
+        } catch (Throwable ex) {
+            throw new RuntimeException(ex);
+        }
+    }
+
+    /**
+     * 生成包含 inline 快路径（MethodHandles.lookup().lookupClass() -> TabooLib.contextOf）的调用类。
+     */
+    private static byte[] generateCallerClass(String internalName) {
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "resolve", "()Ljava/lang/String;", null, null);
+        mv.visitCode();
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup", "()Ljava/lang/invoke/MethodHandles$Lookup;", false);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/invoke/MethodHandles$Lookup", "lookupClass", "()Ljava/lang/Class;", false);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "taboolib/common/TabooLib", "contextOf", "(Ljava/lang/Class;)Ltaboolib/common/runtime/PluginContext;", false);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "taboolib/common/runtime/PluginContext", "getPluginId", "()Ljava/lang/String;", false);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static final class InMemoryClassLoader extends URLClassLoader {
+        private final String targetName;
+        private final byte[] targetBytes;
+
+        InMemoryClassLoader(ClassLoader parent, String targetName, byte[] targetBytes) {
+            super(new URL[0], parent);
+            this.targetName = targetName;
+            this.targetBytes = targetBytes;
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            if (targetName.equals(name)) {
+                return defineClass(name, targetBytes, 0, targetBytes.length);
+            }
+            return super.findClass(name);
+        }
+    }
+
+    @Test
+    void testKernelHookFailuresAreLoggedAndDoNotBlockOtherHandlers() {
+        List<LogRecord> records = new ArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) { records.add(record); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        Logger logger = Logger.getLogger("TabooLib");
+        logger.addHandler(capture);
+        List<String> events = new ArrayList<>();
+        PluginContext a = newContext("Alpha");
+        PluginContext b = newContext("Beta");
+        try {
+            KernelHooks.registerKernelHandler(new KernelHostHandler() {
+                @Override public String id() { return "broken-hook"; }
+                @Override public void onKernelStart(PluginContext host) { throw new IllegalStateException("start"); }
+                @Override public void onHostHandoff(PluginContext oldHost, PluginContext newHost) { throw new IllegalStateException("handoff"); }
+                @Override public void onKernelStop(PluginContext lastHost) { throw new IllegalStateException("stop"); }
+            });
+            KernelHooks.registerKernelHandler(new KernelHostHandler() {
+                @Override public String id() { return "healthy-hook"; }
+                @Override public void onKernelStart(PluginContext host) { events.add("start:" + host.getPluginId()); }
+                @Override public void onHostHandoff(PluginContext oldHost, PluginContext newHost) {
+                    events.add("handoff:" + oldHost.getPluginId() + "->" + newHost.getPluginId());
+                }
+                @Override public void onKernelStop(PluginContext lastHost) { events.add("stop:" + lastHost.getPluginId()); }
+            });
+
+            KernelHooks.onPluginAttach(a);
+            KernelHooks.onPluginAttach(b);
+            KernelHooks.onPluginDetach(a);
+            KernelHooks.onPluginDetach(b);
+
+            // 一个钩子失败不得阻断其他钩子，也不得中断插件挂载/卸载
+            assertEquals(Arrays.asList("start:Alpha", "handoff:Alpha->Beta", "stop:Beta"), events);
+            // 三个阶段的失败都必须带异常记录到日志，而非静默吞掉
+            List<String> failed = new ArrayList<>();
+            for (LogRecord r : records) {
+                if (r.getLevel() == Level.WARNING && r.getMessage().contains("broken-hook") && r.getThrown() != null) {
+                    failed.add(r.getThrown().getMessage());
+                }
+            }
+            assertEquals(Arrays.asList("start", "handoff", "stop"), failed);
+        } finally {
+            logger.removeHandler(capture);
+            a.close();
+            b.close();
+        }
+    }
+}

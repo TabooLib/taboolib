@@ -2,8 +2,9 @@ package taboolib.platform.type
 
 import com.velocitypowered.api.event.ResultedEvent
 import com.velocitypowered.api.event.ResultedEvent.GenericResult
-import taboolib.common.PrimitiveIO.t
-import taboolib.platform.VelocityPlugin
+import com.velocitypowered.api.proxy.ProxyServer
+import taboolib.common.TabooLib.t
+import taboolib.common.platform.function.server
 import java.util.function.Consumer
 
 open class VelocityProxyEvent : ResultedEvent<GenericResult> {
@@ -40,7 +41,7 @@ open class VelocityProxyEvent : ResultedEvent<GenericResult> {
     }
 
     fun call(): Boolean {
-        VelocityPlugin.getInstance().server.eventManager.fire(this)
+        server<ProxyServer>().eventManager.fire(this)
         return !isCancelled
     }
 }

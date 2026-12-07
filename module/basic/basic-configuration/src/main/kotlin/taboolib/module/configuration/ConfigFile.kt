@@ -5,11 +5,14 @@ import com.electronwill.nightconfig.core.file.FileNotFoundAction
 import com.electronwill.nightconfig.core.io.ConfigParser
 import com.electronwill.nightconfig.core.io.ParsingMode
 import org.tabooproject.reflex.Reflex.Companion.setProperty
+import taboolib.common.TabooLib
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.ScopedContext
 import java.io.File
 import java.io.InputStream
 import java.io.Reader
 import java.text.SimpleDateFormat
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -36,15 +39,47 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         get() = reloadGenerationCounter.get()
 
     // 存储重载回调的列表
-    private val reloadCallback = ArrayList<Runnable>()
+    private val reloadCallback = CopyOnWriteArrayList<Runnable>()
 
     /**
      * 添加一个在配置重载时执行的回调。
+     * 若当前线程绑定了 {@link taboolib.common.runtime.PluginContext}，则回调执行时自动恢复原上下文，
+     * 并在该插件卸载关闭时自动注销监听，避免回调串台与闭包内存泄漏。
      *
      * @param runnable 要执行的回调
      */
     override fun onReload(runnable: Runnable) {
-        reloadCallback.add(runnable)
+        val ownerCtx = TabooLib.activeContextOrNull()
+        if (ownerCtx == null) {
+            reloadCallback.add(runnable)
+            return
+        }
+        if (ownerCtx.isClosed) {
+            return
+        }
+        lateinit var wrapped: Runnable
+        wrapped = Runnable {
+            if (ownerCtx.isClosed) {
+                reloadCallback.remove(wrapped)
+                return@Runnable
+            }
+            ScopedContext.runWith(ownerCtx) {
+                runnable.run()
+            }
+        }
+        reloadCallback.add(wrapped)
+        ownerCtx.addCloseable(AutoCloseable {
+            reloadCallback.remove(wrapped)
+        })
+    }
+
+    private fun warnSafe(message: String) {
+        val ctx = TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            warning(message, ctx = ctx)
+        } else {
+            TabooLib.warning(message)
+        }
     }
 
     /**
@@ -89,7 +124,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
             if (file.extension != "bak") {
                 file.copyTo(File(file.parent, file.name + "_" + SimpleDateFormat("yyyyMMddHHmmss").format(System.currentTimeMillis()) + ".bak"))
             }
-            warning("File: $file")
+            warnSafe("File: $file")
             throw ex
         }
         reloadGenerationCounter.incrementAndGet()
@@ -107,7 +142,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
             clear()
             parser().parse(contents, root, ParsingMode.REPLACE)
         } catch (t: Exception) {
-            warning("Source: \n$contents")
+            warnSafe("Source: \n$contents")
             throw t
         }
         reloadGenerationCounter.incrementAndGet()
@@ -158,7 +193,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
                 is List<*> -> value.forEach { process(it ?: return@forEach) }
                 is Config -> {
                     value.setProperty("configFormat", format)
-                    value.valueMap().forEach { process(it.value ?: return) }
+                    value.valueMap().forEach { process(it.value ?: return@forEach) }
                 }
             }
         }

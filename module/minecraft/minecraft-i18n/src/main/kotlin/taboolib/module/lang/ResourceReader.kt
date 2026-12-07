@@ -2,11 +2,13 @@
 
 package taboolib.module.lang
 
+import taboolib.common.TabooLib
 import taboolib.common.io.newFile
-import taboolib.common.io.runningResourcesInJar
-import taboolib.common.platform.function.pluginId
+import taboolib.common.io.getRunningResourcesInJar
 import taboolib.common.platform.function.submitAsync
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.replaceWithOrder
 import taboolib.common.util.t
 import taboolib.common5.FileWatcher
@@ -16,6 +18,7 @@ import taboolib.module.configuration.SecuredFile
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * TabooLib
@@ -24,59 +27,78 @@ import java.text.SimpleDateFormat
  * @author sky
  * @since 2021/6/21 11:48 下午
  */
-class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
+class ResourceReader @JvmOverloads constructor(
+    val clazz: Class<*>,
+    val migrate: Boolean = true,
+    val ctx: PluginContext = TabooLib.activeContext(),
+) {
 
-    val files = HashMap<String, LanguageFile>()
-    val dateFormat = SimpleDateFormat("yyyy/MM/dd HH:mm")
+    val files = ConcurrentHashMap<String, LanguageFile>()
+    val dateFormat by lazy { SimpleDateFormat("yyyy/MM/dd HH:mm") }
 
     init {
-        Language.languageCode.forEach { code ->
-            val fileName = runningResourcesInJar.keys.first { it.startsWith("${Language.path}/$code") }
-            val bytes = runningResourcesInJar[fileName]
-            if (bytes != null) {
-                val nodes = HashMap<String, Type>()
+        val state = Language.stateFor(ctx)
+        val resources = getRunningResourcesInJar(ctx)
+        val codes = synchronized(state.reloadLock) { state.languageCode.toList() }
+        codes.forEach { code ->
+            val fileName = resources.keys.firstOrNull {
+                it.startsWith("${state.path}/$code.") || it == "${state.path}/$code"
+            }
+            val bytes = fileName?.let { resources[it] }
+            if (fileName != null && bytes != null) {
+                val nodes = ConcurrentHashMap<String, Type>()
                 val source = bytes.toString(StandardCharsets.UTF_8)
                 val fileType = Configuration.getTypeFromExtension(fileName.substringAfterLast('.'))
                 val sourceFile = Configuration.loadFromString(source, fileType)
                 // 加载内存中的原件
                 loadNodes(sourceFile, nodes, code)
                 // 释放文件
-                val file = newFile(Language.releasePath.replaceWithOrder(pluginId, fileName.substringAfterLast('/')))
+                val file = newFile(state.releasePath.replaceWithOrder(ctx.pluginId, fileName.substringAfterLast('/')))
                 if (file.length() == 0L) {
                     file.writeBytes(bytes)
                 }
                 // 移除文件监听
-                if (Language.enableFileWatcher) {
+                if (state.enableFileWatcher) {
                     FileWatcher.INSTANCE.removeListener(file)
                 }
-                val exists = HashMap<String, Type>()
-                // 加载文件
-                loadNodes(Configuration.loadFromFile(file), exists, code)
-                // 检查缺失
-                val missingKeys = nodes.keys.filter { !exists.containsKey(it) }
-                if (missingKeys.isNotEmpty() && migrate) {
-                    // 更新文件
-                    migrateFile(missingKeys, sourceFile, file)
+                if (file.length() != bytes.size.toLong() || !file.readBytes().contentEquals(bytes)) {
+                    val exists = HashMap<String, Type>()
+                    // 加载文件
+                    loadNodes(Configuration.loadFromFile(file), exists, code)
+                    // 检查缺失
+                    val missingKeys = nodes.keys.filter { !exists.containsKey(it) }
+                    if (missingKeys.isNotEmpty() && migrate) {
+                        // 更新文件
+                        migrateFile(missingKeys, sourceFile, file)
+                    }
+                    nodes.putAll(exists)
                 }
-                nodes += exists
-                files[code] = LanguageFile(file, nodes).also {
-                    files[code] = it
-                    // 文件变动监听
-                    if (Language.enableFileWatcher) {
-                        FileWatcher.INSTANCE.addSimpleListener(file) { _ ->
-                            it.nodes.clear()
-                            loadNodes(sourceFile, it.nodes, code)
-                            loadNodes(Configuration.loadFromFile(file), it.nodes, code)
+                val langFile = LanguageFile(file, nodes)
+                files[code] = langFile
+                // 文件变动监听（绑定 ownerCtx 并在卸载时注销）
+                if (state.enableFileWatcher) {
+                    FileWatcher.INSTANCE.addSimpleListener(file) { _ ->
+                        if (ctx.isClosed) return@addSimpleListener
+                        ScopedContext.runWith(ctx) {
+                            val fresh = HashMap<String, Type>()
+                            loadNodes(sourceFile, fresh, code)
+                            loadNodes(Configuration.loadFromFile(file), fresh, code)
+                            langFile.nodes.putAll(fresh)
+                            langFile.nodes.keys.retainAll(fresh.keys)
                         }
                     }
+                    ctx.addCloseable(AutoCloseable {
+                        runCatching { FileWatcher.INSTANCE.removeListener(file) }
+                    })
                 }
             } else {
-                val file = "$code.${fileName.substringAfterLast('.')}"
+                val file = fileName?.let { "$code.${it.substringAfterLast('.')}" } ?: code
                 warning(
                     """
                         未能找到语言文件: $file
                         Missing language file: $file
-                    """.t()
+                    """.t(),
+                    ctx = ctx
                 )
             }
         }
@@ -89,7 +111,7 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
      * @param nodesMap 用于存储加载的节点的映射
      * @param code 语言代码
      */
-    fun loadNodes(file: Configuration, nodesMap: HashMap<String, Type>, code: String) {
+    fun loadNodes(file: Configuration, nodesMap: MutableMap<String, Type>, code: String) {
         // 加载节点
         file.getKeys(false).forEach { node ->
             when (val obj = file[node]) {
@@ -97,7 +119,7 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
                 is List<*> -> {
                     nodesMap[node] = TypeList(obj.mapNotNull { sub ->
                         if (sub is Map<*, *>) {
-                            loadNode(sub.map { it.key.toString() to it.value!! }.toMap(), code, node)
+                            loadNode(sub.mapNotNull { (k, v) -> if (k != null && v != null) k.toString() to v else null }.toMap(), code, node)
                         } else {
                             TypeText(sub.toString())
                         }
@@ -105,7 +127,7 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
                 }
                 // 嵌套
                 is ConfigurationSection -> {
-                    val type = loadNode(obj.getValues(false).map { it.key to it.value!! }.toMap(), code, node)
+                    val type = loadNode(obj.getValues(false).mapNotNull { (k, v) -> if (v != null) k to v else null }.toMap(), code, node)
                     if (type != null) {
                         nodesMap[node] = type
                     }
@@ -125,9 +147,10 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
      * @return 加载的语言类型实例，如果加载失败则返回 null
      */
     private fun loadNode(map: Map<String, Any>, code: String, node: String?): Type? {
+        val state = Language.stateFor(ctx)
         return if (map.containsKey("type") || map.containsKey("==")) {
             val type = (map["type"] ?: map["=="]).toString().lowercase()
-            val typeInstance = Language.languageType[type]?.getDeclaredConstructor()?.newInstance()
+            val typeInstance = state.languageType[type]?.getDeclaredConstructor()?.newInstance()
             if (typeInstance != null) {
                 typeInstance.init(map)
             } else {
@@ -135,7 +158,8 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
                     """
                         不支持的语言文件类型: $node > $type ($code)
                         Unsupported language type: $node > $type ($code)
-                    """.t()
+                    """.t(),
+                    ctx = ctx
                 )
             }
             typeInstance
@@ -144,7 +168,8 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
                 """
                     语言文件类型缺失: $node ($code)
                     Missing language type: $map ($code)
-                """.t()
+                """.t(),
+                ctx = ctx
             )
             null
         }
@@ -159,7 +184,7 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
      */
     @Suppress("DEPRECATION")
     private fun migrateFile(missing: List<String>, source: Configuration, file: File) {
-        submitAsync {
+        submitAsync(executor = {
             val append = ArrayList<String>()
             append += "# ------------------------- #"
             append += "#  UPDATE ${dateFormat.format(System.currentTimeMillis())}  #"
@@ -172,6 +197,6 @@ class ResourceReader(val clazz: Class<*>, val migrate: Boolean = true) {
                 }
             }
             file.appendText("\n${append.joinToString("\n")}")
-        }
+        }, ctx = ctx)
     }
 }

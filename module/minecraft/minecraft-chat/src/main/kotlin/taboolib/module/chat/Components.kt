@@ -2,9 +2,11 @@ package taboolib.module.chat
 
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer
 import net.md_5.bungee.chat.ComponentSerializer
-import taboolib.common.Inject
+import taboolib.common.TabooLib
 import taboolib.common.env.RuntimeDependencies
 import taboolib.common.env.RuntimeDependency
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
 import taboolib.module.chat.impl.AdventureComponent
 import taboolib.module.chat.impl.DefaultComponent
 import taboolib.module.chat.impl.DefaultSimpleComponent
@@ -17,23 +19,28 @@ import taboolib.module.chat.impl.ErrorSimpleComponent
  * @author 坏黑
  * @since 2023/2/9 20:16
  */
-@Inject
 @RuntimeDependencies(
     RuntimeDependency(
         value = "!net.md-5:bungeecord-chat:1.21-R0.4",
         test = "!net.md_5.bungee.api.chat.TextComponent",
         // relocate = ["!net.md_5.bungee", "!net.md_5.bungee117"],
         // repository = "https://repo2s.ptms.ink/repository/releases"
-    ),
-    RuntimeDependency(
-        value = "!net.md5:bungeecord-chat:1.21-R0.4",
-        test = "!net.md_5.bungee.api.chat.TextComponent",
     )
 )
 object Components {
 
-    /** 使用adventure作为底层 */
-    var useAdventure = false
+    private val USE_ADVENTURE_KEY = ContextKey.of<Boolean>("Components.useAdventure")
+
+    /** 使用adventure作为底层（按 PluginContext 隔离，脱栈读默认 false） */
+    var useAdventure: Boolean
+        get() = TabooLib.activeContextOrNull()?.get(USE_ADVENTURE_KEY) ?: false
+        set(value) {
+            TabooLib.activeContext().put(USE_ADVENTURE_KEY, value)
+        }
+
+    fun isUseAdventure(ctx: PluginContext): Boolean {
+        return ctx.get(USE_ADVENTURE_KEY) ?: false
+    }
 
     /** 创建空白块 */
     fun empty(): ComponentText {

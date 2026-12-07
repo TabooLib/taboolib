@@ -1,26 +1,31 @@
 package taboolib.module.kether.action
 
-import org.tabooproject.reflex.Reflex.Companion.getProperty
-import taboolib.common.Inject
+import taboolib.common.TabooLib
+import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.function.*
+import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.platform.service.PlatformIO
+import taboolib.common.runtime.MissingPluginContextException
+import taboolib.common.runtime.ScopedContext
 import taboolib.library.kether.ArgTypes
 import taboolib.library.kether.ParsedAction
+import taboolib.library.kether.QuestCloseException
 import taboolib.library.kether.QuestFuture
+import taboolib.library.kether.SimpleReader
 import taboolib.module.kether.*
 import java.util.concurrent.CompletableFuture
 
-@Inject
 internal object Actions {
 
     @KetherParser(["import"])
     fun actionImport() = scriptParser {
-        it.getProperty<MutableList<String>>("namespace")!!.add(it.nextToken())
+        (it as? SimpleReader)?.namespace?.add(it.nextToken())
         actionNow { null }
     }
 
     @KetherParser(["release"])
     fun actionRelease() = scriptParser {
-        it.getProperty<MutableList<String>>("namespace")!!.remove(it.nextToken())
+        (it as? SimpleReader)?.namespace?.remove(it.nextToken())
         actionNow { null }
     }
 
@@ -35,17 +40,17 @@ internal object Actions {
     }
 
     @KetherParser(["log", "print", "info"])
-    fun actionInfo() = combinationParser {
+    fun actionInfo() = lazyCombinationParser {
         it.group(text()).apply(it) { str -> now { info(str) } }
     }
 
     @KetherParser(["warn", "warning"])
-    fun actionWarning() = combinationParser {
+    fun actionWarning() = lazyCombinationParser {
         it.group(text()).apply(it) { str -> now { warning(str) } }
     }
 
     @KetherParser(["error", "severe"])
-    fun actionSevere() = combinationParser {
+    fun actionSevere() = lazyCombinationParser {
         it.group(text()).apply(it) { str -> now { severe(str) } }
     }
 
@@ -53,14 +58,29 @@ internal object Actions {
     fun actionWait() = scriptParser {
         val ticks = it.next(ArgTypes.DURATION).toMillis() / 50L
         actionFuture { f ->
-            val task = submit(delay = ticks, async = !isPrimaryThread) {
-                // 如果玩家在等待过程中离线则终止脚本
-                if (script().sender?.isOnline() == false) {
-                    ScriptService.terminateQuest(script())
-                    return@submit
-                }
-                f.complete(null)
+            val ctx = script().ownerContext ?: TabooLib.activeContextOrNull()
+                ?: throw MissingPluginContextException("Kether wait action requires an active PluginContext")
+            if (ctx.isClosed) {
+                f.completeExceptionally(QuestCloseException())
+                return@actionFuture Unit
             }
+            val primary = PlatformFactory.getService<PlatformIO>(ctx).isPrimaryThread
+            val runner: PlatformExecutor.PlatformTask.() -> Unit = {
+                if (ctx.isClosed) {
+                    f.completeExceptionally(QuestCloseException())
+                } else {
+                    ScopedContext.runWith(ctx) {
+                        // 如果玩家在等待过程中离线则终止脚本
+                        if (script().sender?.isOnline() == false) {
+                            ScriptService.terminateQuest(script())
+                            f.complete(null)
+                        } else {
+                            f.complete(null)
+                        }
+                    }
+                }
+            }
+            val task = submit(delay = ticks, async = !primary, executor = runner, ctx = ctx)
             addClosable(AutoCloseable { task.cancel() })
         }
     }
@@ -91,7 +111,7 @@ internal object Actions {
     }
 
     @KetherParser(["if"])
-    fun actionIf() = combinationParser {
+    fun actionIf() = lazyCombinationParser {
         it.group(bool(), command("then", then = action()), command("else", then = action()).option()).apply(it) { condition, t, f ->
             future {
                 if (condition) run(t) else if (f != null) run(f) else CompletableFuture.completedFuture(null)
@@ -100,7 +120,7 @@ internal object Actions {
     }
 
     @KetherParser(["not"])
-    fun actionNot() = combinationParser {
+    fun actionNot() = lazyCombinationParser {
         it.group(bool()).apply(it) { b -> now { !b } }
     }
 
@@ -112,8 +132,10 @@ internal object Actions {
             run(times).int { t ->
                 val futures = mutableListOf<CompletableFuture<Any?>>()
                 repeat(t) { futures.add(run(action)) }
-                CompletableFuture.allOf(*futures.toTypedArray()).thenAccept { f.complete(null) }
-            }
+                CompletableFuture.allOf(*futures.toTypedArray()).whenComplete { _, err ->
+                    if (err != null) f.completeExceptionally(err) else f.complete(null)
+                }
+            }.whenComplete { _, err -> if (err != null) f.completeExceptionally(err) }
         }
     }
 
@@ -122,7 +144,13 @@ internal object Actions {
         val action = it.nextParsedAction()
         actionTake {
             val future = CompletableFuture<Any>()
-            run(action).thenAccept(QuestFuture.complete(future))
+            run(action).whenComplete { value, err ->
+                if (err != null) {
+                    future.completeExceptionally(err)
+                } else {
+                    QuestFuture.complete(future).accept(value)
+                }
+            }
             future
         }
     }
@@ -193,7 +221,7 @@ internal object Actions {
         }
     }
 
-    @KetherParser(["seq"], shared = true)
+    @KetherParser(["seq"])
     fun action1() = scriptParser {
         val actions = it.next(ArgTypes.listOf(ArgTypes.ACTION))
         actionFuture { f ->

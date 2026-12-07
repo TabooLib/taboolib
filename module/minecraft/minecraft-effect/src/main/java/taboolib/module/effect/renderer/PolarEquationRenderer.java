@@ -1,7 +1,6 @@
 package taboolib.module.effect.renderer;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -52,11 +51,15 @@ public class PolarEquationRenderer extends ParticleObj implements Playable {
         this.minTheta = minTheta;
         this.maxTheta = maxTheta;
         this.dTheta = dTheta;
+        this.currentTheta = minTheta;
     }
 
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (dTheta <= 0 || !Double.isFinite(dTheta)) {
+            return points;
+        }
         for (double theta = minTheta; theta < maxTheta; theta += dTheta) {
             double rho = function.apply(theta);
             double x = rho * Math.cos(theta);
@@ -80,6 +83,9 @@ public class PolarEquationRenderer extends ParticleObj implements Playable {
 
     @Override
     public void show() {
+        if (dTheta <= 0 || !Double.isFinite(dTheta)) {
+            return;
+        }
         for (double theta = minTheta; theta < maxTheta; theta += dTheta) {
             double rho = function.apply(theta);
             double x = rho * Math.cos(theta);
@@ -90,17 +96,20 @@ public class PolarEquationRenderer extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
+        if (dTheta <= 0 || !Double.isFinite(dTheta)) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
             // 进行关闭
             if (currentTheta > maxTheta) {
                 task.cancel();
+                return Unit.INSTANCE;
             }
-            currentTheta += dTheta;
-
             double rho = function.apply(currentTheta);
             double x = rho * Math.cos(currentTheta);
             double y = rho * Math.sin(currentTheta);
             spawnParticle(getOrigin().clone().add(x, y, 0));
+            currentTheta += dTheta;
             return Unit.INSTANCE;
         });
     }

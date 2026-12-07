@@ -1,18 +1,33 @@
+# Build
 .gradle
-.idea
 build
 bin
+doc
+
+# IDE
+.idea
 .settings
 .classpath
 .project
-doc
-.claude/
-nul
+
+# TabooLib Runtime
+/cache/
+cache/taboolib/
+platform/*/cache/
+platform/*/logs/
+module/bukkit-nms/cache/
+module/bukkit-nms/assets/
+libraries/
+
+# E2E & Tools
 .e2e/
-/libraries/
 /logs/
 /versions/
 scripts/e2e/bot/node_modules/
 scripts/e2e/__pycache__/
 e2e-done.marker
+.claude/
 .opencode/tmp
+
+# OS
+nul

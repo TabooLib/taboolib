@@ -15,6 +15,7 @@ public class BlockReader extends AbstractStringReader {
     protected final QuestService<?> service;
     protected final List<String> namespace;
     protected String currentBlock;
+    private int anonymousBlockIndex = 0;
 
     public BlockReader(char[] content, QuestService<?> service, List<String> namespace) {
         super(content);
@@ -120,7 +121,11 @@ public class BlockReader extends AbstractStringReader {
     }
 
     protected String nextAnonymousBlockName() {
-        return this.currentBlock + "_anon_" + System.nanoTime();
+        return this.currentBlock + "_anon_" + (anonymousBlockIndex++);
+    }
+
+    public void setIndex(int index) {
+        this.index = index;
     }
 
     protected void processActions(Quest.Block block, List<ParsedAction<?>> actions) {

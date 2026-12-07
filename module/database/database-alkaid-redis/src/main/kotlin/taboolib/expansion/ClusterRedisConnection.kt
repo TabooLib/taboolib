@@ -16,9 +16,12 @@
 package taboolib.expansion
 
 import redis.clients.jedis.JedisPubSub
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
+import taboolib.common.TabooLib
 import taboolib.common.platform.Awake
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.module.configuration.Configuration
 import taboolib.module.configuration.Type
 import java.io.Closeable
@@ -26,19 +29,35 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, IRedisConnection {
 
     private val service: ExecutorService = Executors.newCachedThreadPool()
+    private val closed = AtomicBoolean(false)
+    private val activeSubscriptions = CopyOnWriteArrayList<Closeable>()
 
-    @Inject
+    init {
+        TabooLib.activeContextOrNull()?.addCloseable(this)
+    }
+
     internal companion object {
 
-        val resources = CopyOnWriteArrayList<Closeable>()
+        private val RESOURCES_KEY = ContextKey.of<CopyOnWriteArrayList<Closeable>>("ClusterRedisConnection.resources")
+
+        internal fun resourcesFor(ctx: PluginContext): CopyOnWriteArrayList<Closeable> {
+            return ctx.getOrPut(RESOURCES_KEY) { CopyOnWriteArrayList() }
+        }
+
+        val resources: CopyOnWriteArrayList<Closeable>
+            get() = resourcesFor(TabooLib.activeContext())
 
         @Awake(LifeCycle.DISABLE)
         private fun onDisable() {
-            resources.forEach { runCatching { it.close() } }
+            val ctx = TabooLib.activeContextOrNull() ?: return
+            val list = ctx.get(RESOURCES_KEY) ?: return
+            list.forEach { runCatching { it.close() } }
+            list.clear()
         }
     }
 
@@ -51,9 +70,12 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
     }
 
     override fun close() {
-        connector.close()
-        service.shutdown()
-        service.awaitTermination(30, TimeUnit.SECONDS)
+        if (!closed.compareAndSet(false, true)) return
+        activeSubscriptions.forEach { runCatching { it.close() } }
+        activeSubscriptions.clear()
+        runCatching { connector.close() }
+        service.shutdownNow()
+        runCatching { service.awaitTermination(5, TimeUnit.SECONDS) }
     }
 
     override fun set(key: String, value: String?) {
@@ -106,38 +128,108 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
     }
 
     override fun subscribe(vararg channel: String, patternMode: Boolean, func: RedisMessage.() -> Unit) {
+        val ctx = TabooLib.activeContextOrNull()
+        val cancelled = AtomicBoolean(false)
+        val pubSub = createPubSub(patternMode, ctx, cancelled, func)
+        val closer = object : Closeable {
+            override fun close() {
+                if (cancelled.compareAndSet(false, true)) {
+                    activeSubscriptions.remove(this)
+                    runCatching {
+                        if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
+                    }
+                }
+            }
+        }
+        activeSubscriptions.add(closer)
+        if (ctx != null) {
+            resourcesFor(ctx).add(closer)
+            ctx.addCloseable(closer)
+        }
         service.submit {
             try {
+                if (cancelled.get() || closed.get() || (ctx != null && ctx.isClosed)) {
+                    return@submit
+                }
                 if (patternMode) {
-                    connector.cluster.psubscribe(createPubSub(true, func), *channel)
+                    connector.cluster.psubscribe(pubSub, *channel)
                 } else {
-                    connector.cluster.subscribe(createPubSub(false, func), *channel)
+                    connector.cluster.subscribe(pubSub, *channel)
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                if (!cancelled.get() && !closed.get()) {
+                    e.printStackTrace()
+                }
             }
         }
     }
 
     override fun createPubSub(patternMode: Boolean, func: RedisMessage.() -> Unit): JedisPubSub {
-        return object : JedisPubSub() {
-
-            init {
-                resources.add(Closeable {
-                    if (patternMode) {
-                        punsubscribe()
-                    } else {
-                        unsubscribe()
+        val ctx = TabooLib.activeContextOrNull()
+        val cancelled = AtomicBoolean(false)
+        val pubSub = createPubSub(patternMode, ctx, cancelled, func)
+        val closer = object : Closeable {
+            override fun close() {
+                if (cancelled.compareAndSet(false, true)) {
+                    activeSubscriptions.remove(this)
+                    runCatching {
+                        if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
                     }
-                })
+                }
             }
+        }
+        activeSubscriptions.add(closer)
+        if (ctx != null) {
+            resourcesFor(ctx).add(closer)
+            ctx.addCloseable(closer)
+        }
+        return pubSub
+    }
 
-            override fun onMessage(ch: String, msg: String) {
+    private fun createPubSub(
+        patternMode: Boolean,
+        ctx: PluginContext?,
+        cancelled: AtomicBoolean,
+        func: RedisMessage.() -> Unit,
+    ): JedisPubSub {
+        return object : JedisPubSub() {
+            private fun isInactive(): Boolean = cancelled.get() || closed.get() || (ctx != null && ctx.isClosed)
+
+            private fun dispatch(ch: String, msg: String) {
+                if (isInactive()) {
+                    runCatching { if (patternMode) punsubscribe() else unsubscribe() }
+                    return
+                }
                 try {
-                    func(RedisMessage(ch, msg, this, patternMode))
+                    val message = RedisMessage(ch, msg, this, patternMode)
+                    if (ctx != null) {
+                        ScopedContext.runWith(ctx) { func(message) }
+                    } else {
+                        func(message)
+                    }
                 } catch (ex: Throwable) {
                     ex.printStackTrace()
                 }
+            }
+
+            override fun onSubscribe(channel: String, subscribedChannels: Int) {
+                if (isInactive()) {
+                    runCatching { unsubscribe() }
+                }
+            }
+
+            override fun onPSubscribe(pattern: String, subscribedChannels: Int) {
+                if (isInactive()) {
+                    runCatching { punsubscribe() }
+                }
+            }
+
+            override fun onMessage(ch: String, msg: String) {
+                dispatch(ch, msg)
+            }
+
+            override fun onPMessage(pattern: String, ch: String, msg: String) {
+                dispatch(ch, msg)
             }
         }
     }

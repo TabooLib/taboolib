@@ -1,6 +1,5 @@
 package taboolib.platform.util
 
-import org.bukkit.Bukkit
 import org.bukkit.inventory.ItemStack
 import org.tabooproject.reflex.Reflex.Companion.getProperty
 import org.tabooproject.reflex.Reflex.Companion.invokeMethod
@@ -8,6 +7,7 @@ import taboolib.common.util.unsafeLazy
 import taboolib.module.chat.ComponentText
 import taboolib.module.chat.RawMessage
 import taboolib.module.nms.NMSItemTag
+import taboolib.module.nms.nmsClass
 
 fun ItemStack.toNMSKeyAndItemData(): Pair<String, String> {
     val nmsItemStack = NMSItemTag.instance.getNMSCopy(this)
@@ -51,5 +51,5 @@ private val classNMSItem by unsafeLazy {
 }
 
 private fun nmsClassLegacy(name: String): Class<*> {
-    return Class.forName("net.minecraft.server.${Bukkit.getServer().javaClass.name.split('.')[3]}.$name")
+    return nmsClass(name)
 }

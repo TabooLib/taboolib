@@ -1,5 +1,7 @@
 package taboolib.module.lang.inline
 
+import taboolib.common.TabooLib
+import taboolib.common.runtime.PluginContext
 import taboolib.common5.eqic
 import taboolib.module.lang.Language
 import taboolib.module.lang.TypeList
@@ -12,17 +14,26 @@ import taboolib.module.lang.TypeText
  * @author 坏黑
  * @since 2024/6/15 20:47
  */
-open class TranslatedStringList(node: String, default: List<String>) : Translated<List<String>>(node, default) {
+open class TranslatedStringList @JvmOverloads constructor(
+    node: String,
+    default: List<String>,
+    protected val ownerCtx: PluginContext? = TabooLib.activeContextOrNull(),
+) : Translated<List<String>>(node, default) {
 
     override fun get(locale: String): List<String> {
-        val type = Language.languageCodeTransfer[locale] ?: locale
-        val file = Language.languageFile.entries.firstOrNull { it.key.eqic(type) }?.value
-            ?: Language.languageFile[Language.default]
-            ?: Language.languageFile.values.firstOrNull()
+        val ctx = ownerCtx ?: TabooLib.activeContextOrNull()
+        if (ctx == null || ctx.isClosed) {
+            return default
+        }
+        val state = Language.stateFor(ctx)
+        val type = state.languageCodeTransfer[locale.lowercase()] ?: locale
+        val file = state.languageFile.entries.firstOrNull { it.key.eqic(type) }?.value
+            ?: state.languageFile[state.default]
+            ?: state.languageFile.values.firstOrNull()
             ?: return default
-        return when (val node = file.nodes[node]) {
-            is TypeText -> node.text?.let { listOf(it) } ?: default
-            is TypeList -> node.list.filterIsInstance<TypeText>().map { it.text ?: "" }
+        return when (val langNode = file.nodes[node] ?: state.languageFile[state.default]?.nodes?.get(node)) {
+            is TypeText -> langNode.text?.let { listOf(it) } ?: default
+            is TypeList -> langNode.list.filterIsInstance<TypeText>().map { it.text ?: "" }
             else -> default
         }
     }
@@ -30,7 +41,7 @@ open class TranslatedStringList(node: String, default: List<String>) : Translate
     companion object {
 
         fun of(value: List<String>): TranslatedStringList {
-            return object : TranslatedStringList("", value) {
+            return object : TranslatedStringList("", value, null) {
                 override fun get(locale: String): List<String> {
                     return value
                 }

@@ -1,12 +1,17 @@
 package taboolib.expansion
 
 import kotlinx.coroutines.*
+import taboolib.common.TabooLib
 import taboolib.common.platform.function.submit
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.expansion.DispatcherType.ASYNC
 import taboolib.expansion.DispatcherType.SYNC
 import taboolib.expansion.DurationType.MILLIS
 import taboolib.expansion.DurationType.MINECRAFT_TICK
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.CoroutineContext
 
 enum class DispatcherType {
@@ -22,33 +27,71 @@ enum class DurationType {
 object SyncDispatcher : CoroutineDispatcher() {
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
-        submit { block.run() }
+        val ctx = TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            submit(executor = { ScopedContext.runWith(ctx) { block.run() } }, ctx = ctx)
+        } else {
+            submit { block.run() }
+        }
     }
 }
 
 object AsyncDispatcher : CoroutineDispatcher() {
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
-        submit(async = true) { block.run() }
+        val ctx = TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            submit(async = true, executor = { ScopedContext.runWith(ctx) { block.run() } }, ctx = ctx)
+        } else {
+            submit(async = true) { block.run() }
+        }
+    }
+}
+
+private class ContextDispatcher(private val ownerCtx: PluginContext?, private val async: Boolean) : CoroutineDispatcher() {
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        val ctx = ownerCtx ?: TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            if (ctx.isClosed) {
+                context.cancel(CancellationException("PluginContext '${ctx.pluginId}' is closed"))
+                Dispatchers.Default.dispatch(context, block)
+                return
+            }
+            submit(async = async, executor = {
+                if (ctx.isClosed) {
+                    context.cancel(CancellationException("PluginContext '${ctx.pluginId}' is closed"))
+                    block.run()
+                } else {
+                    ScopedContext.runWith(ctx) { block.run() }
+                }
+            }, ctx = ctx)
+        } else {
+            submit(async = async) { block.run() }
+        }
     }
 }
 
 open class Chain<R>(val chain: suspend Chain<R>.() -> R) {
 
+    internal val ownerCtx: PluginContext? = TabooLib.activeContextOrNull()
+    private val syncDispatcher: CoroutineDispatcher = if (ownerCtx != null) ContextDispatcher(ownerCtx, false) else SyncDispatcher
+    private val asyncDispatcher: CoroutineDispatcher = if (ownerCtx != null) ContextDispatcher(ownerCtx, true) else AsyncDispatcher
+
     suspend fun <T> async(block: () -> T): T {
-        return withContext(AsyncDispatcher) {
+        return withContext(asyncDispatcher) {
             block()
         }
     }
 
     suspend fun <T> sync(block: () -> T): T {
-        return withContext(SyncDispatcher) {
+        return withContext(syncDispatcher) {
             block()
         }
     }
 
     suspend fun wait(value: Long, type: DurationType) {
-        withContext(AsyncDispatcher) {
+        withContext(asyncDispatcher) {
             when (type) {
                 // 50ms = 1 tick in Minecraft
                 MINECRAFT_TICK -> delay(value * 50)
@@ -58,24 +101,67 @@ open class Chain<R>(val chain: suspend Chain<R>.() -> R) {
     }
 
     suspend fun <T> sync(period: Long, now: Boolean = false, delay: Long = 0L, block: Cancellable.() -> T): T {
-        return withContext(SyncDispatcher) {
-            SynchronousRepeatChain(block, period, now, delay).execute()
+        return withContext(syncDispatcher) {
+            SynchronousRepeatChain(block, period, now, delay, ownerCtx).execute()
         }
     }
 
     suspend fun <T> async(period: Long, now: Boolean = false, delay: Long = 0L, block: Cancellable.() -> T): T {
-        return withContext(AsyncDispatcher) {
-            AsynchronousRepeatChain(block, period, now, delay).execute()
+        return withContext(asyncDispatcher) {
+            AsynchronousRepeatChain(block, period, now, delay, ownerCtx).execute()
         }
     }
 
     fun run(type: DispatcherType): CompletableFuture<R> {
         val future = CompletableFuture<R>()
-        when (type) {
-            SYNC -> CoroutineScope(SyncDispatcher).launch { future.complete(chain(this@Chain)) }
-            ASYNC -> CoroutineScope(AsyncDispatcher).launch { future.complete(chain(this@Chain)) }
+        val ctx = ownerCtx ?: TabooLib.activeContextOrNull()
+        if (ctx != null && ctx.isClosed) {
+            future.completeExceptionally(CancellationException("PluginContext '${ctx.pluginId}' is closed"))
+            return future
+        }
+        val dispatcher = when (type) {
+            SYNC -> syncDispatcher
+            ASYNC -> asyncDispatcher
+        }
+        val job = CoroutineScope(dispatcher).launch {
+            try {
+                future.complete(chain(this@Chain))
+            } catch (t: Throwable) {
+                future.completeExceptionally(t)
+            }
+        }
+        if (ctx != null) {
+            trackJob(ctx, job)
+        }
+        job.invokeOnCompletion { cause ->
+            if (!future.isDone) {
+                future.completeExceptionally(cause ?: CancellationException("Chain cancelled"))
+            }
         }
         return future
+    }
+
+    private companion object {
+
+        private val ACTIVE_JOBS_KEY = ContextKey.of<MutableSet<Job>>("Chain.activeJobs")
+
+        fun trackJob(ctx: PluginContext, job: Job) {
+            val activeJobs = ctx.getOrPut(ACTIVE_JOBS_KEY) {
+                val jobs = ConcurrentHashMap.newKeySet<Job>()
+                ctx.addCloseable(AutoCloseable {
+                    val cancelCause = CancellationException("PluginContext '${ctx.pluginId}' is closed")
+                    jobs.toList().forEach { it.cancel(cancelCause) }
+                    jobs.clear()
+                })
+                jobs
+            }
+            if (ctx.isClosed) {
+                job.cancel(CancellationException("PluginContext '${ctx.pluginId}' is closed"))
+                return
+            }
+            activeJobs.add(job)
+            job.invokeOnCompletion { activeJobs.remove(job) }
+        }
     }
 }
 

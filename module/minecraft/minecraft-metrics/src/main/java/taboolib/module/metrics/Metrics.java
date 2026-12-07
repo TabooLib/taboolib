@@ -1,11 +1,14 @@
 package taboolib.module.metrics;
 
 import kotlin.Unit;
+import taboolib.common.TabooLib;
 import taboolib.common.io.FileCreateKt;
 import taboolib.common.platform.Platform;
 import taboolib.common.platform.function.AdapterKt;
 import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.platform.function.IOKt;
+import taboolib.common.runtime.PluginContext;
+import taboolib.common.runtime.ScopedContext;
 import taboolib.module.configuration.SecuredFile;
 
 import java.io.File;
@@ -27,8 +30,10 @@ public class Metrics {
         if (Platform.CURRENT != runningPlatform) {
             return;
         }
+        final PluginContext ownerCtx = TabooLib.activeContextOrNull();
         // Get the config file
-        File bStatsFolder = new File(IOKt.getDataFolder().getParentFile(), "bStats");
+        File dataFolder = ownerCtx != null ? IOKt.getDataFolder(ownerCtx) : IOKt.getDataFolder();
+        File bStatsFolder = new File(dataFolder.getParentFile(), "bStats");
         File configFile = FileCreateKt.newFile(bStatsFolder, "config.yml", true, false);
         SecuredFile config = SecuredFile.Companion.loadConfiguration(configFile);
         if (!config.contains("serverUUID")) {
@@ -64,18 +69,53 @@ public class Metrics {
                 serverUUID,
                 serviceId,
                 enabled,
-                json -> appendPlatformData(json, runningPlatform),
+                json -> {
+                    if (ownerCtx != null) {
+                        ScopedContext.runWith(ownerCtx, () -> appendPlatformData(json, runningPlatform));
+                    } else {
+                        appendPlatformData(json, runningPlatform);
+                    }
+                },
                 json -> appendServiceData(json, pluginVersion),
-                task -> ExecutorKt.submit(false, false, 0, 0, r -> {
-                    task.run();
-                    return Unit.INSTANCE;
-                }),
-                () -> true,
-                (message, error) -> IOKt.warning(message),
-                IOKt::info,
+                task -> {
+                    if (ownerCtx != null) {
+                        if (ownerCtx.isClosed()) {
+                            return;
+                        }
+                        ExecutorKt.submit(false, false, 0, 0, r -> {
+                            if (!ownerCtx.isClosed()) {
+                                ScopedContext.runWith(ownerCtx, task);
+                            }
+                            return Unit.INSTANCE;
+                        }, ownerCtx);
+                    } else {
+                        ExecutorKt.submit(false, false, 0, 0, r -> {
+                            task.run();
+                            return Unit.INSTANCE;
+                        });
+                    }
+                },
+                () -> ownerCtx == null || !ownerCtx.isClosed(),
+                (message, error) -> {
+                    if (ownerCtx != null) {
+                        IOKt.warning(new Object[]{message}, ownerCtx);
+                    } else {
+                        IOKt.warning(message);
+                    }
+                },
+                message -> {
+                    if (ownerCtx != null) {
+                        IOKt.info(new Object[]{message}, ownerCtx);
+                    } else {
+                        IOKt.info(message);
+                    }
+                },
                 logErrors,
                 logSentData,
                 logResponseStatusText);
+        if (ownerCtx != null) {
+            ownerCtx.addCloseable(metricsBase::shutdown);
+        }
     }
 
     /**
@@ -84,7 +124,9 @@ public class Metrics {
      * @param chart The chart to add.
      */
     public void addCustomChart(CustomChart chart) {
-        metricsBase.addCustomChart(chart);
+        if (metricsBase != null) {
+            metricsBase.addCustomChart(chart);
+        }
     }
 
     private void appendPlatformData(JsonBuilder builder, Platform platform) {

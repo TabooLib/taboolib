@@ -4,13 +4,17 @@ import org.bukkit.Bukkit
 import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.inventory.ItemStack
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
+import taboolib.common.TabooLib
 import taboolib.common.platform.Awake
 import taboolib.common.platform.Ghost
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.event.SubscribeEvent
+import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.MinecraftVersion
 import taboolib.module.nms.PacketReceiveEvent
@@ -35,7 +39,7 @@ abstract class InventoryHandler {
 
     abstract fun openInventory(player: Player, inventory: VirtualInventory, cursorItem: ItemStack = player.itemOnCursor, updateId: Boolean = true): RemoteInventory
 
-    @Inject
+    @KernelScoped
     @PlatformSide(Platform.BUKKIT)
     companion object {
 
@@ -44,6 +48,46 @@ abstract class InventoryHandler {
         val playerContainerCounterMap = ConcurrentHashMap<String, Int>()
 
         val playerRemoteInventoryMap = ConcurrentHashMap<String, RemoteInventory>()
+
+        val playerRemoteInventoryOwnerMap = ConcurrentHashMap<String, PluginContext>()
+
+        private val CLEANUP_KEY = ContextKey.of<Boolean>("InventoryHandler.cleanup")
+
+        internal fun bindOwner(playerName: String, ownerCtx: PluginContext?) {
+            if (ownerCtx != null) {
+                if (ownerCtx.isClosed) {
+                    playerRemoteInventoryOwnerMap.remove(playerName)
+                    return
+                }
+                playerRemoteInventoryOwnerMap[playerName] = ownerCtx
+                if (ownerCtx.putIfAbsent(CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
+                    ownerCtx.addCloseable(AutoCloseable {
+                        cleanupOwner(ownerCtx)
+                    })
+                }
+            } else {
+                playerRemoteInventoryOwnerMap.remove(playerName)
+            }
+        }
+
+        internal fun cleanupOwner(ownerCtx: PluginContext) {
+            val iterator = playerRemoteInventoryOwnerMap.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.value === ownerCtx && playerRemoteInventoryOwnerMap.remove(entry.key, ownerCtx)) {
+                    playerRemoteInventoryMap.remove(entry.key)?.close()
+                }
+            }
+        }
+
+        private inline fun runWithOwner(owner: PluginContext?, crossinline block: () -> Unit) {
+            if (owner != null) {
+                if (owner.isClosed) return
+                ScopedContext.runWith(owner) { block() }
+            } else {
+                block()
+            }
+        }
 
         fun getContainerCounter(player: Player, updateId: Boolean = true): Int {
             val id = playerContainerCounterMap.computeIfAbsent(player.name) { 0 }
@@ -57,21 +101,36 @@ abstract class InventoryHandler {
         @SubscribeEvent
         private fun onQuit(e: PlayerQuitEvent) {
             playerContainerCounterMap.remove(e.player.name)
-            playerRemoteInventoryMap.remove(e.player.name)
+            val owner = playerRemoteInventoryOwnerMap.remove(e.player.name)
+            val remoteInventory = playerRemoteInventoryMap.remove(e.player.name)
+            if (remoteInventory != null) {
+                runWithOwner(owner) { remoteInventory.close(sendPacket = false) }
+            }
         }
 
         @Awake(LifeCycle.DISABLE)
         private fun onDisable() {
-            Bukkit.getOnlinePlayers().forEach {
+            val disablingCtx = TabooLib.activeContextOrNull()
+            if (disablingCtx != null) {
+                cleanupOwner(disablingCtx)
+                return
+            }
+            val onlinePlayers: Collection<Player>? = try {
+                Bukkit.getOnlinePlayers()
+            } catch (_: Throwable) {
+                null
+            }
+            onlinePlayers?.forEach {
                 if (playerRemoteInventoryMap.containsKey(it.name)) {
-                    playerRemoteInventoryMap[it.name]?.close()
+                    playerRemoteInventoryOwnerMap.remove(it.name)
+                    playerRemoteInventoryMap.remove(it.name)?.close()
                 }
             }
         }
 
-        @Suppress("UnstableApiUsage")
         @Ghost
         @SubscribeEvent
+        @Suppress("UnstableApiUsage")
         private fun onReceive(e: PacketReceiveEvent) {
             when (e.packet.name) {
                 // 关闭窗口
@@ -84,7 +143,11 @@ abstract class InventoryHandler {
                     val player = e.player
                     val remoteInventory = playerRemoteInventoryMap[player.name]
                     if (remoteInventory != null && (remoteInventory.id == id || id == 0)) {
-                        playerRemoteInventoryMap.remove(player.name)?.close(sendPacket = false)
+                        val owner = playerRemoteInventoryOwnerMap.remove(player.name)
+                        val removed = playerRemoteInventoryMap.remove(player.name)
+                        if (removed != null) {
+                            runWithOwner(owner) { removed.close(sendPacket = false) }
+                        }
                         try {
                             player.updateInventory()
                         } catch (ex: NoSuchMethodError) {
@@ -102,7 +165,14 @@ abstract class InventoryHandler {
                     val player = e.player
                     val remoteInventory = playerRemoteInventoryMap[player.name]
                     if (remoteInventory != null && remoteInventory.id == id) {
-                        remoteInventory.handleClick(e.packet)
+                        val owner = playerRemoteInventoryOwnerMap[player.name]
+                        if (owner != null && owner.isClosed) {
+                            if (playerRemoteInventoryOwnerMap.remove(player.name, owner)) {
+                                playerRemoteInventoryMap.remove(player.name, remoteInventory)
+                            }
+                            return
+                        }
+                        runWithOwner(owner) { remoteInventory.handleClick(e.packet) }
                     }
                 }
                 // 重命名
@@ -112,17 +182,21 @@ abstract class InventoryHandler {
                     // 虚拟容器处理
                     val virtualInventory = playerRemoteInventoryMap[player.name]?.inventory
                     if (virtualInventory != null) {
-                        val builder = MenuHolder.fromInventory(virtualInventory)
+                        val holder = MenuHolder.holderFromInventory(virtualInventory)
+                        val builder = holder?.menu
                         if (builder is AnvilCallback) {
-                            builder.invoke(player, text, virtualInventory)
+                            val owner = holder.ownerContext ?: playerRemoteInventoryOwnerMap[player.name]
+                            runWithOwner(owner) { builder.invoke(player, text, virtualInventory) }
                         }
                     }
                     // 普通容器处理
                     else {
                         val openInventory = InventoryViewProxy.getTopInventory(player.openInventory)
-                        val builder = MenuHolder.fromInventory(openInventory)
+                        val holder = MenuHolder.holderFromInventory(openInventory)
+                        val builder = holder?.menu
                         if (builder is AnvilCallback) {
-                            builder.invoke(player, text, openInventory)
+                            val owner = holder.ownerContext
+                            runWithOwner(owner) { builder.invoke(player, text, openInventory) }
                         }
                     }
                 }

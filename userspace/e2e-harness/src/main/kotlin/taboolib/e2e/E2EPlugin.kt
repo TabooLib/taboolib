@@ -1,6 +1,5 @@
 package taboolib.e2e
 
-import taboolib.common.Inject
 import taboolib.common.platform.Awake
 import taboolib.common.platform.Plugin
 import taboolib.common.platform.function.info
@@ -10,7 +9,6 @@ import taboolib.common.platform.function.info
  *
  * @author sky
  */
-@Inject
 @Awake
 object E2EPlugin : Plugin() {
 

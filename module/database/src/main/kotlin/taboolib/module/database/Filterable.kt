@@ -128,7 +128,10 @@ abstract class Filterable {
 
     /** 否定 */
     fun not(func: Criteria): Criteria {
-        return func.copy(query = "NOT (${func.query})")
+        return func.copy(query = "NOT (${func.query})").apply {
+            remove(func)
+            append(this)
+        }
     }
 
     /** 或 */

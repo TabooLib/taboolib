@@ -15,11 +15,9 @@
  */
 package taboolib.expansion
 
-import taboolib.common.Inject
 import taboolib.common.env.RuntimeDependencies
 import taboolib.common.env.RuntimeDependency
 
-@Inject
 @RuntimeDependencies(
     RuntimeDependency(
         "!redis.clients:jedis:4.2.3",
@@ -45,7 +43,7 @@ import taboolib.common.env.RuntimeDependency
         transitive = false
     ),
     RuntimeDependency(
-        "!com.google.code.gson",
+        "!com.google.code.gson:gson:2.10.1",
         test = "!com.google.gson.Gson",
         transitive = false
     )

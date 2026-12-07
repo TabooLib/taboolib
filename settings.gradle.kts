@@ -1,5 +1,14 @@
 rootProject.name = "TabooLib"
-include("common", "common-env", "common-util", "common-legacy-api", "common-reflex", "common-platform-api")
+include(
+    "common:boot",
+    "common:common-core",
+    "common:common-util",
+    "common:common-legacy-api",
+    "common:common-reflex",
+    "common:common-platform-api",
+    "common:common-light-plugin",
+    "common:common-dev"
+)
 include(
     // 基础工具
     "module:basic:basic-configuration",
@@ -13,7 +22,6 @@ include(
     "module:bukkit:bukkit-ui:bukkit-ui-12100",
     "module:bukkit:bukkit-ui:bukkit-ui-legacy",
     "module:bukkit:bukkit-util",
-    "module:bukkit:bukkit-xseries",
 
     // 针对 Bukkit 平台的 NMS 工具
     "module:bukkit-nms",
@@ -45,9 +53,7 @@ include(
     "module:database:database-lettuce-redis",
     "module:database:database-player",
     "module:database:database-ptc",
-    "module:database:database-ptc-object",
     "module:database:database-player-redis",
-    "module:database:database-orm",
     "module:database:database-alkaid-redis-tool",
     "module:database:database-h2",
     "module:database:database-postgresql",
@@ -60,17 +66,19 @@ include(
     "module:incision",
 
     // 用户空间
-    "userspace:geek-tool",
     "userspace:e2e-harness"
 )
 include(
+    "platform:platform-application-entry",
     "platform:platform-application",
+    "platform:platform-bukkit-entry",
     "platform:platform-bukkit",
-    "platform:platform-bukkit-impl",
+    "platform:platform-bukkit-xseries",
+    "platform:platform-bungee-entry",
     "platform:platform-bungee",
-    "platform:platform-bungee-impl",
+    "platform:platform-velocity-entry",
     "platform:platform-velocity",
-    "platform:platform-velocity-impl",
-    "platform:platform-afybroker",
-    "platform:platform-hytale"
+    "platform:platform-afybroker-entry",
+    "platform:platform-afybroker"
 )
+include("verification")

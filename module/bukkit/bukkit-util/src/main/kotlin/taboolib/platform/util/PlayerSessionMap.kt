@@ -4,13 +4,16 @@ import org.bukkit.Bukkit
 import org.bukkit.entity.Player
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
-import taboolib.common.Inject
+import taboolib.common.TabooLib
 import taboolib.common.platform.Awake
+import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.Schedule
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.SubscribeEvent
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.runSync
 import java.io.Closeable
 import java.util.*
@@ -30,11 +33,13 @@ import java.util.concurrent.locks.LockSupport
  *
  * @param defaultFactory 默认工厂函数，用于 [getOrCreate] 无参版本
  * @param manualRelease 是否开启手动释放模式。为 `true` 时，玩家退出不会自动清理会话，需要手动调用 [remove] 释放
+ * @param context 绑定的插件上下文（缺省时取当前活跃上下文；为 `null` 时将警告并需手动调用 [close]）
  */
 @PlatformSide(Platform.BUKKIT)
-class PlayerSessionMap<V : Any>(
+class PlayerSessionMap<V : Any> @JvmOverloads constructor(
     private val defaultFactory: ((UUID) -> V)? = null,
     private val manualRelease: Boolean = false,
+    private val context: PluginContext? = TabooLib.activeContextOrNull(),
 ) : Closeable {
 
     private val store = ConcurrentHashMap<UUID, SessionEntry<V>>()
@@ -42,6 +47,16 @@ class PlayerSessionMap<V : Any>(
 
     init {
         PlayerSessionLifecycle.register(this)
+        if (context != null) {
+            context.addCloseable(AutoCloseable { close() })
+        } else {
+            TabooLib.warning(
+                TabooLib.t(
+                    "PlayerSessionMap 创建时未绑定 PluginContext，将无法随插件卸载自动清理；请传入 PluginContext 或在卸载时手动调用 close()。",
+                    "PlayerSessionMap created without a PluginContext will not auto-close on unload; pass PluginContext or call close() manually."
+                )
+            )
+        }
     }
 
     /**
@@ -386,7 +401,7 @@ fun interface PlayerSessionClosable {
  * 同时使用定时任务统一回收各容器中标记为过期的会话，避免在热点路径上频繁结构性修改。
  */
 @Awake
-@Inject
+@KernelScoped
 object PlayerSessionLifecycle {
 
     // 服务器是否已启动

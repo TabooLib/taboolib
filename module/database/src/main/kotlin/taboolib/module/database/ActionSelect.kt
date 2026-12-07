@@ -15,6 +15,9 @@ class ActionSelect(val table: String) : ActionFilterable() {
     /** 查询行 */
     private var rows = arrayListOf("*")
 
+    /** 是否显式指定过查询行 */
+    private var rowsCustomized = false
+
     /** 连接 */
     private val join = arrayListOf<Join>()
 
@@ -35,36 +38,42 @@ class ActionSelect(val table: String) : ActionFilterable() {
 
     /** 语句 */
     override val query: String
-        get() = Statement("SELECT")
-            .addSegmentIfTrue(rows.isNotEmpty()) {
-                addKeys(rows.toTypedArray(), false)
+        get() {
+            val projections = ArrayList<String>()
+            if (distincts.isEmpty()) {
+                if (rowsCustomized || sum.isEmpty()) {
+                    rows.forEach { projections += it.asFormattedColumnName() }
+                }
+                sum.forEach { projections += it.query }
             }
-            .addSegmentIfTrue(sum.isNotEmpty()) {
-                addOperations(sum)
-            }
-            .addSegmentIfTrue(distincts.isNotEmpty()) {
-                addSegment("DISTINCT")
-                addKeys(distincts.toTypedArray(), false)
-            }
-            .addSegment("FROM")
-            .addSegment(table.asFormattedColumnName())
-            .addSegmentIfTrue(join.isNotEmpty()) {
-                addOperations(join, separator = " ")
-            }
-            .addFilter(filter)
-            .addSegmentIfTrue(group.values.isNotEmpty()) {
-                addSegment(group.query)
-            }
-            .addSegmentIfTrue(order.isNotEmpty()) {
-                addSegment("ORDER BY")
-                addOperations(order)
-            }
-            .addSegmentIfTrue(limit > 0) {
-                addSegment("LIMIT $limit")
-                    .addSegmentIfTrue(offset > 0) {
-                        addSegment("OFFSET $offset")
-                    }
-            }.build()
+            return Statement("SELECT")
+                .addSegmentIfTrue(projections.isNotEmpty()) {
+                    addSegment(projections.joinToString(", "))
+                }
+                .addSegmentIfTrue(distincts.isNotEmpty()) {
+                    addSegment("DISTINCT")
+                    addKeys(distincts.toTypedArray(), false)
+                }
+                .addSegment("FROM")
+                .addSegment(table.asFormattedColumnName())
+                .addSegmentIfTrue(join.isNotEmpty()) {
+                    addOperations(join, separator = " ")
+                }
+                .addFilter(filter)
+                .addSegmentIfTrue(group.values.isNotEmpty()) {
+                    addSegment(group.query)
+                }
+                .addSegmentIfTrue(order.isNotEmpty()) {
+                    addSegment("ORDER BY")
+                    addOperations(order)
+                }
+                .addSegmentIfTrue(limit > 0) {
+                    addSegment("LIMIT $limit")
+                        .addSegmentIfTrue(offset > 0) {
+                            addSegment("OFFSET $offset")
+                        }
+                }.build()
+        }
 
     /** 元素 */
     override val elements: List<Any>
@@ -81,6 +90,7 @@ class ActionSelect(val table: String) : ActionFilterable() {
     fun rows(vararg row: String) {
         rows.clear()
         rows += row
+        rowsCustomized = true
         distincts.clear()
     }
 
@@ -89,6 +99,7 @@ class ActionSelect(val table: String) : ActionFilterable() {
      */
     fun distinct(vararg distinct: String) {
         rows.clear()
+        rowsCustomized = false
         distincts += distinct
     }
 

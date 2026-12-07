@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -78,8 +77,11 @@ public class Heart extends ParticleObj implements Playable {
     @Override
     public List<Location> calculateLocations() {
         List<Location> points = new ArrayList<>();
+        if (step <= 0 || !Double.isFinite(step)) {
+            return points;
+        }
         for (double t = -1.0D; t <= 1.0D; t += step) {
-            double x = xScaleRate * Math.sin(t) * Math.cos(t) * Math.log(Math.abs(t));
+            double x = Math.abs(t) < 1e-12 ? 0.0 : xScaleRate * Math.sin(t) * Math.cos(t) * Math.log(Math.abs(t));
             double y = yScaleRate * Math.sqrt(Math.abs(t)) * Math.cos(t);
 
             Location showLocation = getOrigin().clone().add(x, 0, y);
@@ -98,8 +100,11 @@ public class Heart extends ParticleObj implements Playable {
 
     @Override
     public void show() {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         for (double t = -1.0D; t <= 1.0D; t += step) {
-            double x = xScaleRate * Math.sin(t) * Math.cos(t) * Math.log(Math.abs(t));
+            double x = Math.abs(t) < 1e-12 ? 0.0 : xScaleRate * Math.sin(t) * Math.cos(t) * Math.log(Math.abs(t));
             double y = yScaleRate * Math.sqrt(Math.abs(t)) * Math.cos(t);
 
             spawnParticle(getOrigin().clone().add(x, 0, y));
@@ -109,13 +114,17 @@ public class Heart extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false , false , 0 , getPeriod() , platformTask -> {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
+        submitTask(false , false , 0 , getPeriod() , platformTask -> {
 
             if (currentT > 1.0D) {
                 platformTask.cancel();
+                return Unit.INSTANCE;
             }
             currentT += step;
-            double x = xScaleRate * Math.sin(currentT) * Math.cos(currentT) * Math.log(Math.abs(currentT));
+            double x = Math.abs(currentT) < 1e-12 ? 0.0 : xScaleRate * Math.sin(currentT) * Math.cos(currentT) * Math.log(Math.abs(currentT));
             double y = yScaleRate * Math.sqrt(Math.abs(currentT)) * Math.cos(currentT);
 
             spawnParticle(getOrigin().clone().add(x, 0, y));
@@ -126,8 +135,11 @@ public class Heart extends ParticleObj implements Playable {
 
     @Override
     public void playNextPoint() {
+        if (step <= 0 || !Double.isFinite(step)) {
+            return;
+        }
         currentT += step;
-        double x = xScaleRate * Math.sin(currentT) * Math.cos(currentT) * Math.log(Math.abs(currentT));
+        double x = Math.abs(currentT) < 1e-12 ? 0.0 : xScaleRate * Math.sin(currentT) * Math.cos(currentT) * Math.log(Math.abs(currentT));
         double y = yScaleRate * Math.sqrt(Math.abs(currentT)) * Math.cos(currentT);
 
         spawnParticle(getOrigin().clone().add(x, 0, y));

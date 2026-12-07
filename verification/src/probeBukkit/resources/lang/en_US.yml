@@ -1,0 +1,1 @@
+probe-greeting: 'Welcome {0}, level {1}'

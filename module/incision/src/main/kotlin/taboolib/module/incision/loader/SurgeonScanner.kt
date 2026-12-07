@@ -11,7 +11,6 @@ import org.objectweb.asm.tree.IntInsnNode
 import org.objectweb.asm.tree.LdcInsnNode
 import org.objectweb.asm.tree.MethodInsnNode
 import org.objectweb.asm.tree.TypeInsnNode
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
 import taboolib.common.inject.ClassVisitor
 import taboolib.common.platform.Awake
@@ -64,9 +63,10 @@ import taboolib.module.incision.weaver.site.matcher.OpcodeSeqMatcher
  * 并且优先级早于 `ClassVisitorAwake(CONST)`，以便尽量覆盖宿主插件自己的 `@Awake(CONST)` 行为。
  * 把注解方法翻译为 advice 并注册到 TheatreDispatcher，同时触发字节码织入。
  */
-@Inject
 @Awake
 class SurgeonScanner : ClassVisitor((-1).toByte()) {
+
+    override fun targetClassAnnotations(): Set<String> = setOf(Surgeon::class.java.name)
 
     override fun getLifeCycle(): LifeCycle = LifeCycle.CONST
 
@@ -82,7 +82,8 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
         // 每个方法单独组一个 Suture —— id = clazz.name#operationIdSuffix@i
         // aggregate entries for weaver install + 聚合调试
         val aggregateEntries = mutableListOf<AdviceEntry>()
-        val holderKClass = Class.forName(clazz.name).kotlin
+        val ownerClass = clazz.toClass()
+        val holderKClass = ownerClass.kotlin
         val seenSutureIds = HashSet<String>()
 
         for ((i, m) in clazz.structure.methods.withIndex()) {
@@ -93,7 +94,7 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
                 val start = ver.property("start", "")
                 val end = ver.property("end", "")
                 val matcherType = ver.properties()["matcher"]
-                val definingLoader = Class.forName(clazz.name).classLoader
+                val definingLoader = ownerClass.classLoader
                 val matcher = when (matcherType) {
                     is kotlin.reflect.KClass<*> -> VersionMatchers.resolve(matcherType as kotlin.reflect.KClass<out taboolib.module.incision.api.VersionMatcher>)
                     is Class<*> -> VersionMatchers.resolve(matcherType as Class<out taboolib.module.incision.api.VersionMatcher>)
@@ -152,7 +153,7 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
             return emptyList()
         }
         val handler: (Theatre) -> Any? = buildHandler(owner, instance, m)
-        val classLoader = Class.forName(owner.name).classLoader
+        val classLoader = owner.toClass().classLoader
         val cl = java.lang.ref.WeakReference(classLoader)
         // 若 InsnPattern steps 非空，把 OpcodeSeq 注入 siteSpec.pattern（recording 路径消费）。
         // Pattern 只负责扫描期筛选宿主方法；织入仍沿原 advice/Site 单路径执行，禁止额外生成 site advice。
@@ -505,15 +506,23 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
      * 构建 handler —— 要求用户方法签名为 `fun(theatre: Theatre): R`。
      */
     private fun buildHandler(owner: ReflexClass, instance: Any, m: ClassMethod): (Theatre) -> Any? {
-        val cls = Class.forName(owner.name)
+        val cls = owner.toClass()
         val jmethod = cls.declaredMethods.firstOrNull { it.name == m.name && it.parameterCount == 1 } ?: run {
             Forensics.warn("@Surgeon 无法定位方法 ${owner.name}#${m.name}，期望签名 fun(Theatre)")
             return { _ -> null }
         }
         jmethod.isAccessible = true
+        val ownerCtx = taboolib.common.TabooLib.activeContextOrNull()
+        taboolib.module.incision.lifecycle.AutoHealHandler.bindPluginContext(ownerCtx)
         return { theatre ->
             try {
-                jmethod.invoke(instance, theatre)
+                when {
+                    ownerCtx == null -> jmethod.invoke(instance, theatre)
+                    ownerCtx.isClosed -> null
+                    else -> taboolib.common.runtime.ScopedContext.callWith(ownerCtx) {
+                        jmethod.invoke(instance, theatre)
+                    }
+                }
             } catch (e: java.lang.reflect.InvocationTargetException) {
                 throw e.cause ?: e
             }
@@ -730,7 +739,12 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
             val binaryName = selector.owner.replace('/', '.')
             loaded.filterTo(out) { it.name == binaryName }
             if (out.none { it.name == binaryName }) {
-                sequenceOf(Thread.currentThread().contextClassLoader, SurgeonScanner::class.java.classLoader, ClassLoader.getSystemClassLoader())
+                sequenceOf(
+                    taboolib.common.TabooLib.activeContextOrNull()?.pluginClassLoader,
+                    Thread.currentThread().contextClassLoader,
+                    SurgeonScanner::class.java.classLoader,
+                    ClassLoader.getSystemClassLoader()
+                )
                     .filterNotNull()
                     .mapNotNull { runCatching { Class.forName(binaryName, false, it) }.getOrNull() }
                     .firstOrNull()
@@ -804,7 +818,11 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
         if (steps.isEmpty()) return true
         val binaryName = target.owner.replace('/', '.')
         val hostClass = InstrumentationBackend.loadedClasses().firstOrNull { it.name == binaryName }
-            ?: sequenceOf(Thread.currentThread().contextClassLoader, SurgeonScanner::class.java.classLoader)
+            ?: sequenceOf(
+                taboolib.common.TabooLib.activeContextOrNull()?.pluginClassLoader,
+                Thread.currentThread().contextClassLoader,
+                SurgeonScanner::class.java.classLoader
+            )
                 .filterNotNull()
                 .mapNotNull { runCatching { Class.forName(binaryName, false, it) }.getOrNull() }
                 .firstOrNull()

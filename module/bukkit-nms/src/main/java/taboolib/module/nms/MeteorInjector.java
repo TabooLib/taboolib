@@ -4,11 +4,10 @@ import com.mojang.authlib.GameProfile;
 import io.netty.channel.*;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
-import org.bukkit.event.EventHandler;
+import org.bukkit.event.Event;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
-import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -64,7 +63,13 @@ public class MeteorInjector implements Closeable {
         GAME_PROFILE_ID = method;
     }
 
-    private static final String IDENTIFIER_PREFIX = "meteor-injector-";
+    private static volatile boolean onlineLookupResolved = false;
+    private static Method craftPlayerGetHandle;
+    private static Field entityPlayerConnection;
+    private static Field connectionNetworkManager;
+    private static Field networkManagerChannel;
+
+    private static final String IDENTIFIER_PREFIX = "taboolib64-injector-";
 
     private final Plugin plugin;
     private final String identifier;
@@ -120,8 +125,14 @@ public class MeteorInjector implements Closeable {
         thread = new Thread(() -> {
 
             // Block until Channels is not empty.
-            // 一般来说开服后就会注入上，无需担心忙等待问题
-            while (channels.isEmpty());
+            while (channels.isEmpty() && !isClosed() && !Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
 
             if (isClosed()) return;
             injectParentHandlers();
@@ -131,16 +142,114 @@ public class MeteorInjector implements Closeable {
         thread.setDaemon(true);
         thread.start();
 
-        // ServerLoadEvent 后补扫一次，捕获插件启用阶段尚未注册的本地通道。
-        serverLoadListener = new Listener() {
+        // ServerLoadEvent（1.13+）后补扫一次，捕获插件启用阶段尚未注册的本地通道；1.12 等老版本回退到首个 tick。
+        Class<? extends Event> serverLoadEventClass = findServerLoadEventClass();
+        if (serverLoadEventClass != null) {
+            serverLoadListener = new Listener() {};
+            Bukkit.getPluginManager().registerEvent(
+                serverLoadEventClass,
+                serverLoadListener,
+                EventPriority.MONITOR,
+                (listener, event) -> {
+                    HandlerList.unregisterAll(listener);
+                    injectParentHandlers();
+                },
+                plugin
+            );
+        } else {
+            serverLoadListener = null;
+            Bukkit.getScheduler().runTask(plugin, this::injectParentHandlers);
+        }
+        // 补注当前已在线玩家通道（支持宿主热重载交接及动态加载场景）
+        injectOnlinePlayers();
+    }
 
-            @EventHandler(priority = EventPriority.MONITOR)
-            public void onServerLoad(ServerLoadEvent event) {
-                HandlerList.unregisterAll(this);
-                injectParentHandlers();
+    @SuppressWarnings("unchecked")
+    private static @Nullable Class<? extends Event> findServerLoadEventClass() {
+        try {
+            Class<?> cls = Class.forName("org.bukkit.event.server.ServerLoadEvent");
+            if (Event.class.isAssignableFrom(cls)) {
+                return (Class<? extends Event>) cls;
             }
-        };
-        Bukkit.getPluginManager().registerEvents(serverLoadListener, plugin);
+        } catch (ClassNotFoundException ignored) {
+        }
+        return null;
+    }
+
+    private void injectOnlinePlayers() {
+        if (isClosed()) return;
+        Collection<? extends Player> onlinePlayers;
+        try {
+            onlinePlayers = Bukkit.getOnlinePlayers();
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (onlinePlayers == null || onlinePlayers.isEmpty()) {
+            return;
+        }
+        for (Player player : onlinePlayers) {
+            injectPlayerChannel(player);
+        }
+    }
+
+    private void injectPlayerChannel(Player player) {
+        if (player == null || isClosed()) return;
+        Channel channel = getPlayerChannel(player);
+        if (channel == null || !channel.isOpen()) return;
+        try {
+            channel.eventLoop().execute(() -> {
+                if (isClosed() || !channel.isOpen()) return;
+                ChannelPipeline pipeline = channel.pipeline();
+                if (pipeline.get(identifier) == null && pipeline.get("packet_handler") != null) {
+                    PacketInterceptor interceptor = new PacketInterceptor();
+                    interceptor.player = player;
+                    pipeline.addBefore("packet_handler", identifier, interceptor);
+                    injectedChannels.add(channel);
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static @Nullable Channel getPlayerChannel(Player player) {
+        try {
+            if (!onlineLookupResolved) {
+                synchronized (MeteorInjector.class) {
+                    if (!onlineLookupResolved) {
+                        try {
+                            Class<?> craftPlayerClass = getCBClass("entity.CraftPlayer");
+                            Class<?> entityPlayerClass = getNMSClass("EntityPlayer", "server.level", "ServerPlayer", "server.level");
+                            Class<?> playerConnectionClass = getNMSClass("PlayerConnection", "server.network", "ServerGamePacketListenerImpl", "server.network");
+                            Class<?> networkManagerClass = getNMSClass("NetworkManager", "network", "Connection", "network");
+                            Method getHandle = craftPlayerClass.getMethod("getHandle");
+                            getHandle.setAccessible(true);
+                            Field connField = getField(entityPlayerClass, playerConnectionClass, 1, 2);
+                            Field nmField = getField(playerConnectionClass, networkManagerClass, 1, 2);
+                            Field chField = getField(networkManagerClass, Channel.class, 1, 1);
+                            craftPlayerGetHandle = getHandle;
+                            entityPlayerConnection = connField;
+                            connectionNetworkManager = nmField;
+                            networkManagerChannel = chField;
+                        } catch (Throwable ignored) {
+                        } finally {
+                            onlineLookupResolved = true;
+                        }
+                    }
+                }
+            }
+            if (craftPlayerGetHandle == null || entityPlayerConnection == null || connectionNetworkManager == null || networkManagerChannel == null) {
+                return null;
+            }
+            Object handle = craftPlayerGetHandle.invoke(player);
+            if (handle == null) return null;
+            Object conn = entityPlayerConnection.get(handle);
+            if (conn == null) return null;
+            Object nm = connectionNetworkManager.get(conn);
+            if (nm == null) return null;
+            return (Channel) networkManagerChannel.get(nm);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /**
@@ -176,44 +285,28 @@ public class MeteorInjector implements Closeable {
     }
 
     /**
-     * Dispatches inbound packets to ProtocolHandler, supporting both player and handshake stages.
+     * Dispatches inbound packets to {@link taboolib.common.event.InternalEventBus}, supporting both player and handshake stages.
      */
     public @Nullable Object onPacketReceive(@Nullable Player sender, @NotNull Channel channel, @NotNull Object packet) {
         if (sender != null) {
             PacketReceiveEvent event = new PacketReceiveEvent(sender, new PacketImpl(packet));
-            if (event.callIf()) {
-                return ProtocolHandler.INSTANCE.handlePacket(ProtocolHandler.PACKET_RECEIVE, sender, channel, event.getPacket().getSource());
-            } else {
-                return null;
-            }
+            return event.callIf() ? event.getPacket().getSource() : null;
         } else {
             PacketReceiveEvent.Handshake event = new PacketReceiveEvent.Handshake(channel, new PacketImpl(packet));
-            if (event.callIf()) {
-                return ProtocolHandler.INSTANCE.handlePacket(ProtocolHandler.PACKET_RECEIVE, null, channel, event.getPacket().getSource());
-            } else {
-                return null;
-            }
+            return event.callIf() ? event.getPacket().getSource() : null;
         }
     }
 
     /**
-     * Dispatches outbound packets to ProtocolHandler, supporting both player and handshake stages.
+     * Dispatches outbound packets to {@link taboolib.common.event.InternalEventBus}, supporting both player and handshake stages.
      */
     public @Nullable Object onPacketSend(@Nullable Player receiver, @NotNull Channel channel, @NotNull Object packet) {
         if (receiver != null) {
             PacketSendEvent event = new PacketSendEvent(receiver, new PacketImpl(packet));
-            if (event.callIf()) {
-                return ProtocolHandler.INSTANCE.handlePacket(ProtocolHandler.PACKET_SEND, receiver, channel, event.getPacket().getSource());
-            } else {
-                return null;
-            }
+            return event.callIf() ? event.getPacket().getSource() : null;
         } else {
             PacketSendEvent.Handshake event = new PacketSendEvent.Handshake(channel, new PacketImpl(packet));
-            if (event.callIf()) {
-                return ProtocolHandler.INSTANCE.handlePacket(ProtocolHandler.PACKET_SEND, null, channel, event.getPacket().getSource());
-            } else {
-                return null;
-            }
+            return event.callIf() ? event.getPacket().getSource() : null;
         }
     }
 
@@ -232,7 +325,9 @@ public class MeteorInjector implements Closeable {
         }
 
         thread.interrupt();
-        HandlerList.unregisterAll(serverLoadListener);
+        if (serverLoadListener != null) {
+            HandlerList.unregisterAll(serverLoadListener);
+        }
         synchronized (channels) {
             for (ChannelFuture channel : channels) {
                 ChannelPipeline pipeline = channel.channel().pipeline();
@@ -241,13 +336,20 @@ public class MeteorInjector implements Closeable {
                 }
             }
         }
-        for (Channel channel : injectedChannels) {
+        List<Channel> channelsSnapshot;
+        synchronized (injectedChannels) {
+            channelsSnapshot = new ArrayList<>(injectedChannels);
+            injectedChannels.clear();
+        }
+        for (Channel channel : channelsSnapshot) {
             ChannelPipeline pipeline = channel.pipeline();
             if (pipeline.get(identifier) != null) {
-                pipeline.remove(identifier);
+                try {
+                    pipeline.remove(identifier);
+                } catch (NoSuchElementException ignored) {
+                }
             }
         }
-        injectedChannels.clear();
     }
 
     /**

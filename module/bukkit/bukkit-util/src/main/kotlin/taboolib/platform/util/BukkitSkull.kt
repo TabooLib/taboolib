@@ -8,6 +8,7 @@ import com.mojang.authlib.properties.Property
 import com.mojang.authlib.properties.PropertyMap
 import org.bukkit.Bukkit
 import org.bukkit.Material
+import org.bukkit.OfflinePlayer
 import org.bukkit.inventory.ItemStack
 import org.bukkit.inventory.meta.SkullMeta
 import org.tabooproject.reflex.Reflex.Companion.getProperty
@@ -29,7 +30,7 @@ import java.util.function.Function
 object BukkitSkull {
 
     /** 是否使用 1.12.1 及以上版本 (setOwningPlayer) */
-    private val use12 = runCatching { SkullMeta::class.java.getDeclaredMethod("setOwningPlayer") }.isSuccess
+    private val use12 = runCatching { SkullMeta::class.java.getDeclaredMethod("setOwningPlayer", OfflinePlayer::class.java) }.isSuccess
     /** 是否使用 1.13 及以上版本 (扁平化后) */
     private val use13 = runCatching { Material.PLAYER_HEAD }.isSuccess
     /** 是否使用 1.18.2 及以上版本, 该版本拥有 org.bukkit.profile.PlayerProfile */

@@ -11,18 +11,19 @@ import org.bukkit.inventory.PlayerInventory
 import taboolib.module.ui.ClickType.*
 import taboolib.platform.util.giveItem
 import taboolib.platform.util.isAir
+import java.util.Collections
 import java.util.WeakHashMap
 
 /** 副手快捷键编号（F键） */
 private const val OFFHAND_HOTBAR_BUTTON = -1
 
 /** 记录本次 ClickEvent 内各槽位的限量配置（用于 Shift+点击时统一处理） */
-private val amountConditionLimits = WeakHashMap<ClickEvent, MutableMap<Int, Int>>()
+private val amountConditionLimits: MutableMap<ClickEvent, MutableMap<Int, Int>> = Collections.synchronizedMap(WeakHashMap())
 /** 记录本次 ClickEvent 内各槽位的 condition 规则（用于 Shift+点击时统一处理） */
-private val conditionSlotRules = WeakHashMap<ClickEvent, MutableMap<Int, ConditionRule>>()
-private val lockSlotRules = WeakHashMap<ClickEvent, MutableList<LockRule>>()
+private val conditionSlotRules: MutableMap<ClickEvent, MutableMap<Int, ConditionRule>> = Collections.synchronizedMap(WeakHashMap())
+private val lockSlotRules: MutableMap<ClickEvent, MutableList<LockRule>> = Collections.synchronizedMap(WeakHashMap())
 /** 暂存 Shift+点击需要移动的物品信息（等待收集完限量/条件配置） */
-private val pendingShiftMove = WeakHashMap<ClickEvent, PendingShiftMove>()
+private val pendingShiftMove: MutableMap<ClickEvent, PendingShiftMove> = Collections.synchronizedMap(WeakHashMap())
 /** 限量放入的处理结果 */
 private enum class LimitedPlaceResult { CONTINUE, BLOCKED, PARTIAL }
 
@@ -125,14 +126,15 @@ fun ClickEvent.conditionSlot(rawSlot: Int, condition: (put: ItemStack?, out: Ite
                 }
                 MOVE_TO_OTHER_INVENTORY -> {
                     // 玩家在下方背包 Shift+点击，物品会尝试移入上方容器
-                    if (event.rawSlot >= event.view.topInventory.size) {
+                    val topInv = InventoryViewProxy.getTopInventory(event.view)
+                    if (event.rawSlot >= topInv.size) {
                         // 点击的是下方背包，需要判断物品会移入哪个槽位
                         val clickedItem = event.currentItem
                         if (clickedItem != null && !clickedItem.isAir) {
                             if (pendingShiftMove[this] == null) {
                                 pendingShiftMove[this] = PendingShiftMove(
                                     who = event.whoClicked,
-                                    topInv = event.view.topInventory,
+                                    topInv = topInv,
                                     sourceInv = event.clickedInventory,
                                     sourceSlot = event.slot,
                                     item = clickedItem.clone(),
@@ -150,10 +152,10 @@ fun ClickEvent.conditionSlot(rawSlot: Int, condition: (put: ItemStack?, out: Ite
                     }
                 }
                 COLLECT_TO_CURSOR -> {
-                    if (event.cursor?.isSimilar(event.view.getItem(rawSlot)) == true) {
+                    val slotItem = InventoryViewProxy.getItem(event.view, rawSlot)
+                    if (event.cursor?.isSimilar(slotItem) == true) {
                         val put = null
                         val cursor = event.cursor!!
-                        val slotItem = event.view.getItem(rawSlot)
                         // 计算实际会收集的数量
                         val out = collectToCursorOut(cursor, slotItem)
                         if (!condition(put, out)) {
@@ -239,13 +241,14 @@ fun ClickEvent.amountCondition(rawSlot: Int, amount: Int, failedCallback: () -> 
                 PICKUP_ALL, PICKUP_HALF, PICKUP_ONE, PICKUP_SOME, COLLECT_TO_CURSOR -> {}
                 MOVE_TO_OTHER_INVENTORY -> {
                     // Shift+点击从下方背包移入上方容器
-                    if (event.rawSlot >= event.view.topInventory.size) {
+                    val topInv = InventoryViewProxy.getTopInventory(event.view)
+                    if (event.rawSlot >= topInv.size) {
                         val clickedItem = event.currentItem
                         if (clickedItem != null && !clickedItem.isAir) {
                             if (pendingShiftMove[this] == null) {
                                 pendingShiftMove[this] = PendingShiftMove(
                                     who = event.whoClicked,
-                                    topInv = event.view.topInventory,
+                                    topInv = topInv,
                                     sourceInv = event.clickedInventory,
                                     sourceSlot = event.slot,
                                     item = clickedItem.clone(),
@@ -293,7 +296,7 @@ fun ClickEvent.amountCondition(rawSlot: Int, amount: Int, failedCallback: () -> 
         DRAG -> {
             val event = dragEvent()
             if (rawSlot in event.rawSlots) {
-                if (dragWouldExceedLimit(event.view.getItem(rawSlot), event.newItems[rawSlot], amount)) {
+                if (dragWouldExceedLimit(InventoryViewProxy.getItem(event.view, rawSlot), event.newItems[rawSlot], amount)) {
                     event.isCancelled = true
                     failedCallback()
                     return false
@@ -585,10 +588,10 @@ fun ClickEvent.lockSlots(rawSlots: List<Int>, reverse: Boolean = false) {
             when(event.action) {
                 MOVE_TO_OTHER_INVENTORY -> {
                     // Shift+点击时，检查目标位置
-                    val topSize = event.view.topInventory.size
+                    val topInv = InventoryViewProxy.getTopInventory(event.view)
+                    val topSize = topInv.size
                     if (event.rawSlot >= topSize) {
                         // 从下方背包移入上方容器，检查是否会影响锁定槽位
-                        val topInv = event.view.topInventory
                         val clickedItem = event.currentItem
                         if (clickedItem != null && !clickedItem.isAir) {
                             // 仅检查 Shift+点击实际会填充的槽位，避免空锁定槽位误拦截
@@ -616,10 +619,10 @@ fun ClickEvent.lockSlots(rawSlots: List<Int>, reverse: Boolean = false) {
                     // 双击收集时，检查是否会从不允许的槽位收集
                     val cursor = event.cursor
                     if (cursor != null) {
-                        val topSize = event.view.topInventory.size
+                        val topSize = InventoryViewProxy.getTopInventory(event.view).size
                         // 检查上方容器中是否有不允许交互的槽位会被收集
                         val wouldCollectFromDisallowed = (0 until topSize).any { slot ->
-                            val item = event.view.getItem(slot)
+                            val item = InventoryViewProxy.getItem(event.view, slot)
                             val isDisallowed = if (reverse) slot !in rawSlots else slot in rawSlots
                             item != null && !item.isAir && cursor.isSimilar(item) && isDisallowed
                         }

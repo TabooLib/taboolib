@@ -3,6 +3,7 @@ package taboolib.expansion
 import taboolib.common.io.newFile
 import taboolib.common.platform.ProxyPlayer
 import taboolib.common.platform.function.getDataFolder
+import taboolib.common.platform.function.warning
 import taboolib.library.configuration.ConfigurationSection
 import taboolib.module.database.HostSQL
 import java.io.File
@@ -137,7 +138,7 @@ abstract class PlayerDatabase {
                 setupSQLiteDatabase(newFile(getDataFolder(), sqlitePath))
             }
         } catch (ex: Throwable) {
-            ex.printStackTrace()
+            warning("Failed to initialize PlayerDatabase: ${ex.message}")
             return
         }
     }

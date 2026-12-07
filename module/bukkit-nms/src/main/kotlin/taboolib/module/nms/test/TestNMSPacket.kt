@@ -2,7 +2,6 @@ package taboolib.module.nms.test
 
 import org.bukkit.Bukkit
 import org.tabooproject.reflex.Reflex.Companion.invokeConstructor
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
 import taboolib.common.Test
 import taboolib.common.event.InternalEventBus
@@ -19,7 +18,6 @@ import java.util.concurrent.TimeUnit
  * @author 坏黑
  * @since 2023/8/5 00:56
  */
-@Inject
 object TestNMSPacket : Test() {
 
     var testSend = false

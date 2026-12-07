@@ -17,9 +17,17 @@ internal object CanonicalBridge {
     @Volatile
     private var bridgeClass: Class<*>? = null
 
+    @Volatile
+    private var cachedBypassMiss: Any? = null
+
     /** 只能在 Bridge 注入完成后绑定；重复绑定同一个类是幂等的。 */
     fun bind(type: Class<*>) {
         bridgeClass = type
+        cachedBypassMiss = try {
+            type.getMethod("bypassMiss").invoke(null)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun registerDispatcher(dispatcherClass: Class<*>) {
@@ -87,7 +95,7 @@ internal object CanonicalBridge {
 
     /** Bypass sentinel 必须来自 canonical Bridge，引用身份才能跨插件 ClassLoader 保持一致。 */
     fun bypassMiss(): Any =
-        invokeResult("bypassMiss", emptyArray<Class<*>>()) ?: fallbackBypassMiss
+        cachedBypassMiss ?: invokeResult("bypassMiss", emptyArray<Class<*>>()) ?: fallbackBypassMiss
 
     private fun invoke(name: String, parameterTypes: Array<Class<*>>, vararg args: Any?) {
         invokeResult(name, parameterTypes, *args)

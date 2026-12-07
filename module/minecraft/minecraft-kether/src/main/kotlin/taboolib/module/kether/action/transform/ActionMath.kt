@@ -1,6 +1,5 @@
 package taboolib.module.kether.action.transform
 
-import taboolib.common.Inject
 import taboolib.common5.Coerce
 import taboolib.library.kether.ArgTypes
 import taboolib.library.kether.ParsedAction
@@ -87,7 +86,6 @@ class ActionMath(val type: Type, val array: List<ParsedAction<*>>) : ScriptActio
         return future
     }
 
-    @Inject
     internal companion object {
 
         val math = arrayOf(arrayOf("add", "+"), arrayOf("sub", "-"), arrayOf("mul", "*"), arrayOf("div", "/"))
@@ -131,19 +129,27 @@ class ActionMath(val type: Type, val array: List<ParsedAction<*>>) : ScriptActio
                     check()
                     if (stack.size > 1) {
                         actionFuture { f ->
-                            newFrame(stack[0].action).run<Any>().thenApply { base ->
-                                var num = base.inferType() as Number
-                                fun process(cur: Int) {
-                                    if (cur < stack.size) {
-                                        newFrame(stack[cur].action).run<Any>().thenApply { num2 ->
-                                            num = stack[cur].symbol!!.exec(listOf(num, num2))
-                                            process(cur + 1)
-                                        }.except { f.complete(0) }
-                                    } else {
-                                        f.complete(num)
-                                    }
+                            newFrame(stack[0].action).run<Any>().whenComplete { base, baseErr ->
+                                if (baseErr != null) {
+                                    f.completeExceptionally(baseErr)
+                                    return@whenComplete
                                 }
-                                process(1)
+                                try {
+                                    var num = base.inferType() as Number
+                                    fun process(cur: Int) {
+                                        if (cur < stack.size) {
+                                            newFrame(stack[cur].action).run<Any>().thenApply { num2 ->
+                                                num = stack[cur].symbol!!.exec(listOf(num, num2))
+                                                process(cur + 1)
+                                            }.except { f.complete(0) }
+                                        } else {
+                                            f.complete(num)
+                                        }
+                                    }
+                                    process(1)
+                                } catch (ex: Throwable) {
+                                    f.completeExceptionally(ex)
+                                }
                             }
                         }
                     } else {

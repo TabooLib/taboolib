@@ -14,6 +14,7 @@ import org.tabooproject.reflex.Reflex.Companion.invokeMethod
 import org.tabooproject.reflex.Reflex.Companion.setProperty
 import org.tabooproject.reflex.Reflex.Companion.unsafeInstance
 import taboolib.common.platform.function.submit
+import taboolib.common.reflect.ClassHelper
 import taboolib.common.util.unsafeLazy
 import taboolib.library.xseries.XMaterial
 import taboolib.platform.util.ItemBuilder
@@ -21,12 +22,20 @@ import taboolib.platform.util.buildItem
 import taboolib.platform.util.modifyMeta
 import java.awt.image.BufferedImage
 import java.io.File
+import java.io.InputStream
 import java.lang.reflect.Array
 import java.net.URL
 import java.util.*
 import java.util.concurrent.CompletableFuture
 import javax.imageio.ImageIO
 import kotlin.collections.ArrayList
+
+private fun openMapImageStream(url: URL): InputStream {
+    val connection = url.openConnection()
+    connection.connectTimeout = 10_000
+    connection.readTimeout = 15_000
+    return connection.getInputStream()
+}
 
 /**
  * 创建地图画（堵塞）
@@ -43,7 +52,7 @@ fun buildMap(
     height: Int = 128,
     builder: ItemBuilder.() -> Unit = {}
 ): NMSMap {
-    return NMSMap(URL(url).openStream().use { ImageIO.read(it) }.zoomed(width, height), hand, builder)
+    return NMSMap(openMapImageStream(URL(url)).use { ImageIO.read(it) }.zoomed(width, height), hand, builder)
 }
 
 /**
@@ -62,7 +71,7 @@ fun buildMap(
     builder: ItemBuilder.() -> Unit = {}
 ): CompletableFuture<NMSMap> {
     return CompletableFuture.supplyAsync {
-        NMSMap(url.openStream().use { ImageIO.read(it) }.zoomed(width, height), hand, builder)
+        NMSMap(openMapImageStream(url).use { ImageIO.read(it) }.zoomed(width, height), hand, builder)
     }
 }
 
@@ -209,14 +218,14 @@ class NMSMap(val image: BufferedImage, var hand: Hand = Hand.MAIN, val builder: 
         val classMapData: Class<*> by unsafeLazy {
             try {
                 // 尝试找Spigot的WorldMap.b
-                Class.forName("net.minecraft.world.level.saveddata.maps.WorldMap\$b")
+                ClassHelper.getClass("net.minecraft.world.level.saveddata.maps.WorldMap\$b")
             } catch (e: ClassNotFoundException) {
                 // 没有找到Spigot的WorldMap.b，尝试找Paper的MapItemSavedData.MapPatch
-                Class.forName("net.minecraft.world.level.saveddata.maps.MapItemSavedData\$MapPatch")
+                ClassHelper.getClass("net.minecraft.world.level.saveddata.maps.MapItemSavedData\$MapPatch")
             }
         }
         // 高版本把MapId改成了，这个东西主要是对1.20+的兼容
-        val classMapId: Class<*> by unsafeLazy { Class.forName("net.minecraft.world.level.saveddata.maps.MapId") }
+        val classMapId: Class<*> by unsafeLazy { ClassHelper.getClass("net.minecraft.world.level.saveddata.maps.MapId") }
     }
 
     val mapRenderer = object : MapRenderer() {

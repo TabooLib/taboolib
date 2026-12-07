@@ -38,6 +38,11 @@ fun <T> combinationParser(builder: ParserHolder.(Instance) -> App<Mu, Action<T>>
     return ScriptActionParser { parser.resolve<T>(this) }
 }
 
+internal fun <T> lazyCombinationParser(builder: ParserHolder.(Instance) -> App<Mu, Action<T>>): ScriptActionParser<T> {
+    val parser by lazy { build(builder(ParserHolder, instance())) }
+    return ScriptActionParser { parser.resolve<T>(this) }
+}
+
 /**
  * 从字符串创建 Script 对象
  */

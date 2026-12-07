@@ -20,9 +20,13 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
     /** 结果处理器 */
     internal val processors = ArrayList<ResultProcessor>()
 
+    @Volatile
+    private var connectionInitialized = false
+
     /** 数据库连接 */
     internal val connection by unsafeLazy {
         dataSource.connection.also { connection ->
+            connectionInitialized = true
             if (transaction) {
                 connection.autoCommit = false
             }
@@ -36,68 +40,75 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
 
     /** 创建表 */
     open fun createTable(checkExists: Boolean = true) {
-        setupQuoter()
-        if (table.name.isBlank()) error("Table name is blank")
-        executeUpdate(table.generateCreateQuery(checkExists))
-        // PostgreSQL：为标记了 KEY/UNIQUE 的列创建独立索引
-        if (table.host is HostPostgreSQL) {
-            table.columns.filterIsInstance<ColumnPostgreSQL>().forEach { col ->
-                if (col.options.contains(ColumnOptionPostgreSQL.KEY)) {
-                    val indexName = "idx_${table.name.replace('.', '_')}_${col.name}"
-                    val sql = "CREATE INDEX IF NOT EXISTS ${indexName.asFormattedColumnName()} ON ${table.name.asFormattedColumnName()} (${col.name.asFormattedColumnName()})"
-                    executeUpdate(sql)
-                }
-                if (col.options.contains(ColumnOptionPostgreSQL.UNIQUE)) {
-                    val indexName = "uk_${table.name.replace('.', '_')}_${col.name}"
-                    val sql = "CREATE UNIQUE INDEX IF NOT EXISTS ${indexName.asFormattedColumnName()} ON ${table.name.asFormattedColumnName()} (${col.name.asFormattedColumnName()})"
-                    executeUpdate(sql)
+        withQuoterForHost(table.host) {
+            if (table.name.isBlank()) error("Table name is blank")
+            executeUpdate(table.generateCreateQuery(checkExists))
+            // PostgreSQL：为标记了 KEY/UNIQUE 的列创建独立索引
+            if (table.host is HostPostgreSQL) {
+                table.columns.filterIsInstance<ColumnPostgreSQL>().forEach { col ->
+                    if (col.options.contains(ColumnOptionPostgreSQL.KEY)) {
+                        val indexName = "idx_${table.name.replace('.', '_')}_${col.name}"
+                        val sql = "CREATE INDEX IF NOT EXISTS ${indexName.asFormattedColumnName()} ON ${table.name.asFormattedColumnName()} (${col.name.asFormattedColumnName()})"
+                        executeUpdate(sql)
+                    }
+                    if (col.options.contains(ColumnOptionPostgreSQL.UNIQUE)) {
+                        val indexName = "uk_${table.name.replace('.', '_')}_${col.name}"
+                        val sql = "CREATE UNIQUE INDEX IF NOT EXISTS ${indexName.asFormattedColumnName()} ON ${table.name.asFormattedColumnName()} (${col.name.asFormattedColumnName()})"
+                        executeUpdate(sql)
+                    }
                 }
             }
+            // 创建表的同时创建索引
+            table.indices.forEach { createIndex(it) }
         }
-        // 创建表的同时创建索引
-        table.indices.forEach { createIndex(it) }
     }
 
     /** 创建索引 */
     open fun createIndex(index: Index) {
-        setupQuoter()
-        if (table.name.isBlank()) error("Table name is blank")
-        table.generateCreateIndexQuery(index)?.also { executeUpdate(it) }
+        withQuoterForHost(table.host) {
+            if (table.name.isBlank()) error("Table name is blank")
+            table.generateCreateIndexQuery(index)?.also { executeUpdate(it) }
+        }
     }
 
     /** 查询数据 */
     open fun select(func: ActionSelect.() -> Unit): ResultProcessor {
-        setupQuoter()
-        val action = ActionSelect(table.name).also(func)
-        return executeQuery(action.query, action)
+        return withQuoterForHost(table.host) {
+            val action = ActionSelect(table.name).also(func)
+            executeQuery(action.query, action)
+        }
     }
 
     /** 更新数据 */
     open fun update(func: ActionUpdate.() -> Unit = {}): ResultProcessor {
-        setupQuoter()
-        val action = ActionUpdate(table.name).also(func)
-        return executeUpdate(action.query, action)
+        return withQuoterForHost(table.host) {
+            val action = ActionUpdate(table.name).also(func)
+            executeUpdate(action.query, action)
+        }
     }
 
     /** 删除数据 */
     open fun delete(func: ActionDelete.() -> Unit = {}): ResultProcessor {
-        setupQuoter()
-        val action = ActionDelete(table.name).also(func)
-        return executeUpdate(action.query, action)
+        return withQuoterForHost(table.host) {
+            val action = ActionDelete(table.name).also(func)
+            executeUpdate(action.query, action)
+        }
     }
 
     /** 插入数据 */
     open fun insert(vararg keys: String, func: ActionInsert.() -> Unit = {}): ResultProcessor {
-        setupQuoter()
-        val action = ActionInsert(table.name, arrayOf(*keys)).also(func)
-        return executeUpdate(action.query, action)
+        return withQuoterForHost(table.host) {
+            val action = ActionInsert(table.name, arrayOf(*keys)).also(func)
+            executeUpdate(action.query, action)
+        }
     }
 
     /** 插入数据 */
     open fun insert(keys: List<String>, func: ActionInsert.() -> Unit = {}): ResultProcessor {
-        setupQuoter()
-        val action = ActionInsert(table.name, keys.toTypedArray()).also(func)
-        return executeUpdate(action.query, action)
+        return withQuoterForHost(table.host) {
+            val action = ActionInsert(table.name, keys.toTypedArray()).also(func)
+            executeUpdate(action.query, action)
+        }
     }
 
     /** 执行查询语句 */
@@ -110,8 +121,10 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
                         statement.executeQuery().use { func(it) }.also { action?.callFinally(statement, connection) }
                     }
                 } catch (ex: SQLException) {
-                    warning("Query: $query")
-                    warning("Parameters (${action?.elements?.size ?: 0}): ${action?.elements}")
+                    runCatching {
+                        warning("Query: $query")
+                        warning("Parameters (${action?.elements?.size ?: 0}): ${action?.elements}")
+                    }
                     throw ex
                 }
             }
@@ -127,8 +140,10 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
                     statement.executeUpdate().also { action?.callFinally(statement, connection) }
                 }
             } catch (ex: SQLException) {
-                warning("Query: $query")
-                warning("Parameters (${action?.elements?.size ?: 0}): ${action?.elements}")
+                runCatching {
+                    warning("Query: $query")
+                    warning("Parameters (${action?.elements?.size ?: 0}): ${action?.elements}")
+                }
                 throw ex
             }
         }.also { processors += it }
@@ -147,19 +162,36 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
                 // 提交事务
                 connection.commit()
                 Result.success(Unit)
-            } catch (e: SQLException) {
+            } catch (e: Throwable) {
                 // 回滚事务
                 try {
                     connection.rollback()
                 } catch (ex: Throwable) {
-                    ex.printStackTrace()
+                    e.addSuppressed(ex)
                 }
-                Result.failure(e)
+                if (e is SQLException) {
+                    Result.failure(e)
+                } else {
+                    throw e
+                }
             } finally {
-                connection.close()
+                close()
             }
         } else {
             error("transaction is not enabled")
+        }
+    }
+
+    internal fun rollbackAndClose() {
+        if (!connectionInitialized) {
+            return
+        }
+        try {
+            if (!connection.autoCommit) {
+                connection.rollback()
+            }
+        } finally {
+            close()
         }
     }
 
@@ -167,7 +199,16 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
      * 关闭链接
      */
     open fun close() {
-        connection.close()
+        if (connectionInitialized) {
+            if (transaction) {
+                runCatching {
+                    if (!connection.isClosed && !connection.autoCommit) {
+                        connection.autoCommit = true
+                    }
+                }
+            }
+            connection.close()
+        }
     }
 
     /**
@@ -242,8 +283,10 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
                             statement.executeQuery().use { func(it) }
                         }
                     } catch (ex: SQLException) {
-                        warning("Query: $sql")
-                        warning("Parameters (2): [${table.name},${index.name}]")
+                        runCatching {
+                            warning("Query: $sql")
+                            warning("Parameters (2): [${table.name},${index.name}]")
+                        }
                         throw ex
                     }
                 }
@@ -267,8 +310,10 @@ open class ExecutableSource(val table: Table<*, *>, var dataSource: DataSource, 
                             statement.executeQuery().use { func(it) }
                         }
                     } catch (ex: SQLException) {
-                        warning("Query: $sql")
-                        warning("Parameters (2): [${table.name},${index.name}]")
+                        runCatching {
+                            warning("Query: $sql")
+                            warning("Parameters (2): [${table.name},${index.name}]")
+                        }
                         throw ex
                     }
                 }

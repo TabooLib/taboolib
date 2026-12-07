@@ -1,7 +1,6 @@
 package taboolib.module.effect.shape;
 
 import kotlin.Unit;
-import taboolib.common.platform.function.ExecutorKt;
 import taboolib.common.util.Location;
 import taboolib.common.util.Vector;
 import taboolib.module.effect.ParticleObj;
@@ -104,13 +103,16 @@ public class FilledCircle extends ParticleObj implements Playable {
 
     @Override
     public void play() {
-        ExecutorKt.submit(false, false, 0, getPeriod(), task -> {
-            if (currentCount > sample) {
+        if (sample <= 0) {
+            return;
+        }
+        submitTask(false, false, 0, getPeriod(), task -> {
+            if (currentCount >= sample) {
                 task.cancel();
                 return Unit.INSTANCE;
             }
-            currentCount++;
             double indices = currentCount + 0.5;
+            currentCount++;
             double r = Math.sqrt(indices / sample);
             double theta = Math.PI * (1 + Math.sqrt(5)) * indices;
             double x = radius * r * Math.cos(theta);
@@ -123,19 +125,20 @@ public class FilledCircle extends ParticleObj implements Playable {
 
     @Override
     public void playNextPoint() {
-        currentCount++;
+        if (sample <= 0) {
+            return;
+        }
+        if (currentCount >= sample) {
+            currentCount = 0;
+        }
         double indices = currentCount + 0.5;
+        currentCount++;
         double r = Math.sqrt(indices / sample);
         double theta = Math.PI * (1 + Math.sqrt(5)) * indices;
         double x = radius * r * Math.cos(theta);
         double z = radius * r * Math.sin(theta);
 
         spawnParticle(getOrigin().clone().add(x, 0, z));
-
-        // 进行重置
-        if (currentCount > sample) {
-            currentCount = 0;
-        }
     }
 
     /**
@@ -163,7 +166,7 @@ public class FilledCircle extends ParticleObj implements Playable {
         final int[] frame = {0};
         final int[] sample = {0};
 
-        ExecutorKt.submit(false, true, 0, 1, task -> {
+        submitTask(false, true, 0, 1, task -> {
             if (frame[0] >= time) {
                 task.cancel();
                 return Unit.INSTANCE;

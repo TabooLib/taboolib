@@ -5,15 +5,15 @@ import me.clip.placeholderapi.events.ExpansionUnregisterEvent
 import org.bukkit.OfflinePlayer
 import org.bukkit.entity.Player
 import org.tabooproject.reflex.ReflexClass
-import taboolib.common.Inject
 import taboolib.common.LifeCycle
+import taboolib.common.TabooLib
 import taboolib.common.inject.ClassVisitor
 import taboolib.common.platform.Awake
 import taboolib.common.platform.function.registerBukkitListener
 import taboolib.common.platform.function.submit
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.unsafeLazy
-import taboolib.platform.BukkitPlugin
-import java.util.function.Supplier
+import taboolib.platform.BukkitPlatform
 
 fun String.replacePlaceholder(): String {
     return try {
@@ -95,8 +95,9 @@ interface PlaceholderExpansion {
     }
 
     @Awake
-    @Inject
     class PlaceholderRegister : ClassVisitor(0) {
+
+        override fun targetSuperTypes(): Set<String> = setOf(PlaceholderExpansion::class.java.name)
 
         val hooked by unsafeLazy {
             runCatching { Class.forName("me.clip.placeholderapi.expansion.PlaceholderExpansion") }.isSuccess
@@ -108,6 +109,10 @@ interface PlaceholderExpansion {
                 if (!expansion.enabled) {
                     return
                 }
+                val ownerCtx = TabooLib.activeContext()
+                val nativePlugin = BukkitPlatform.getNativePlugin(ownerCtx)
+                val authorStr = nativePlugin.description.authors.toString()
+                val versionStr = nativePlugin.description.version
                 object : me.clip.placeholderapi.expansion.PlaceholderExpansion() {
 
                     override fun persist(): Boolean {
@@ -119,28 +124,37 @@ interface PlaceholderExpansion {
                     }
 
                     override fun getAuthor(): String {
-                        return BukkitPlugin.getInstance().description.authors.toString()
+                        return authorStr
                     }
 
                     override fun getVersion(): String {
-                        return BukkitPlugin.getInstance().description.version
+                        return versionStr
                     }
 
                     override fun onPlaceholderRequest(player: Player?, params: String): String {
-                        return expansion.onPlaceholderRequest(player, params)
+                        if (ownerCtx.isClosed) return ""
+                        return ScopedContext.callWith(ownerCtx) { expansion.onPlaceholderRequest(player, params) }
                     }
 
                     override fun onRequest(player: OfflinePlayer?, params: String): String {
-                        return expansion.onPlaceholderRequest(player, params)
+                        if (ownerCtx.isClosed) return ""
+                        return ScopedContext.callWith(ownerCtx) { expansion.onPlaceholderRequest(player, params) }
                     }
                 }.also { papiExpansion ->
+                    ownerCtx.addCloseable(AutoCloseable {
+                        runCatching { papiExpansion.unregister() }
+                    })
                     // 自动重载
                     if (expansion.autoReload) {
-                        registerBukkitListener(ExpansionUnregisterEvent::class.java) {
-                            if (it.expansion == papiExpansion) {
-                                submit { papiExpansion.register() }
+                        registerBukkitListener(ExpansionUnregisterEvent::class.java, func = {
+                            if (it.expansion == papiExpansion && !ownerCtx.isClosed) {
+                                submit(executor = {
+                                    if (!ownerCtx.isClosed) {
+                                        papiExpansion.register()
+                                    }
+                                }, ctx = ownerCtx)
                             }
-                        }
+                        }, ctx = ownerCtx)
                     }
                 }.register()
             }

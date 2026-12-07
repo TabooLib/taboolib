@@ -133,8 +133,8 @@ object IncisionAccessor {
     // ---- 缓存解析 ----
 
     fun resolveField(ownerClass: Class<*>, name: String): ResolvedField {
-        val key = FieldKey(ownerClass, name)
-        fieldCache[key]?.let { return it }
+        val classFields = fieldCacheByClass.get(ownerClass)
+        classFields[name]?.let { return it }
         var c: Class<*>? = ownerClass
         while (c != null) {
             val f = try { c.getDeclaredField(name) } catch (_: NoSuchFieldException) { null }
@@ -142,7 +142,7 @@ object IncisionAccessor {
                 runCatching { f.isAccessible = true }
                 val desc = Type.getDescriptor(f.type)
                 val r = ResolvedField(f, c, desc)
-                fieldCache.putIfAbsent(key, r)
+                classFields.putIfAbsent(name, r)
                 return r
             }
             c = c.superclass
@@ -151,8 +151,9 @@ object IncisionAccessor {
     }
 
     fun resolveMethod(ownerClass: Class<*>, name: String, descriptor: String?, args: Array<Any?>): ResolvedMethod {
-        val key = MethodKey(ownerClass, name, descriptor ?: argsSignature(args))
-        methodCache[key]?.let { return it }
+        val key = MethodSignatureKey(name, descriptor ?: argsSignature(args))
+        val classMethods = methodCacheByClass.get(ownerClass)
+        classMethods[key]?.let { return it }
         val candidates = collectMethods(ownerClass, name)
         if (candidates.isEmpty()) {
             throw Trauma.Accessor.MethodNotFound(ownerClass.name, name, descriptor, emptyList())
@@ -178,7 +179,7 @@ object IncisionAccessor {
         }
         runCatching { picked.isAccessible = true }
         val r = ResolvedMethod(picked, picked.declaringClass, Type.getMethodDescriptor(picked))
-        methodCache.putIfAbsent(key, r)
+        classMethods.putIfAbsent(key, r)
         return r
     }
 
@@ -231,12 +232,17 @@ object IncisionAccessor {
 
     data class FieldKey(val ownerClass: Class<*>, val name: String)
     data class MethodKey(val ownerClass: Class<*>, val name: String, val descriptorOrArgSig: String)
+    private data class MethodSignatureKey(val name: String, val descriptorOrArgSig: String)
 
     class ResolvedField(val field: Field, val declaringClass: Class<*>, val descriptor: String)
     class ResolvedMethod(val method: Method, val declaringClass: Class<*>, val descriptor: String)
 
-    private val fieldCache = ConcurrentHashMap<FieldKey, ResolvedField>()
-    private val methodCache = ConcurrentHashMap<MethodKey, ResolvedMethod>()
+    private val fieldCacheByClass = object : ClassValue<ConcurrentHashMap<String, ResolvedField>>() {
+        override fun computeValue(type: Class<*>) = ConcurrentHashMap<String, ResolvedField>()
+    }
+    private val methodCacheByClass = object : ClassValue<ConcurrentHashMap<MethodSignatureKey, ResolvedMethod>>() {
+        override fun computeValue(type: Class<*>) = ConcurrentHashMap<MethodSignatureKey, ResolvedMethod>()
+    }
 }
 
 /**

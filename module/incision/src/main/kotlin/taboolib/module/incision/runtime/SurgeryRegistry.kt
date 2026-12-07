@@ -28,7 +28,11 @@ object SurgeryRegistry {
             throw Trauma.Declaration.DuplicateId(id, prev.javaClass.name)
         }
         for (t in suture.targets) {
-            byTarget.computeIfAbsent(t.signature) { CopyOnWriteArrayList() }.add(suture)
+            byTarget.compute(t.signature) { _, existing ->
+                val list = existing ?: CopyOnWriteArrayList()
+                list.add(suture)
+                list
+            }
         }
         Forensics.debug("register id=$id targets=${suture.targets}")
     }
@@ -36,7 +40,10 @@ object SurgeryRegistry {
     fun unregister(id: String): Boolean {
         val s = byId.remove(id) ?: return false
         for (t in s.targets) {
-            byTarget[t.signature]?.remove(s)
+            byTarget.computeIfPresent(t.signature) { _, list ->
+                list.remove(s)
+                if (list.isEmpty()) null else list
+            }
         }
         return true
     }

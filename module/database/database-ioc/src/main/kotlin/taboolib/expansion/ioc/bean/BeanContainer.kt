@@ -1,7 +1,11 @@
 package taboolib.expansion.ioc.bean
 
+import taboolib.common.TabooLib
+import taboolib.common.platform.Platform
 import taboolib.common.platform.function.debug
+import taboolib.common.platform.function.runningPlatform
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.ContextKey
 import taboolib.expansion.DataMapper
 import taboolib.expansion.ioc.annotation.Component
 import taboolib.expansion.ioc.annotation.PostConstruct
@@ -21,16 +25,32 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object BeanContainer {
 
+    private class State {
+        val definitions = ConcurrentHashMap<Class<*>, BeanDefinition>()
+        val singletons = ConcurrentHashMap<Class<*>, Any>()
+        var initOrder: List<Class<*>> = emptyList()
+        @Volatile
+        var initialized = false
+    }
+
+    private val STATE_KEY = ContextKey.of<State>("IoC.BeanContainer.state")
+
+    private fun currentState(): State {
+        return TabooLib.activeContext().getOrPut(STATE_KEY) { State() }
+    }
+
     /** 所有已注册的 BeanDefinition */
-    val definitions = ConcurrentHashMap<Class<*>, BeanDefinition>()
+    val definitions: ConcurrentHashMap<Class<*>, BeanDefinition>
+        get() = currentState().definitions
 
     /** SINGLETON 实例缓存 */
-    val singletons = ConcurrentHashMap<Class<*>, Any>()
+    val singletons: ConcurrentHashMap<Class<*>, Any>
+        get() = currentState().singletons
 
     /** 是否已初始化 */
-    @Volatile
-    var initialized = false
-        private set
+    var initialized: Boolean
+        get() = currentState().initialized
+        private set(value) { currentState().initialized = value }
 
     /**
      * 注册一个 @Component 类。
@@ -47,11 +67,6 @@ object BeanContainer {
         val managedDataType = if (PlayerOperator::class.java.isAssignableFrom(clazz)) {
             extractSuperclassGenericType(clazz, PlayerOperator::class.java)
         } else null
-
-        if (scope == BeanScope.PLAYER && isData && !PlayerData::class.java.isAssignableFrom(clazz)) {
-            warning("[IoC] PLAYER 作用域的数据类 ${clazz.name} 必须继承 PlayerData")
-            return
-        }
 
         val deps = resolveDependencies(clazz)
         val postConstruct = clazz.declaredMethods.firstOrNull { it.isAnnotationPresent(PostConstruct::class.java) }
@@ -90,6 +105,7 @@ object BeanContainer {
         // 拓扑排序 SINGLETON
         val singletonDefs = definitions.values.filter { it.scope == BeanScope.SINGLETON }
         val sorted = topologicalSort(singletonDefs)
+        currentState().initOrder = sorted.map { it.type }
         debug("[IoC] SINGLETON 初始化顺序: ${sorted.map { it.type.simpleName }}")
 
         // 二阶段初始化：先全部 new
@@ -104,8 +120,8 @@ object BeanContainer {
             def.postConstruct?.invoke(instance)
         }
 
-        // 为已在线的玩家加载 PLAYER 作用域 Bean
-        if (definitions.values.any { it.scope == BeanScope.PLAYER }) {
+        // 为已在线的玩家加载 PLAYER 作用域 Bean（仅 Bukkit 平台）
+        if (runningPlatform == Platform.BUKKIT && definitions.values.any { it.scope == BeanScope.PLAYER }) {
             PlayerScope.loadOnlinePlayers()
         }
         debug("[IoC] 容器初始化完成")
@@ -136,11 +152,25 @@ object BeanContainer {
      * 关闭容器。
      */
     fun shutdown() {
-        // 1. 关闭玩家作用域
-        PlayerScope.shutdown()
-        // 2. SINGLETON @PreDestroy
-        for (def in definitions.values.filter { it.scope == BeanScope.SINGLETON }) {
-            val instance = singletons[def.type] ?: continue
+        val state = currentState()
+        // 1. 关闭玩家作用域（仅 Bukkit 平台）
+        if (runningPlatform == Platform.BUKKIT) {
+            PlayerScope.shutdown()
+        }
+        // 2. 按初始化逆序执行 SINGLETON @PreDestroy
+        val visited = HashSet<Class<*>>()
+        for (type in state.initOrder.asReversed()) {
+            visited += type
+            val def = state.definitions[type] ?: continue
+            val instance = state.singletons[type] ?: continue
+            try {
+                def.preDestroy?.invoke(instance)
+            } catch (e: Exception) {
+                warning("[IoC] @PreDestroy 执行失败: ${def.type.name} - ${e.message}")
+            }
+        }
+        for (def in state.definitions.values.filter { it.scope == BeanScope.SINGLETON && it.type !in visited }) {
+            val instance = state.singletons[def.type] ?: continue
             try {
                 def.preDestroy?.invoke(instance)
             } catch (e: Exception) {
@@ -150,9 +180,10 @@ object BeanContainer {
         // 3. 关闭持久化层
         PersistenceManager.shutdown()
         // 4. 清理
-        singletons.clear()
-        definitions.clear()
-        initialized = false
+        state.singletons.clear()
+        state.definitions.clear()
+        state.initOrder = emptyList()
+        state.initialized = false
     }
 
     /**

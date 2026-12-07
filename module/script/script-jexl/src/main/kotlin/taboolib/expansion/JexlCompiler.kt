@@ -3,7 +3,6 @@ package taboolib.expansion
 import org.apache.commons.jexl3.JexlBuilder
 import org.apache.commons.jexl3.JexlEngine
 import org.apache.commons.jexl3.MapContext
-import taboolib.common.util.unsafeLazy
 
 /**
  * TabooLib
@@ -20,7 +19,7 @@ class JexlCompiler {
         .cacheThreshold(64)  // 设置合适的缓存阈值
         .collectMode(0)      // 如果不需要变量收集，关闭它
 
-    internal val jexlEngine: JexlEngine by unsafeLazy { jexlBuilder.create() }
+    internal val jexlEngine: JexlEngine by lazy { jexlBuilder.create() }
 
     /**
      * 是否启用 Ant 风格模式
@@ -99,6 +98,14 @@ class JexlCompiler {
     /** 设置堆栈大小 */
     fun stackOverflow(size: Int): JexlCompiler {
         jexlBuilder.stackOverflow(size)
+        return this
+    }
+
+    /** 设置类加载器 */
+    fun loader(classLoader: ClassLoader?): JexlCompiler {
+        if (classLoader != null) {
+            jexlBuilder.loader(classLoader)
+        }
         return this
     }
 

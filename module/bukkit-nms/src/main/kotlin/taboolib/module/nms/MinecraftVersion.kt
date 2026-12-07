@@ -2,9 +2,8 @@ package taboolib.module.nms
 
 import org.bukkit.Bukkit
 import org.tabooproject.reflex.Reflex
-import taboolib.common.Inject
+import taboolib.boot.Environment
 import taboolib.common.LifeCycle
-import taboolib.common.PrimitiveSettings
 import taboolib.common.UnsupportedVersionException
 import taboolib.common.io.isDevelopmentMode
 import taboolib.common.platform.Awake
@@ -17,10 +16,9 @@ import taboolib.common.util.t
 import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.remap.RemapReflexPaper
 import taboolib.module.nms.remap.RemapReflexSpigot
-import taboolib.platform.bukkit.Exchanges
 import java.io.FileInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
-@Inject
 @PlatformSide(Platform.BUKKIT)
 object MinecraftVersion {
 
@@ -198,29 +196,41 @@ object MinecraftVersion {
         majorLegacy >= 11904
     }
 
+    @Volatile
+    private var spigotMappingCache: Mapping? = null
+
+    @Volatile
+    private var paperMappingCache: Mapping? = null
+
+    private val spigotMappingLock = Any()
+    private val paperMappingLock = Any()
+    private val reflexRemapperRegistered = AtomicBoolean(false)
+
     /**
      * 当前运行版本的 Spigot 映射文件
      */
-    val spigotMapping by unsafeLazy {
-        // 如果已被其他插件加载，直接从内存中读取
-        if (Exchanges.MAPPING_SPIGOT in Exchanges) {
-            Mapping.exchange(Exchanges.MAPPING_SPIGOT)
-        } else {
-            if (isUnobfuscated) {
-                Mapping().exchange(Exchanges.MAPPING_SPIGOT)
-            } else {
-                val current = SpigotMapping.current
-                if (current == null) {
-                    disablePlugin()
-                    throw UnsupportedVersionException()
+    val spigotMapping: Mapping
+        get() {
+            spigotMappingCache?.let { return it }
+            synchronized(spigotMappingLock) {
+                spigotMappingCache?.let { return it }
+                val loaded = if (isUnobfuscated) {
+                    Mapping()
+                } else {
+                    val current = SpigotMapping.current
+                    if (current == null) {
+                        disablePlugin()
+                        throw UnsupportedVersionException()
+                    }
+                    Mapping.spigot(
+                        FileInputStream("assets/${current.combined.substring(0, 2)}/${current.combined}"),
+                        FileInputStream("assets/${current.fields.substring(0, 2)}/${current.fields}"),
+                    )
                 }
-                Mapping.spigot(
-                    FileInputStream("assets/${current.combined.substring(0, 2)}/${current.combined}"),
-                    FileInputStream("assets/${current.fields.substring(0, 2)}/${current.fields}"),
-                ).exchange(Exchanges.MAPPING_SPIGOT)
+                spigotMappingCache = loaded
+                return loaded
             }
         }
-    }
 
     /**
      * 当前运行版本的 Paper 映射文件
@@ -277,15 +287,22 @@ object MinecraftVersion {
      * 这么做是为了让用户可以在 1.17+ 只通过 Mojang Deobf 而不是 Spigot Deobf 编写 nms 代码，
      * 而不需要同时为了兼容 26.1 和低版本，编写两套代码。
      */
-    val paperMapping by unsafeLazy {
-        // 如果已被其他插件加载，直接从内存中读取
-        if (Exchanges.MAPPING_PAPER in Exchanges) {
-            Mapping.exchange(Exchanges.MAPPING_PAPER)
-        } else {
-            // 非混淆服务端（26.1+）不再附带 reobf.tiny，但 NMSProxy 实现类仍使用 Spigot 类名编译，
-            // 需要加载最后一个混淆版本（1.21.11）的映射来转译类名。
-            (if (isUnobfuscated) Mapping.paper("1.21.11") else Mapping.paper()).exchange(Exchanges.MAPPING_PAPER)
+    val paperMapping: Mapping
+        get() {
+            paperMappingCache?.let { return it }
+            synchronized(paperMappingLock) {
+                paperMappingCache?.let { return it }
+                // 非混淆服务端（26.1+）不再附带 reobf.tiny，但 NMSProxy 实现类仍使用 Spigot 类名编译，
+                // 需要加载最后一个混淆版本（1.21.11）的映射来转译类名。
+                val loaded = if (isUnobfuscated) Mapping.paper("1.21.11") else Mapping.paper()
+                paperMappingCache = loaded
+                return loaded
+            }
         }
+
+    internal fun overrideMappings(spigot: Mapping?, paper: Mapping?) {
+        spigotMappingCache = spigot
+        paperMappingCache = paper
     }
 
     /**
@@ -352,7 +369,7 @@ object MinecraftVersion {
                     """.t()
                 )
                 // 仅在非开发模式下禁用插件
-                if (!isDevelopmentMode && PrimitiveSettings.IS_DISABLE_ON_SKIPPED_VERSION) disablePlugin()
+                if (!isDevelopmentMode && Environment.isDisableOnSkippedVersion()) disablePlugin()
             } else {
                 warning(
                     """
@@ -361,13 +378,32 @@ object MinecraftVersion {
                     """.t()
                 )
                 // 仅在非开发模式下禁用插件
-                if (!isDevelopmentMode && PrimitiveSettings.IS_DISABLE_ON_UNSUPPORTED_VERSION) disablePlugin()
+                if (!isDevelopmentMode && Environment.isDisableOnUnsupportedVersion()) disablePlugin()
             }
         }
-        // 在 Bukkit 平台下，注册 Reflex 重定向实现
+        // 在 Bukkit 平台下，注册 Reflex 重定向实现（全服共享核仅注册一次）
         // 如果是非混淆服务端（26.1+），则不注册
-        if (runningPlatform == Platform.BUKKIT && !isUnobfuscated) {
+        if (runningPlatform == Platform.BUKKIT && !isUnobfuscated && reflexRemapperRegistered.compareAndSet(false, true)) {
             Reflex.remapper.add(if (isUniversalCraftBukkit) RemapReflexPaper() else RemapReflexSpigot())
+            // 利用服务端加载世界空窗在守护线程预热映射表及 O(1) 类名索引，避免 onEnable 同步解析阻塞主线程
+            Thread({
+                if (isUniversal) {
+                    runCatching {
+                        val pm = paperMapping
+                        pm.fieldsForClass("")
+                        pm.methodsForClass("")
+                    }
+                }
+                runCatching {
+                    val sm = spigotMapping
+                    sm.fieldsForClass("")
+                    sm.methodsForClass("")
+                }
+            }, "TabooLib-NMS-MappingPreload").apply {
+                isDaemon = true
+                priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY)
+                start()
+            }
         }
     }
 }

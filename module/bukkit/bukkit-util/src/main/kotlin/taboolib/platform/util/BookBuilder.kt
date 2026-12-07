@@ -2,6 +2,7 @@
 
 package taboolib.platform.util
 
+import net.md_5.bungee.chat.ComponentSerializer
 import org.bukkit.Bukkit
 import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
@@ -108,16 +109,32 @@ open class BookBuilder : ItemBuilder(XMaterial.WRITTEN_BOOK) {
             author = this@BookBuilder.author
             bookPages.forEach {
                 if (it.raw) {
-                    var pages = getProperty<MutableList<Any>>("pages")
-                    if (pages == null) {
-                        pages = ArrayList()
-                        setProperty("pages", pages)
+                    // 优先走 Spigot/Paper 官方 BaseComponent API（兼容 1.13+ 及 Paper 1.20.5+ Adventure）
+                    val addedBySpigot = try {
+                        spigot().addPage(ComponentSerializer.parse(it.text))
+                        true
+                    } catch (_: LinkageError) {
+                        false
+                    } catch (_: UnsupportedOperationException) {
+                        false
                     }
-                    try {
-                        getProperty<Boolean>("resolved")
-                        pages += it.text
-                    } catch (ex: NoSuchFieldException) {
-                        pages += classChatSerializer.invokeMethod<Any>("a", it.text, isStatic = true)!!
+                    if (!addedBySpigot) {
+                        var pages = getProperty<MutableList<Any>>("pages")
+                        if (pages == null) {
+                            pages = ArrayList()
+                            setProperty("pages", pages)
+                        }
+                        try {
+                            getProperty<Boolean>("resolved")
+                            pages += it.text
+                        } catch (ex: NoSuchFieldException) {
+                            val obcVersion = Bukkit.getServer().javaClass.name.split('.').getOrNull(3)
+                            if (obcVersion != null && obcVersion.startsWith('v')) {
+                                pages += classChatSerializer.invokeMethod<Any>("a", it.text, isStatic = true)!!
+                            } else {
+                                addPage(it.text)
+                            }
+                        }
                     }
                 } else {
                     addPage(it.text)

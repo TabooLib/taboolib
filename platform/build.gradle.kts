@@ -1,3 +1,1 @@
-gradle.buildFinished {
-    buildDir.deleteRecursively()
-}
+// 聚合父模块仅用于目录分组，保持空白配置以避免废弃构建钩子破坏 Configuration Cache。

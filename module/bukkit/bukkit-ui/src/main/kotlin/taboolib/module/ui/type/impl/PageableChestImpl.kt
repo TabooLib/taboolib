@@ -4,7 +4,6 @@ import org.bukkit.Material
 import org.bukkit.entity.Player
 import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.ItemStack
-import taboolib.common.util.subList
 import taboolib.module.ui.ClickEvent
 import taboolib.module.ui.type.PageableChest
 import taboolib.module.ui.virtual.VirtualInventory
@@ -176,7 +175,7 @@ open class PageableChestImpl<T>(title: String) : ChestImpl(title), PageableChest
                 refresh()
             } else if (roll) {
                 // 若循环翻页, 则跳转到最后一页
-                page = maxPage - 1
+                page = (maxPage - 1).coerceAtLeast(0)
                 refresh()
             }
         }
@@ -220,10 +219,12 @@ open class PageableChestImpl<T>(title: String) : ChestImpl(title), PageableChest
 
         // 本次页面所使用的元素缓存
         val elementMap = hashMapOf<Int, T>()
-        val elementItems = subList(elementsCache, page * menuSlots.size, (page + 1) * menuSlots.size)
+        val from = (page * menuSlots.size).coerceIn(0, elementsCache.size)
+        val to = ((page + 1) * menuSlots.size).coerceIn(from, elementsCache.size)
+        val elementItems = elementsCache.subList(from, to)
 
-        // 计算最大页数
-        maxPage = elementsCache.size / menuSlots.size
+        // 计算最大页数（向上取整，至少 1 页；避免空槽位除零与非整除漏尾页）
+        maxPage = if (menuSlots.isEmpty() || elementsCache.isEmpty()) 1 else (elementsCache.size + menuSlots.size - 1) / menuSlots.size
 
         /**
          * 构建事件处理函数
@@ -261,6 +262,6 @@ open class PageableChestImpl<T>(title: String) : ChestImpl(title), PageableChest
      * 是否存在下一页
      */
     private fun isNext(page: Int, size: Int, entry: Int): Boolean {
-        return size / entry.toDouble() > page + 1
+        return entry > 0 && size / entry.toDouble() > page + 1
     }
 }

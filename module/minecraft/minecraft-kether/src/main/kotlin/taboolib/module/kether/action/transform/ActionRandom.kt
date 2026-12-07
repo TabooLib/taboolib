@@ -1,6 +1,5 @@
 package taboolib.module.kether.action.transform
 
-import taboolib.common.Inject
 import taboolib.common.util.random
 import taboolib.common5.Coerce
 import taboolib.library.kether.ParsedAction
@@ -27,16 +26,24 @@ internal class ActionRandom(val from: ParsedAction<*>, val to: ParsedAction<*>, 
                     } else {
                         future.complete(random(Coerce.toDouble(from), Coerce.toDouble(to)))
                     }
-                }
-            }
+                }.whenComplete { _, err -> if (err != null) future.completeExceptionally(err) }
+            }.whenComplete { _, err -> if (err != null) future.completeExceptionally(err) }
         } else {
-            frame.run(action).thenAccept {
-                when (it) {
-                    is Collection<*> -> random(future, it.map { i -> i as Any })
-                    is Array<*> -> random(future, it.map { i -> i as Any })
-                    else -> {
-                        future.complete(if (it?.isInt() == true) random(Coerce.toInteger(it)) else random(0.0, Coerce.toDouble(it)))
+            frame.run(action).whenComplete { value, err ->
+                if (err != null) {
+                    future.completeExceptionally(err)
+                    return@whenComplete
+                }
+                try {
+                    when (value) {
+                        is Collection<*> -> randomNullable(future, value.toList())
+                        is Array<*> -> randomNullable(future, value.toList())
+                        else -> {
+                            future.complete(if (value?.isInt() == true) random(Coerce.toInteger(value)) else random(0.0, Coerce.toDouble(value)))
+                        }
                     }
+                } catch (ex: Throwable) {
+                    future.completeExceptionally(ex)
                 }
             }
         }
@@ -44,10 +51,13 @@ internal class ActionRandom(val from: ParsedAction<*>, val to: ParsedAction<*>, 
     }
 
     fun random(future: CompletableFuture<Any?>, i: List<Any>) {
+        randomNullable(future, i)
+    }
+
+    private fun randomNullable(future: CompletableFuture<Any?>, i: List<Any?>) {
         future.complete(if (i.isEmpty()) null else i[Random.nextInt(i.size)])
     }
 
-    @Inject
     internal companion object {
 
         /**

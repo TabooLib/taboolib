@@ -127,30 +127,4 @@ class RawMessage(val component: ComponentText = Components.empty()) {
     override fun toString(): String {
         return toRawMessage()
     }
-
-    companion object {
-
-        val whitelistTags = arrayOf(
-            // 附魔
-            "ench",
-            // 附魔 1.14
-            "Enchantments",
-            // 附魔书
-            "StoredEnchantments",
-            // 展示
-            "display",
-            // 属性
-            "AttributeModifiers",
-            // 药水
-            "Potion",
-            // 特殊药水
-            "CustomPotionEffects",
-            // 隐藏标签
-            "HideFlags",
-            // 方块标签
-            "BlockEntityTag",
-            // Bukkit 自定义标签
-            "PublicBukkitValues"
-        )
-    }
 }

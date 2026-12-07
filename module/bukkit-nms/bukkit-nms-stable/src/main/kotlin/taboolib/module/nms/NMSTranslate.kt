@@ -17,11 +17,26 @@ import taboolib.module.nms.MinecraftLanguage.LanguageKey.Type
 import taboolib.module.nms.legacy.NMSPotionEffect
 import taboolib.platform.util.buildItem
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 缓存材质,实体,附魔,药水效果原版名
+ * 缓存材质,实体,附魔,药水效果原版名（key = "$locale:$category:$key"）
  */
-private val translate: HashMap<String, String> = HashMap()
+private val translate = ConcurrentHashMap<String, String>()
+
+private fun resolveLanguage(player: Player?): Pair<String, MinecraftLanguage.LanguageFile>? {
+    if (player != null) {
+        val file = player.getMinecraftLanguageFile() ?: return null
+        val locale = try {
+            player.locale
+        } catch (_: NoSuchMethodError) {
+            runCatching { player.getProperty<String>("handle/locale") }.getOrNull() ?: "default"
+        }
+        return locale.lowercase() to file
+    }
+    val file = MinecraftLanguage.getDefaultLanguageFile() ?: return null
+    return "default" to file
+}
 
 /**
  * 获取物品的名称（若存在 displayName 则返回 displayName，反之获取译名）
@@ -35,26 +50,30 @@ fun ItemStack.getName(player: Player? = null): String {
  * 1.12-版本不建议使用
  */
 fun Material.getI18nName(player: Player? = null): String {
-    val name = if (MinecraftVersion.isLowerOrEqual(MinecraftVersion.V1_12)) name + "_${MaterialData(this).data}" else name
-    return translate[name] ?: buildItem(this).getI18nName(player)
+    val (locale, _) = resolveLanguage(player) ?: return "NO_LOCALE"
+    val key = if (MinecraftVersion.isLowerOrEqual(MinecraftVersion.V1_12)) name + "_${MaterialData(this).data}" else name
+    return translate["$locale:item:$key"] ?: buildItem(this).getI18nName(player)
 }
 
 /**
  * 获取 XMaterial 的译名
  */
 fun XMaterial.getI18nName(player: Player? = null): String {
-    return translate[name] ?: parseItem()?.getI18nName(player) ?: "NO_ITEM"
+    val (locale, _) = resolveLanguage(player) ?: return "NO_LOCALE"
+    return translate["$locale:item:$name"] ?: parseItem()?.getI18nName(player) ?: "NO_ITEM"
 }
 
 /**
  * 获取物品的译名
  */
 fun ItemStack.getI18nName(player: Player? = null): String {
-    val file = player?.getMinecraftLanguageFile() ?: MinecraftLanguage.getDefaultLanguageFile() ?: return "NO_LOCALE"
-    val name = if (MinecraftVersion.isLowerOrEqual(MinecraftVersion.V1_12)) type.name + "_${data?.data ?: 0}" else type.name
-    return translate[name] ?: let {
-        val value = file[getLanguageKey()] ?: getLanguageKey().path
-        translate[name] = value
+    val (locale, file) = resolveLanguage(player) ?: return "NO_LOCALE"
+    val key = if (MinecraftVersion.isLowerOrEqual(MinecraftVersion.V1_12)) type.name + "_${data?.data ?: 0}" else type.name
+    val cacheKey = "$locale:item:$key"
+    return translate[cacheKey] ?: let {
+        val langKey = getLanguageKey()
+        val value = file[langKey] ?: langKey.path
+        translate[cacheKey] = value
         value
     }
 }
@@ -70,33 +89,42 @@ fun Entity.getDisplayName(player: Player? = null): String {
  * 获取实体的译名
  */
 fun Entity.getI18nName(player: Player? = null): String {
-    return translate[name] ?: (player?.getMinecraftLanguageFile() ?: MinecraftLanguage.getDefaultLanguageFile())?.let {
-        val value = it[getLanguageKey()] ?: getLanguageKey().path
-        translate[name] = value
+    val (locale, file) = resolveLanguage(player) ?: return "NO_LOCALE"
+    val cacheKey = "$locale:entity:$name"
+    return translate[cacheKey] ?: let {
+        val langKey = getLanguageKey()
+        val value = file[langKey] ?: langKey.path
+        translate[cacheKey] = value
         value
-    } ?: "NO_LOCALE"
+    }
 }
 
 /**
  * 获取附魔的译名
  */
 fun Enchantment.getI18nName(player: Player? = null): String {
-    return translate[name] ?: (player?.getMinecraftLanguageFile() ?: MinecraftLanguage.getDefaultLanguageFile())?.let {
-        val value = it[getLanguageKey()] ?: getLanguageKey().path
-        translate[name] = value
+    val (locale, file) = resolveLanguage(player) ?: return "NO_LOCALE"
+    val cacheKey = "$locale:enchantment:$name"
+    return translate[cacheKey] ?: let {
+        val langKey = getLanguageKey()
+        val value = file[langKey] ?: langKey.path
+        translate[cacheKey] = value
         value
-    } ?: "NO_LOCALE"
+    }
 }
 
 /**
  * 获取药水效果的译名
  */
 fun PotionEffectType.getI18nName(player: Player? = null): String {
-    return translate[name] ?: (player?.getMinecraftLanguageFile() ?: MinecraftLanguage.getDefaultLanguageFile())?.let {
-        val value = it[getLanguageKey()] ?: getLanguageKey().path
-        translate[name] = value
+    val (locale, file) = resolveLanguage(player) ?: return "NO_LOCALE"
+    val cacheKey = "$locale:potion:$name"
+    return translate[cacheKey] ?: let {
+        val langKey = getLanguageKey()
+        val value = file[langKey] ?: langKey.path
+        translate[cacheKey] = value
         value
-    } ?: "NO_LOCALE"
+    }
 }
 
 /**

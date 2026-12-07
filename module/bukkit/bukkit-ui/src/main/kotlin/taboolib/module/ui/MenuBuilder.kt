@@ -5,14 +5,13 @@ import org.bukkit.event.inventory.ClickType
 import org.bukkit.event.inventory.InventoryClickEvent
 import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.ItemStack
-import taboolib.common.Inject
-import taboolib.common.OpenListener
-import taboolib.common.OpenResult
+import taboolib.common.TabooLib
 import taboolib.common.event.InternalEventBus
-import taboolib.common.platform.Awake
-import taboolib.common.platform.Platform
-import taboolib.common.platform.PlatformSide
-import taboolib.common.platform.function.getOpenContainers
+import taboolib.common.event.InternalListener
+import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
+import taboolib.common.runtime.kernel.KernelHooks
+import taboolib.common.runtime.kernel.KernelHostHandler
 import taboolib.module.nms.MinecraftVersion
 import taboolib.module.nms.PacketSendEvent
 import taboolib.module.ui.type.impl.ChestImpl
@@ -21,12 +20,75 @@ import taboolib.module.ui.virtual.VirtualInventory
 import taboolib.module.ui.virtual.inject
 import taboolib.module.ui.virtual.openVirtualInventory
 import taboolib.platform.util.isNotAir
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * 允许在 Vanilla Inventory 中使用 Raw Title
  */
+@Volatile
 var isRawTitleInVanillaInventoryEnabled = false
     private set
+
+private const val RAW_TITLE_HANDLER_ID = "taboolib:bukkit-ui-raw-title"
+private val rawTitleLock = Any()
+private val rawTitleEnabledContexts = Collections.newSetFromMap(IdentityHashMap<PluginContext, Boolean>())
+private var rawTitleWithoutContext = false
+private var rawTitleListener: InternalListener? = null
+private var rawTitleKernelHandlerRegistered = false
+
+private fun registerRawTitleListener(): InternalListener {
+    return InternalEventBus.listen<PacketSendEvent> { e ->
+        if (e.packet.name == "PacketPlayOutOpenWindow" || e.packet.name == "ClientboundOpenScreenPacket") {
+            // 1.20.5 -> d, 不再是 c
+            val field = if (MinecraftVersion.isUniversal) "title" else "c"
+            val plain = InventoryHandler.instance.craftChatMessageToPlain(e.packet.read(field)!!)
+            if (plain.startsWith('{') && plain.endsWith('}')) {
+                e.packet.write(field, InventoryHandler.instance.parseToCraftChatMessage(plain))
+            }
+        }
+    }
+}
+
+private fun ensureRawTitleListenerMountedLocked(preferredHost: PluginContext?) {
+    if (rawTitleListener != null || (!rawTitleWithoutContext && rawTitleEnabledContexts.isEmpty())) {
+        return
+    }
+    val host = KernelHooks.getCurrentHost()?.takeIf { !it.isClosed } ?: preferredHost?.takeIf { !it.isClosed }
+    rawTitleListener = if (host != null) {
+        ScopedContext.callWith(host) { registerRawTitleListener() }
+    } else {
+        registerRawTitleListener()
+    }
+}
+
+private val rawTitleKernelHandler = object : KernelHostHandler {
+    override fun id(): String = RAW_TITLE_HANDLER_ID
+
+    override fun onKernelStart(hostContext: PluginContext) {
+        synchronized(rawTitleLock) {
+            ensureRawTitleListenerMountedLocked(hostContext)
+        }
+    }
+
+    override fun onHostHandoff(oldHost: PluginContext, newHost: PluginContext) {
+        synchronized(rawTitleLock) {
+            rawTitleListener?.cancel()
+            rawTitleListener = null
+            ensureRawTitleListenerMountedLocked(newHost)
+        }
+    }
+
+    override fun onKernelStop(lastHost: PluginContext) {
+        synchronized(rawTitleLock) {
+            rawTitleEnabledContexts.clear()
+            rawTitleWithoutContext = false
+            isRawTitleInVanillaInventoryEnabled = false
+            rawTitleListener?.cancel()
+            rawTitleListener = null
+        }
+    }
+}
 
 /**
  * 允许在 Vanilla Inventory 中使用 Raw Title
@@ -38,38 +100,43 @@ var isRawTitleInVanillaInventoryEnabled = false
  * 虚拟菜单不需要开启该选项
  */
 fun enableRawTitleInVanillaInventory() {
-    // 防止重复注册
-    if (isRawTitleInVanillaInventoryEnabled) {
-        return
+    val ctx = TabooLib.activeContextOrNull()
+    var shouldRegisterKernelHandler = false
+    synchronized(rawTitleLock) {
+        if (ctx != null) {
+            if (ctx.isClosed || !rawTitleEnabledContexts.add(ctx)) {
+                return
+            }
+        } else {
+            if (rawTitleWithoutContext) {
+                return
+            }
+            rawTitleWithoutContext = true
+        }
+        isRawTitleInVanillaInventoryEnabled = true
+        if (!rawTitleKernelHandlerRegistered) {
+            rawTitleKernelHandlerRegistered = true
+            shouldRegisterKernelHandler = true
+        } else {
+            ensureRawTitleListenerMountedLocked(ctx)
+        }
     }
-    isRawTitleInVanillaInventoryEnabled = true
-    // 监听数据包
-    InternalEventBus.listen<PacketSendEvent> { e ->
-        if (e.packet.name == "PacketPlayOutOpenWindow" || e.packet.name == "ClientboundOpenScreenPacket") {
-            // 1.20.5 -> d, 不再是 c
-            val field = if (MinecraftVersion.isUniversal) "title" else "c"
-            val plain = InventoryHandler.instance.craftChatMessageToPlain(e.packet.read(field)!!)
-            if (plain.startsWith('{') && plain.endsWith('}')) {
-                e.packet.write(field, InventoryHandler.instance.parseToCraftChatMessage(plain))
+    if (shouldRegisterKernelHandler) {
+        KernelHooks.registerKernelHandler(rawTitleKernelHandler)
+        synchronized(rawTitleLock) {
+            ensureRawTitleListenerMountedLocked(ctx)
+        }
+    }
+    ctx?.addCloseable(AutoCloseable {
+        synchronized(rawTitleLock) {
+            rawTitleEnabledContexts.remove(ctx)
+            if (!rawTitleWithoutContext && rawTitleEnabledContexts.isEmpty()) {
+                isRawTitleInVanillaInventoryEnabled = false
+                rawTitleListener?.cancel()
+                rawTitleListener = null
             }
         }
-    }
-    // 告知所有 TabooLib 插件，该监听器已被注册
-    getOpenContainers().forEach { it.call("LISTEN_RAW_TITLE_IN_VANILLA_INVENTORY", emptyArray()) }
-}
-
-@Awake
-@Inject
-@PlatformSide(Platform.BUKKIT)
-class RawTitleOpenListener : OpenListener {
-
-    override fun call(name: String, data: Array<out Any>?): OpenResult {
-        if (name == "LISTEN_RAW_TITLE_IN_VANILLA_INVENTORY") {
-            isRawTitleInVanillaInventoryEnabled = true
-            return OpenResult.successful()
-        }
-        return OpenResult.failed()
-    }
+    })
 }
 
 /**

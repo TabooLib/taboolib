@@ -69,7 +69,7 @@ class DefaultSimpleComponent(val source: String): SimpleComponent {
             i++
         }
         // 直接返回单段文本，避免出现 extra 连套两层的问题
-        if (i == 1) {
+        if (i == 1 && lastBlock != null) {
             return lastBlock!!
         }
         return rawMessage

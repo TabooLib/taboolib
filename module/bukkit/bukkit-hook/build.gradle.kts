@@ -1,13 +1,14 @@
 @file:Suppress("GradlePackageUpdate", "VulnerableLibrariesLocal")
 
+
 repositories {
     maven { url = uri("https://jitpack.io") }
 }
 
 dependencies {
-    compileOnly(project(":common"))
-    compileOnly(project(":common-util"))
-    compileOnly(project(":common-platform-api"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-util"))
+    compileOnly(project(":common:common-platform-api"))
     compileOnly(project(":platform:platform-bukkit"))
     // 服务端
     compileOnly("ink.ptms.core:v12004:12004-minimize:universal")

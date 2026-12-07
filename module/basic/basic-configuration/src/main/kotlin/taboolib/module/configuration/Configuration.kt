@@ -270,7 +270,15 @@ interface Configuration : ConfigurationSection {
          * @return T
          */
         inline fun <reified T> deserialize(section: ConfigurationSection, ignoreConstructor: Boolean = false): T {
-            val instance = if (ignoreConstructor) T::class.java.unsafeInstance() as T else T::class.java.invokeConstructor()
+            return deserialize(section, T::class.java, ignoreConstructor)
+        }
+
+        /**
+         * 按目标类型反序列化（非 inline，避免将重定位前的 nightconfig ObjectConverter 内联进消费插件字节码）
+         */
+        @Suppress("UNCHECKED_CAST")
+        fun <T> deserialize(section: ConfigurationSection, clazz: Class<T>, ignoreConstructor: Boolean = false): T {
+            val instance = if (ignoreConstructor) clazz.unsafeInstance() as T else clazz.invokeConstructor()
             ObjectConverter(ignoreConstructor).toObject((section as ConfigSection).root, instance)
             return instance
         }

@@ -4,7 +4,8 @@ import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.commons.Remapper
-import taboolib.common.ClassAppender
+import taboolib.common.TabooLib
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.reflect.ClassHelper
 import taboolib.module.nms.MinecraftVersion
 import taboolib.module.nms.remap.RemapTranslation.Companion.extraTransformers
@@ -207,7 +208,8 @@ open class RemapTranslation : Remapper() {
     private fun hasRuntimeClassInTranslationLoader(name: String): Boolean {
         return translationClassCache.getOrPut(name) {
             try {
-                Class.forName(name, false, ClassAppender.getClassLoader())
+                val loader = ScopedContext.currentOrNull()?.pluginClassLoader ?: TabooLib::class.java.classLoader
+                Class.forName(name, false, loader)
                 true
             } catch (_: Throwable) {
                 false

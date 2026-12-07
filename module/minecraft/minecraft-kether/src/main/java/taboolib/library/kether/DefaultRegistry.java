@@ -1,16 +1,17 @@
 package taboolib.library.kether;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 
 public class DefaultRegistry implements QuestRegistry {
 
-    private final Map<String, Map<String, QuestActionParser>> parsers = new HashMap<>();
-    private final Map<String, BiFunction<QuestContext.Frame, String, String>> processors = new HashMap<>();
+    private final Map<String, Map<String, QuestActionParser>> parsers = new ConcurrentHashMap<>();
+    private final Map<String, BiFunction<QuestContext.Frame, String, String>> processors = new ConcurrentHashMap<>();
 
     @Override
     public void registerAction(String namespace, String id, QuestActionParser parser) {
-        parsers.computeIfAbsent(namespace, i -> new HashMap<>()).put(id, parser);
+        parsers.computeIfAbsent(namespace, i -> new ConcurrentHashMap<>()).put(id, parser);
     }
 
     @Override
@@ -30,7 +31,10 @@ public class DefaultRegistry implements QuestRegistry {
 
     @Override
     public void unregisterAction(String namespace, String id) {
-        Map<String, QuestActionParser> map = parsers.computeIfAbsent(namespace, i -> new HashMap<>());
+        Map<String, QuestActionParser> map = parsers.get(namespace);
+        if (map == null) {
+            return;
+        }
         if (id.equals("*")) {
             map.clear();
         } else {

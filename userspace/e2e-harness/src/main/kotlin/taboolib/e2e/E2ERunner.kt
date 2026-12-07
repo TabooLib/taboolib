@@ -1,6 +1,7 @@
 package taboolib.e2e
 
 import org.bukkit.Bukkit
+import org.tabooproject.reflex.ReflexClass
 import taboolib.common.Test
 import taboolib.common.io.runningClassMap
 import taboolib.common.platform.function.info
@@ -43,7 +44,7 @@ object E2ERunner {
      * 发现所有已加载的 Test 实现类/对象
      */
     fun discoverTests(): List<Test> {
-        val tests = ArrayList<Test>()
+        val tests = LinkedHashMap<String, Test>()
         val classMap = runningClassMap
         for ((name, reflex) in classMap) {
             if (name.contains(".library.") || name.contains(".libs.")) continue
@@ -57,13 +58,28 @@ object E2ERunner {
 
                 val instance = reflex.getInstance() ?: reflex.newInstance()
                 if (instance is Test) {
-                    tests += instance
+                    tests[clazz.name] = instance
                 }
             } catch (ex: Throwable) {
                 warning("[E2E] 无法实例化测试类 $name: ${ex.message}")
             }
         }
-        return tests
+        val loader = E2ERunner::class.java.classLoader
+        for (name in expectedTestClasses) {
+            if (tests.containsKey(name)) continue
+            try {
+                val clazz = Class.forName(name, false, loader)
+                if (Modifier.isAbstract(clazz.modifiers) || clazz.isInterface) continue
+                val reflex = ReflexClass.of(clazz)
+                val instance = reflex.getInstance() ?: reflex.newInstance()
+                if (instance is Test) {
+                    tests[clazz.name] = instance
+                }
+            } catch (ex: Throwable) {
+                warning("[E2E] 无法从共享运行时加载预期测试类 $name: ${ex.message}")
+            }
+        }
+        return tests.values.toList()
     }
 
     /**
@@ -102,9 +118,7 @@ object E2ERunner {
                 warning("[E2E]   [FAIL] E2E:testLoaded:$testName -> ${error.message}")
                 allResults += Test.Failure.of("E2E:testLoaded:$testName", error)
             }
-            // 历史 Exchanges 回归测试必须先于其它 NMS 测试，确保首次加载代理类时仍使用模拟状态。
-            val orderedTests = tests.sortedBy { if (it.javaClass.name == "taboolib.module.nms.test.TestNMSSign") 0 else 1 }
-            for (test in orderedTests) {
+            for (test in tests) {
                 val testName = test.javaClass.simpleName
                 info("[E2E] 运行测试: $testName ...")
                 try {
@@ -142,9 +156,7 @@ object E2ERunner {
                 info("[E2E] taboolib.e2e.exit=true，5 秒后关闭服务端...")
                 submit(delay = 100L) {
                     try {
-                        val serverCls = Class.forName("org.bukkit.Bukkit")
-                        val shutdownMethod = serverCls.getMethod("shutdown")
-                        shutdownMethod.invoke(null)
+                        Bukkit.shutdown()
                     } catch (ex: Throwable) {
                         System.exit(if (suiteResult.failure == 0) 0 else 1)
                     }

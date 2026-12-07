@@ -20,15 +20,6 @@ object InventoryViewProxy {
         InventoryView::class.java.isInterface
     }
 
-    // 此方法不生效
-//    fun HumanEntity.getFixedOpenInventory(): InventoryView {
-//        return if (isInterfaceInventoryView) InventoryViewInterface.getOpenInventory(this) else openInventory
-//    }
-//
-//    fun InventoryEvent.getFixedView(): InventoryView {
-//        return if (isInterfaceInventoryView) InventoryViewInterface.getView(this) else view
-//    }
-
     fun getTopInventory(view: InventoryView): Inventory {
         if (isInterfaceInventoryView) {
             return InventoryViewInterface.getTopInventory(view)
@@ -53,6 +44,7 @@ object InventoryViewProxy {
     fun setCursor(view: InventoryView, item: ItemStack?) {
         if (isInterfaceInventoryView) {
             InventoryViewInterface.setCursor(view, item)
+            return
         }
         view.cursor = item
     }
@@ -76,5 +68,12 @@ object InventoryViewProxy {
             return InventoryViewInterface.getTitle(view)
         }
         return view.title
+    }
+
+    fun getItem(view: InventoryView, slot: Int): ItemStack? {
+        if (isInterfaceInventoryView) {
+            return InventoryViewInterface.getItem(view, slot)
+        }
+        return view.getItem(slot)
     }
 }

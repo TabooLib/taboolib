@@ -26,8 +26,15 @@ public class TwoDProjector {
         this.origin = origin;
         Vector t = n.clone();
         t.setY(t.getY() + 1);
-        this.n1 = n.clone().crossProduct(t).normalize();
-        this.n2 = this.n1.clone().crossProduct(n).normalize();
+        Vector cross = n.clone().crossProduct(t);
+        if (cross.lengthSquared() == 0) {
+            t = n.clone();
+            t.setX(t.getX() + 1);
+            cross = n.clone().crossProduct(t);
+        }
+        this.n1 = cross.lengthSquared() == 0 ? new Vector(0, 0, 0) : cross.normalize();
+        Vector cross2 = this.n1.clone().crossProduct(n);
+        this.n2 = cross2.lengthSquared() == 0 ? new Vector(0, 0, 0) : cross2.normalize();
     }
 
     /**
@@ -41,8 +48,15 @@ public class TwoDProjector {
     public static BiFunction<Double, Double, Location> create2DProjector(Location loc, Vector n) {
         Vector t = n.clone();
         t.setY(t.getY() + 1);
-        Vector n1 = n.clone().crossProduct(t).normalize();
-        Vector n2 = n1.clone().crossProduct(n).normalize();
+        Vector cross = n.clone().crossProduct(t);
+        if (cross.lengthSquared() == 0) {
+            t = n.clone();
+            t.setX(t.getX() + 1);
+            cross = n.clone().crossProduct(t);
+        }
+        Vector n1 = cross.lengthSquared() == 0 ? new Vector(0, 0, 0) : cross.normalize();
+        Vector cross2 = n1.clone().crossProduct(n);
+        Vector n2 = cross2.lengthSquared() == 0 ? new Vector(0, 0, 0) : cross2.normalize();
         return (x, y) -> {
             Vector r = n1.clone().multiply(x).add(n2.clone().multiply(y));
             return loc.clone().add(r);

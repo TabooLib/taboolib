@@ -5,6 +5,8 @@ import javax.sql.DataSource
 
 class Database(val type: Type, val dataSource: DataSource = type.host().createDataSource()) {
 
+    private val keyLocks = ConcurrentHashMap<String, Any>()
+
     init {
         type.tableVar().createTable(dataSource)
     }
@@ -39,18 +41,21 @@ class Database(val type: Type, val dataSource: DataSource = type.host().createDa
      *  如果数据为空则转为删除操作
      */
     operator fun set(user: String, key: String, data: String) {
-        if (data.isEmpty()) {
-            remove(user, key)
-            return
-        }
-        if (get(user, key) == null) {
-            type.tableVar().insert(dataSource, "user", "key", "value") {
-                value(user, key, data)
+        val lock = keyLocks.computeIfAbsent("$user\u0000$key") { Any() }
+        synchronized(lock) {
+            if (data.isEmpty()) {
+                remove(user, key)
+                return
             }
-        } else {
-            type.tableVar().update(dataSource) {
-                set("value", data)
-                where("user" eq user and ("key" eq key))
+            if (get(user, key) == null) {
+                type.tableVar().insert(dataSource, "user", "key", "value") {
+                    value(user, key, data)
+                }
+            } else {
+                type.tableVar().update(dataSource) {
+                    set("value", data)
+                    where("user" eq user and ("key" eq key))
+                }
             }
         }
     }

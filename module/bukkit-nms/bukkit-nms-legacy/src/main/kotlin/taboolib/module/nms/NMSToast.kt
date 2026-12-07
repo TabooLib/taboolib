@@ -20,7 +20,7 @@ import taboolib.module.nms.MinecraftVersion.V1_18
 import taboolib.module.nms.type.Toast
 import taboolib.module.nms.type.ToastBackground
 import taboolib.module.nms.type.ToastFrame
-import taboolib.platform.BukkitPlugin
+import taboolib.platform.BukkitPlatform
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 
@@ -104,14 +104,18 @@ fun Player.sendToast(icon: Material, message: String, frame: ToastFrame = ToastF
     submit {
         // 向服务器注册成就
         val namespaceKey = toastMap.getOrPut(cache) {
-            injectAdvancement(NamespacedKey(BukkitPlugin.getInstance(), "toast_${UUID.randomUUID()}"), jsonToast)
+            injectAdvancement(NamespacedKey(BukkitPlatform.getNativePlugin(), "toast_${UUID.randomUUID()}"), jsonToast)
         }
         // 向玩家注册成就
         awardAdvancement(this@sendToast, namespaceKey)
         // 延迟注销，否则会出问题
         submit(delay = 20) {
-            revokeAdvancement(this@sendToast, namespaceKey)
-            ejectAdvancement(namespaceKey)
+            try {
+                revokeAdvancement(this@sendToast, namespaceKey)
+                ejectAdvancement(namespaceKey)
+            } finally {
+                toastMap.remove(cache, namespaceKey)
+            }
         }
     }
 }

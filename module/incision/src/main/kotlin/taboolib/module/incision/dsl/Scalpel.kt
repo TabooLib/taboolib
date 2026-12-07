@@ -58,8 +58,8 @@ object Scalpel {
 
     /** 线程局部切 — 默认 disable，按线程手动 activate */
     fun threadLocal(block: ScalpelBuilder.() -> Unit): ThreadLocalSuture {
-        verifyCallerIsSurgeryDesk("threadLocal")
-        return ThreadLocalSuture(block)
+        val caller = verifyCallerIsSurgeryDesk("threadLocal")
+        return ThreadLocalSuture(caller, block)
     }
 
     /**
@@ -255,6 +255,9 @@ object Scalpel {
         activeTokens.remove(owner)?.remove()
         if (entries.isEmpty()) {
             activeEntries.remove(owner)
+            taboolib.module.incision.weaver.BridgeClassLoader.INSTANCE.unregisterBodies(
+                taboolib.module.incision.weaver.BridgeClassLoader.bodiesClassName(owner)
+            )
             return backend.isClassLoaded(owner) == false || backend.retransform(owner.replace('/', '.'))
         }
         val targets = buildRuntimeTargets(owner, entries)
@@ -355,14 +358,20 @@ object Scalpel {
         for (i in 2 until stack.size) {
             val name = stack[i].className
             if (name.startsWith("taboolib.module.incision.")) continue
-            // skip kotlin lambda/anonymous classes (contain $) and JDK internals
-            val baseName = name.substringBefore('$')
-            val cls = try {
-                Class.forName(baseName, false, Thread.currentThread().contextClassLoader)
-            } catch (_: Throwable) {
-                try { Class.forName(baseName, false, Scalpel::class.java.classLoader) } catch (_: Throwable) { null }
-            } ?: continue
-            if (cls.getAnnotation(SurgeryDesk::class.java) != null) return cls
+            val activeCl = taboolib.common.TabooLib.activeContextOrNull()?.pluginClassLoader
+            // 逐级沿 `$` 向外查找：既兼容嵌套 `@SurgeryDesk object Outer.Inner`，也兼容 object 内 lambda 帧 `Outer$Inner$foo$1`
+            var candidate: String? = name
+            while (candidate != null) {
+                val cls = (if (activeCl != null) runCatching { Class.forName(candidate, false, activeCl) }.getOrNull() else null)
+                    ?: try {
+                        Class.forName(candidate, false, Thread.currentThread().contextClassLoader)
+                    } catch (_: Throwable) {
+                        try { Class.forName(candidate, false, Scalpel::class.java.classLoader) } catch (_: Throwable) { null }
+                    }
+                if (cls != null && cls.getAnnotation(SurgeryDesk::class.java) != null) return cls
+                val dollar = candidate.lastIndexOf('$')
+                candidate = if (dollar > 0) candidate.substring(0, dollar) else null
+            }
             if (firstExternal == null) firstExternal = name
         }
         throw Trauma.IllegalCallSite(
@@ -396,7 +405,7 @@ class ScalpelProvider internal constructor(
     }
 }
 
-private object TransientCounter {
+internal object TransientCounter {
     private val counter = java.util.concurrent.atomic.AtomicLong(0)
     fun next(): Long = counter.incrementAndGet()
 }

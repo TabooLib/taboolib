@@ -104,8 +104,14 @@ open class Table<T : Host<E>, E : ColumnBuilder>(val name: String, val host: Hos
      * 需要注意的是，上面工作空间中的 `select` 操作只会执行一次，且在 `run()` 之前。
      */
     open fun workspace(dataSource: DataSource, func: ExecutableSource.() -> Unit): ResultProcessorList {
-        val source = ExecutableSource(this, dataSource, false).also(func)
-        return ResultProcessorList(source.processors, source)
+        val source = ExecutableSource(this, dataSource, false)
+        return try {
+            func(source)
+            ResultProcessorList(source.processors, source)
+        } catch (t: Throwable) {
+            runCatching { source.close() }
+            throw t
+        }
     }
 
     /**
@@ -131,7 +137,14 @@ open class Table<T : Host<E>, E : ColumnBuilder>(val name: String, val host: Hos
      * 与 `workspace` 不同的是，`transaction` 会自动执行并提交事务，不需要调用执行函数 `run()`。
      */
     open fun transaction(dataSource: DataSource, func: ExecutableSource.() -> Unit): Result<Unit> {
-        return ExecutableSource(this, dataSource, true).also(func).saveChanges()
+        val source = ExecutableSource(this, dataSource, true)
+        try {
+            func(source)
+        } catch (t: Throwable) {
+            runCatching { source.rollbackAndClose() }
+            throw t
+        }
+        return source.saveChanges()
     }
 
     override fun toString(): String {

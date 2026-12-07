@@ -3,13 +3,16 @@ package taboolib.expansion.ioc.scope
 import org.bukkit.Bukkit
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
-import taboolib.common.Inject
+import taboolib.common.TabooLib
+import taboolib.common.platform.Platform
+import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.Schedule
 import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.platform.function.debug
+import taboolib.common.platform.function.runningPlatform
 import taboolib.common.platform.function.warning
+import taboolib.common.runtime.ContextKey
 import taboolib.expansion.ioc.bean.BeanContainer
-import taboolib.expansion.ioc.bean.BeanDefinition
 import taboolib.expansion.ioc.bean.BeanScope
 import taboolib.expansion.ioc.persistence.PersistenceManager
 import java.util.UUID
@@ -23,11 +26,29 @@ import java.util.concurrent.ConcurrentHashMap
  * - 玩家退出 → 生命周期回调 → 保存数据 → 清理缓存
  * - 定时保存所有在线玩家的数据
  */
-@Inject
+@PlatformSide(Platform.BUKKIT)
 object PlayerScope {
 
+    private class State {
+        val playerBeans = ConcurrentHashMap<UUID, ConcurrentHashMap<String, Any>>()
+        val playerLocks = ConcurrentHashMap<UUID, Any>()
+        val unloadingPlayers: MutableSet<UUID> = ConcurrentHashMap.newKeySet()
+    }
+
+    private val STATE_KEY = ContextKey.of<State>("IoC.PlayerScope.state")
+
+    private fun currentState(): State {
+        val ctx = TabooLib.activeContext()
+        return ctx.getOrPut(STATE_KEY) { State() }
+    }
+
+    private fun lockFor(state: State, uuid: UUID): Any {
+        return state.playerLocks.computeIfAbsent(uuid) { Any() }
+    }
+
     /** 玩家 Bean 缓存: UUID → (类名 → 实例) */
-    val playerBeans = ConcurrentHashMap<UUID, ConcurrentHashMap<String, Any>>()
+    val playerBeans: ConcurrentHashMap<UUID, ConcurrentHashMap<String, Any>>
+        get() = currentState().playerBeans
 
     /**
      * 获取玩家的 Bean 实例。
@@ -41,62 +62,67 @@ object PlayerScope {
      * 加载玩家的所有 PLAYER 作用域 Bean。
      */
     fun loadPlayer(uuid: UUID) {
-        debug("[IoC] 加载玩家数据: $uuid")
-        val beans = ConcurrentHashMap<String, Any>()
-        val playerDefs = BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }
+        val state = currentState()
+        val lock = lockFor(state, uuid)
+        synchronized(lock) {
+            state.unloadingPlayers.remove(uuid)
+            debug("[IoC] 加载玩家数据: $uuid")
+            val beans = ConcurrentHashMap<String, Any>()
+            val playerDefs = BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }
 
-        // 1. 加载独立数据类 Bean（从 DB）
-        for (def in playerDefs.filter { it.isDataClass }) {
-            try {
-                beans[def.type.name] = loadDataInstance(def.type, uuid)
-            } catch (e: Exception) {
-                warning("[IoC] 加载玩家数据类失败: ${def.type.name} - ${e.message}")
-            }
-        }
-
-        // 2. 创建 Manager 类 Bean（PlayerOperator 子类）+ 绑定其管理的数据
-        for (def in playerDefs.filter { it.managedDataType != null }) {
-            try {
-                val manager = def.type.getDeclaredConstructor().newInstance() as PlayerOperator<*>
-                // 优先复用步骤 1 已加载的数据实例，避免同一数据类存在两个实例导致保存覆盖
-                val dataInstance = beans[def.managedDataType!!.name] ?: loadDataInstance(def.managedDataType!!, uuid).also {
-                    beans[def.managedDataType!!.name] = it
+            // 1. 加载独立数据类 Bean（从 DB）
+            for (def in playerDefs.filter { it.isDataClass }) {
+                try {
+                    beans[def.type.name] = loadDataInstance(def.type, uuid)
+                } catch (e: Exception) {
+                    warning("[IoC] 加载玩家数据类失败: ${def.type.name} - ${e.message}")
                 }
-                setOperatorData(manager, dataInstance)
-                beans[def.type.name] = manager
-            } catch (e: Exception) {
-                warning("[IoC] 创建玩家 Manager 失败: ${def.type.name} - ${e.message}")
             }
-        }
 
-        // 3. 创建普通服务类 Bean（非数据类、非 Manager）
-        for (def in playerDefs.filter { !it.isDataClass && it.managedDataType == null }) {
-            try {
-                beans[def.type.name] = def.type.getDeclaredConstructor().newInstance()
-            } catch (e: Exception) {
-                warning("[IoC] 创建玩家服务类失败: ${def.type.name} - ${e.message}")
-            }
-        }
-
-        playerBeans[uuid] = beans
-        debug("[IoC] 玩家 $uuid 已创建 ${beans.size} 个 Bean: ${beans.keys.map { it.substringAfterLast('.') }}")
-
-        // 4. 注入 @Resource 依赖
-        for (def in playerDefs) {
-            val instance = beans[def.type.name] ?: continue
-            BeanContainer.injectDependencies(instance, def, beans)
-        }
-
-        // 5. 生命周期回调：Manager.onLoad() + @PostConstruct
-        for (def in playerDefs) {
-            val instance = beans[def.type.name] ?: continue
-            try {
-                if (instance is PlayerOperator<*>) {
-                    instance.onLoad()
+            // 2. 创建 Manager 类 Bean（PlayerOperator 子类）+ 绑定其管理的数据
+            for (def in playerDefs.filter { it.managedDataType != null }) {
+                try {
+                    val manager = def.type.getDeclaredConstructor().newInstance() as PlayerOperator<*>
+                    // 优先复用步骤 1 已加载的数据实例，避免同一数据类存在两个实例导致保存覆盖
+                    val dataInstance = beans[def.managedDataType!!.name] ?: loadDataInstance(def.managedDataType!!, uuid).also {
+                        beans[def.managedDataType!!.name] = it
+                    }
+                    setOperatorData(manager, dataInstance)
+                    beans[def.type.name] = manager
+                } catch (e: Exception) {
+                    warning("[IoC] 创建玩家 Manager 失败: ${def.type.name} - ${e.message}")
                 }
-                def.postConstruct?.invoke(instance)
-            } catch (e: Exception) {
-                warning("[IoC] 生命周期回调失败: ${def.type.name} - ${e.message}")
+            }
+
+            // 3. 创建普通服务类 Bean（非数据类、非 Manager）
+            for (def in playerDefs.filter { !it.isDataClass && it.managedDataType == null }) {
+                try {
+                    beans[def.type.name] = def.type.getDeclaredConstructor().newInstance()
+                } catch (e: Exception) {
+                    warning("[IoC] 创建玩家服务类失败: ${def.type.name} - ${e.message}")
+                }
+            }
+
+            state.playerBeans[uuid] = beans
+            debug("[IoC] 玩家 $uuid 已创建 ${beans.size} 个 Bean: ${beans.keys.map { it.substringAfterLast('.') }}")
+
+            // 4. 注入 @Resource 依赖
+            for (def in playerDefs) {
+                val instance = beans[def.type.name] ?: continue
+                BeanContainer.injectDependencies(instance, def, beans)
+            }
+
+            // 5. 生命周期回调：Manager.onLoad() + @PostConstruct
+            for (def in playerDefs) {
+                val instance = beans[def.type.name] ?: continue
+                try {
+                    if (instance is PlayerOperator<*>) {
+                        instance.onLoad()
+                    }
+                    def.postConstruct?.invoke(instance)
+                } catch (e: Exception) {
+                    warning("[IoC] 生命周期回调失败: ${def.type.name} - ${e.message}")
+                }
             }
         }
     }
@@ -105,29 +131,36 @@ object PlayerScope {
      * 卸载玩家的所有 PLAYER 作用域 Bean。
      */
     fun unloadPlayer(uuid: UUID) {
-        debug("[IoC] 卸载玩家数据: $uuid")
-        val beans = playerBeans[uuid] ?: return
-        val playerDefs = BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }
-
-        // 1. 生命周期回调：Manager.onSave() + Manager.onQuit() + @PreDestroy
-        for (def in playerDefs) {
-            val instance = beans[def.type.name] ?: continue
+        val state = currentState()
+        val lock = lockFor(state, uuid)
+        synchronized(lock) {
+            state.unloadingPlayers.add(uuid)
             try {
-                if (instance is PlayerOperator<*>) {
-                    instance.onSave()
-                    instance.onQuit()
+                val beans = state.playerBeans.remove(uuid) ?: return
+                debug("[IoC] 卸载玩家数据: $uuid")
+                val playerDefs = BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }
+
+                // 1. 生命周期回调：Manager.onSave() + Manager.onQuit() + @PreDestroy
+                for (def in playerDefs) {
+                    val instance = beans[def.type.name] ?: continue
+                    try {
+                        if (instance is PlayerOperator<*>) {
+                            instance.onSave()
+                            instance.onQuit()
+                        }
+                        def.preDestroy?.invoke(instance)
+                    } catch (e: Exception) {
+                        warning("[IoC] 生命周期回调失败: ${def.type.name} - ${e.message}")
+                    }
                 }
-                def.preDestroy?.invoke(instance)
-            } catch (e: Exception) {
-                warning("[IoC] 生命周期回调失败: ${def.type.name} - ${e.message}")
+
+                // 2. 保存数据
+                savePlayerData(beans)
+            } finally {
+                state.unloadingPlayers.remove(uuid)
+                state.playerLocks.remove(uuid, lock)
             }
         }
-
-        // 2. 保存数据
-        savePlayerData(beans)
-
-        // 3. 清理缓存
-        playerBeans.remove(uuid)
     }
 
     /**
@@ -178,7 +211,6 @@ object PlayerScope {
     /**
      * 设置 PlayerOperator 的 data 字段。
      */
-    @Suppress("UNCHECKED_CAST")
     private fun setOperatorData(operator: PlayerOperator<*>, data: Any) {
         val field = PlayerOperator::class.java.getDeclaredField("data")
         field.isAccessible = true
@@ -190,16 +222,29 @@ object PlayerScope {
      */
     @Schedule(period = 6000, async = true)
     fun autoSave() {
-        if (!BeanContainer.initialized) return
-        for ((_, beans) in playerBeans) {
-            // 调用 Manager.onSave()
-            for (def in BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }) {
-                val instance = beans[def.type.name] ?: continue
-                if (instance is PlayerOperator<*>) {
-                    try { instance.onSave() } catch (_: Exception) {}
+        val ctx = TabooLib.activeContextOrNull() ?: return
+        if (ctx.isClosed || !BeanContainer.initialized) return
+        val state = currentState()
+        val snapshot = state.playerBeans.entries.map { it.key to it.value }
+        for ((uuid, beans) in snapshot) {
+            val lock = lockFor(state, uuid)
+            synchronized(lock) {
+                // 若玩家正在卸载或已切换实例，跳过本次异步保存，防止 @PreDestroy 后再写库
+                if (uuid in state.unloadingPlayers || state.playerBeans[uuid] !== beans || ctx.isClosed) {
+                    return@synchronized
                 }
+                for (def in BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }) {
+                    val instance = beans[def.type.name] ?: continue
+                    if (instance is PlayerOperator<*>) {
+                        try {
+                            instance.onSave()
+                        } catch (e: Exception) {
+                            warning("[IoC] autoSave onSave 失败: ${def.type.name} - ${e.message}")
+                        }
+                    }
+                }
+                savePlayerData(beans)
             }
-            savePlayerData(beans)
         }
     }
 
@@ -219,22 +264,15 @@ object PlayerScope {
      * 关闭：批量保存所有在线玩家 → 清理。
      */
     fun shutdown() {
-        for ((_, beans) in playerBeans) {
-            val playerDefs = BeanContainer.definitions.values.filter { it.scope == BeanScope.PLAYER }
-            for (def in playerDefs) {
-                val instance = beans[def.type.name] ?: continue
-                try {
-                    if (instance is PlayerOperator<*>) {
-                        instance.onSave()
-                        instance.onQuit()
-                    }
-                    def.preDestroy?.invoke(instance)
-                } catch (_: Exception) {
-                }
-            }
-            savePlayerData(beans)
+        if (runningPlatform != Platform.BUKKIT) return
+        val ctx = TabooLib.activeContextOrNull() ?: return
+        val state = ctx.get(STATE_KEY) ?: return
+        for (uuid in state.playerBeans.keys.toList()) {
+            unloadPlayer(uuid)
         }
-        playerBeans.clear()
+        state.playerBeans.clear()
+        state.playerLocks.clear()
+        state.unloadingPlayers.clear()
     }
 
     /**
@@ -242,12 +280,14 @@ object PlayerScope {
      * 解决插件热加载或 ACTIVE 阶段晚于玩家登录的情况。
      */
     fun loadOnlinePlayers() {
+        if (runningPlatform != Platform.BUKKIT) return
+        val state = currentState()
         val online = Bukkit.getOnlinePlayers()
         if (online.isNotEmpty()) {
             debug("[IoC] 为 ${online.size} 个在线玩家补充加载数据")
         }
         for (player in online) {
-            if (!playerBeans.containsKey(player.uniqueId)) {
+            if (!state.playerBeans.containsKey(player.uniqueId)) {
                 loadPlayer(player.uniqueId)
             }
         }

@@ -38,11 +38,11 @@ public final class IncisionBridge {
 
     private static final Object BYPASS_MISS = new Object();
 
-    /** 系统 ClassLoader 上的宿主类（若存在） */
-    private static volatile Object systemHost = findSystemHost();
+    /** 系统 ClassLoader 上的宿主类（由 GateBootstrapper 绑定） */
+    private static volatile Object systemHost = null;
 
     /** 宿主的 dispatch 方法反射缓存 */
-    private static volatile Method systemDispatch = resolveDispatch(systemHost);
+    private static volatile Method systemDispatch = null;
 
     /** ClassLoader → 本地 TheatreDispatcher.dispatch Method 缓存（单插件 fallback 路径） */
     private static final ConcurrentHashMap<ClassLoader, Method> localCache = new ConcurrentHashMap<ClassLoader, Method>();
@@ -338,17 +338,6 @@ public final class IncisionBridge {
 
     // -----------------------------------------------------------------
 
-    private static Object findSystemHost() {
-        try {
-            ClassLoader sys = ClassLoader.getSystemClassLoader();
-            Class<?> hostCls = Class.forName("io.izzel.incision.bridge.IncisionGateHost", true, sys);
-            // 约定：IncisionGateHost.INSTANCE 是公开静态字段
-            return hostCls.getField("INSTANCE").get(null);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
     private static Method resolveDispatch(Object host) {
         if (host == null) return null;
         try {
@@ -387,28 +376,29 @@ public final class IncisionBridge {
         Method dispatch = pickDispatchMethod(dispatcherClass);
         if (dispatch == null) return;
         String base = baseSignature(targetSignature);
-        CopyOnWriteArrayList<Method> routes = targetRoutes.computeIfAbsent(
-            base, ignored -> new CopyOnWriteArrayList<Method>()
-        );
-        for (Method route : routes) {
-            if (route.getDeclaringClass() == dispatcherClass) return;
-        }
-        routes.add(dispatch);
-        if (routes.size() > 1 && routeConflictWarnings.putIfAbsent(base, Boolean.TRUE) == null) {
-            System.err.println("[Incision][Bridge] multiple dispatchers registered for target=" + base +
-                " routes=" + routes.size() + " (cross-plugin priority requires Gate aggregation)");
-        }
+        targetRoutes.compute(base, (ignored, existing) -> {
+            CopyOnWriteArrayList<Method> routes = existing != null ? existing : new CopyOnWriteArrayList<Method>();
+            for (Method route : routes) {
+                if (route.getDeclaringClass() == dispatcherClass) return routes;
+            }
+            routes.add(dispatch);
+            if (routes.size() > 1 && routeConflictWarnings.putIfAbsent(base, Boolean.TRUE) == null) {
+                System.err.println("[Incision][Bridge] multiple dispatchers registered for target=" + base +
+                    " routes=" + routes.size() + " (cross-plugin priority requires Gate aggregation)");
+            }
+            return routes;
+        });
     }
 
     /** 仅移除当前插件对指定目标的路由，不影响其他同时安装 Incision 的插件。 */
     public static void unregisterLocalTarget(ClassLoader classLoader, String targetSignature) {
         if (classLoader == null || targetSignature == null) return;
         String base = baseSignature(targetSignature);
-        CopyOnWriteArrayList<Method> routes = targetRoutes.get(base);
-        if (routes == null) return;
-        routes.removeIf(method -> method.getDeclaringClass().getClassLoader() == classLoader);
-        if (routes.isEmpty()) targetRoutes.remove(base, routes);
-        if (routes.size() <= 1) routeConflictWarnings.remove(base);
+        targetRoutes.computeIfPresent(base, (ignored, routes) -> {
+            routes.removeIf(method -> method.getDeclaringClass().getClassLoader() == classLoader);
+            if (routes.size() <= 1) routeConflictWarnings.remove(base);
+            return routes.isEmpty() ? null : routes;
+        });
     }
 
     private static String baseSignature(String targetSignature) {

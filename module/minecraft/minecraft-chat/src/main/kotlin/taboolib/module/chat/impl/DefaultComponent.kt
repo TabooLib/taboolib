@@ -115,7 +115,7 @@ class DefaultComponent() : ComponentText {
 
     override fun appendTranslation(text: String, obj: List<Any>): ComponentText {
         flush()
-        latest += TranslatableComponent(text, obj.map { if (it is DefaultComponent) it.component else it })
+        latest += TranslatableComponent(text, *obj.map { if (it is DefaultComponent) it.component else it }.toTypedArray())
         return this
     }
 

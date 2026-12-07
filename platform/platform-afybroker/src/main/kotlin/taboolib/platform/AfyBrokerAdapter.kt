@@ -1,8 +1,7 @@
 package taboolib.platform
 
-import net.afyer.afybroker.server.Broker
 import net.afyer.afybroker.server.proxy.BrokerPlayer
-import taboolib.common.Inject
+import taboolib.common.TabooLib
 import taboolib.common.platform.*
 import taboolib.common.platform.service.PlatformAdapter
 import taboolib.common.util.Location
@@ -16,9 +15,6 @@ import taboolib.platform.type.AfyBrokerPlayer
  * @author Ling556
  * @since 2024/5/09 23:51
  */
-@Awake
-@Inject
-@PlatformSide(Platform.AFYBROKER)
 class AfyBrokerAdapter : PlatformAdapter {
 
     override fun console(): ProxyCommandSender {
@@ -26,7 +22,7 @@ class AfyBrokerAdapter : PlatformAdapter {
     }
 
     override fun onlinePlayers(): List<ProxyPlayer> {
-        return Broker.getPlayerManager().players.map { adaptPlayer(it) }
+        return AfyBrokerRuntime.brokerServer(TabooLib.activeContextOrNull()).playerManager.players.map { adaptPlayer(it) }
     }
 
     override fun adaptPlayer(any: Any): ProxyPlayer {
@@ -47,5 +43,11 @@ class AfyBrokerAdapter : PlatformAdapter {
 
     override fun allWorlds(): List<String> {
         error("Unsupported")
+    }
+
+    companion object {
+
+        @JvmField
+        val INSTANCE = AfyBrokerAdapter()
     }
 }

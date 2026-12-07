@@ -24,7 +24,7 @@ class NMSItemTagImpl : NMSItemTag() {
         versionStrategy("1.21.11+", guard = { MinecraftVersion.versionId >= 12111 }) {
             createAdventurePredicateFactory12111()
         },
-        versionStrategy("1.21.5+") {
+        versionStrategy("1.21.5+", guard = { MinecraftVersion.versionId >= 12105 }) {
             createAdventurePredicateFactory12105()
         },
         versionStrategy("legacy") {
@@ -122,24 +122,6 @@ class NMSItemTagImpl : NMSItemTag() {
      * 按版本包名前缀构造冒险模式谓词，避免硬编码 1.21.11 重命名的 `criterion` 包。
      */
     private fun createAdventurePredicateFactory12111(): (List<String>) -> AdventureModePredicate {
-        return createModernAdventurePredicateFactory { registry, block ->
-            val builder = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.advancements.criterion.BlockPredicate\$Builder#block()net.minecraft.advancements.criterion.BlockPredicate\$Builder;")
-            dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.criterion.BlockPredicate\$Builder#of(net.minecraft.core.HolderGetter;java.util.Collection;)net.minecraft.advancements.criterion.BlockPredicate\$Builder;", builder, registry, listOf(block))
-            dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.criterion.BlockPredicate\$Builder#build()net.minecraft.advancements.criterion.BlockPredicate;", builder)
-        }
-    }
-
-    // 1.21.5 - 1.21.10 仍使用拼写错误的 critereon 包名。
-    private fun createAdventurePredicateFactory12105(): (List<String>) -> AdventureModePredicate {
-        return createModernAdventurePredicateFactory { registry, block ->
-            val builder = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder#block()net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder;")
-            dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder#of(net.minecraft.core.HolderGetter;java.util.Collection;)net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder;", builder, registry, listOf(block))
-            dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder#build()net.minecraft.advancements.critereon.CriterionConditionBlock;", builder)
-        }
-    }
-
-    // 新版谓词仅包名不同，方块注册表的解析协议保持一致。
-    private fun createModernAdventurePredicateFactory(buildPredicate: (registry: Any, block: Any) -> Any?): (List<String>) -> AdventureModePredicate {
         val registry = BuiltInRegistries.BLOCK
         return { blocks ->
             val predicates = blocks.mapNotNull { blockName ->
@@ -147,26 +129,45 @@ class NMSItemTagImpl : NMSItemTag() {
                     ?: return@mapNotNull null
                 val optional = dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.core.RegistryMaterials#getOptional(net.minecraft.resources.Identifier;)java.util.Optional;", registry, key) as Optional<*>
                 val block = optional.orElse(null) ?: return@mapNotNull null
-                buildPredicate(registry, block)
+                val builder = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.advancements.criterion.BlockPredicate\$Builder#block()net.minecraft.advancements.criterion.BlockPredicate\$Builder;")
+                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.criterion.BlockPredicate\$Builder#of(net.minecraft.core.HolderGetter;java.util.Collection;)net.minecraft.advancements.criterion.BlockPredicate\$Builder;", builder, registry, listOf(block))
+                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.criterion.BlockPredicate\$Builder#build()net.minecraft.advancements.criterion.BlockPredicate;", builder)
+            }
+            dynamic(DynamicOpcode.INVOKESPECIAL, "net.minecraft.world.item.AdventureModePredicate(java.util.List;)V", predicates) as AdventureModePredicate
+        }
+    }
+
+    // 1.21.5 - 1.21.10 仍使用 critereon 包名与 MinecraftKey（Paper 重映射为 ResourceLocation）。
+    private fun createAdventurePredicateFactory12105(): (List<String>) -> AdventureModePredicate {
+        val registry = BuiltInRegistries.BLOCK
+        return { blocks ->
+            val predicates = blocks.mapNotNull { blockName ->
+                val key = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.resources.MinecraftKey#tryParse(java.lang.String;)net.minecraft.resources.MinecraftKey;", blockName)
+                    ?: return@mapNotNull null
+                val optional = dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.core.RegistryMaterials#getOptional(net.minecraft.resources.MinecraftKey;)java.util.Optional;", registry, key) as Optional<*>
+                val block = optional.orElse(null) ?: return@mapNotNull null
+                val builder = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.advancements.critereon.CriterionConditionBlock\$a#block()net.minecraft.advancements.critereon.CriterionConditionBlock\$a;")
+                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$a#of(net.minecraft.core.HolderGetter;java.util.Collection;)net.minecraft.advancements.critereon.CriterionConditionBlock\$a;", builder, registry, listOf(block))
+                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$a#build()net.minecraft.advancements.critereon.CriterionConditionBlock;", builder)
             }
             dynamic(DynamicOpcode.INVOKESPECIAL, "net.minecraft.world.item.AdventureModePredicate(java.util.List;)V", predicates) as AdventureModePredicate
         }
     }
 
     /**
-     * 1.20.5 之前的旧版实现：通过 Collection 构建并带布尔形参。
+     * 1.20.5 - 1.21.4 的旧版实现：通过 Collection 构建并带布尔形参，使用 MinecraftKey（Paper 重映射为 ResourceLocation）。
      */
     private fun createLegacyAdventurePredicateFactory(): (List<String>) -> AdventureModePredicate {
+        val registry = BuiltInRegistries.BLOCK
         return { blocks ->
             val predicates = blocks.mapNotNull { blockName ->
-                val key = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.resources.Identifier#tryParse(java.lang.String;)net.minecraft.resources.Identifier;", blockName)
+                val key = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.resources.MinecraftKey#tryParse(java.lang.String;)net.minecraft.resources.MinecraftKey;", blockName)
                     ?: return@mapNotNull null
-                val registry = BuiltInRegistries.BLOCK
-                val block = dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.core.RegistryMaterials#get(net.minecraft.resources.Identifier;)java.lang.Object;", registry, key)
+                val block = dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.core.RegistryMaterials#get(net.minecraft.resources.MinecraftKey;)java.lang.Object;", registry, key)
                     ?: return@mapNotNull null
-                val builder = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder#block()net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder;")
-                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder#of(java.util.Collection;)net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder;", builder, listOf(block))
-                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$Builder#build()net.minecraft.advancements.critereon.CriterionConditionBlock;", builder)
+                val builder = dynamic(DynamicOpcode.INVOKESTATIC, "net.minecraft.advancements.critereon.CriterionConditionBlock\$a#block()net.minecraft.advancements.critereon.CriterionConditionBlock\$a;")
+                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$a#of(java.util.Collection;)net.minecraft.advancements.critereon.CriterionConditionBlock\$a;", builder, listOf(block))
+                dynamic(DynamicOpcode.INVOKEVIRTUAL, "net.minecraft.advancements.critereon.CriterionConditionBlock\$a#build()net.minecraft.advancements.critereon.CriterionConditionBlock;", builder)
             }
             dynamic(DynamicOpcode.INVOKESPECIAL, "net.minecraft.world.item.AdventureModePredicate(java.util.List;Z)V", predicates, true) as AdventureModePredicate
         }

@@ -43,14 +43,16 @@ class ContainerOperatorNormal(
     override fun set(uniqueId: UUID, map: Map<String, Any?>) {
         if (player) {
             if (table.find(dataSource) { where("username" eq uniqueId.toString()) }) {
-                table.update(dataSource) {
-                    where("username" eq uniqueId.toString())
-                    map.forEach { (k, v) -> set(k, v) }
+                if (map.isNotEmpty()) {
+                    table.update(dataSource) {
+                        where("username" eq uniqueId.toString())
+                        map.forEach { (k, v) -> set(k, v) }
+                    }
                 }
             } else {
-                val newMap = map.filterValues { it != null }.map { it.key to it.value!! }.toMap()
-                table.insert(dataSource, "username", *newMap.keys.toTypedArray()) {
-                    value(uniqueId.toString(), *newMap.values.toTypedArray())
+                val entries = map.entries.toList()
+                table.insert(dataSource, "username", *entries.map { it.key }.toTypedArray()) {
+                    value(uniqueId.toString(), *entries.map { it.value }.toTypedArray())
                 }
             }
         } else {
@@ -82,21 +84,25 @@ class ContainerOperatorNormal(
     }
 
     override fun update(map: Map<String, Any?>, filter: Filter.() -> Unit) {
+        if (map.isEmpty()) return
         if (table.find(dataSource) { where(filter) }) {
             table.update(dataSource) {
                 where(filter)
                 map.forEach { (k, v) -> set(k, v) }
             }
         } else {
-            table.insert(dataSource, *map.filter { it.value != null }.keys.toTypedArray()) {
-                value(*map.values.filterNotNull().toTypedArray())
+            val entries = map.entries.toList()
+            table.insert(dataSource, *entries.map { it.key }.toTypedArray()) {
+                value(*entries.map { it.value }.toTypedArray())
             }
         }
     }
 
     override fun insert(map: Map<String, Any?>) {
-        table.insert(dataSource, *map.filter { it.value != null }.keys.toTypedArray()) {
-            value(*map.values.filterNotNull().toTypedArray())
+        if (map.isEmpty()) return
+        val entries = map.entries.toList()
+        table.insert(dataSource, *entries.map { it.key }.toTypedArray()) {
+            value(*entries.map { it.value }.toTypedArray())
         }
     }
 }

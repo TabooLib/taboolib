@@ -2,6 +2,7 @@ package taboolib.module.nms.type
 
 import org.bukkit.entity.Player
 import taboolib.module.nms.NMSScoreboard
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 玩家记分板信息缓存
@@ -15,7 +16,7 @@ class PlayerScoreboard(val player: Player) {
     private var currentTitle = ""
 
     /** 当前内容 */
-    private val currentContent = HashMap<Int, String>()
+    private val currentContent = ConcurrentHashMap<Int, String>()
 
     /** 当前前缀 */
     private var prefix = ""

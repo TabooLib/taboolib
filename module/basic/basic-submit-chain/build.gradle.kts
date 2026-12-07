@@ -1,4 +1,5 @@
+
 dependencies {
-    compileOnly(project(":common"))
-    compileOnly(project(":common-platform-api"))
+    compileOnly(project(":common:common-core"))
+    compileOnly(project(":common:common-platform-api"))
 }

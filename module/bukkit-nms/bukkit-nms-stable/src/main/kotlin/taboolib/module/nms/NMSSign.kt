@@ -32,8 +32,8 @@ fun Player.inputSign(lines: Array<String> = arrayOf(), callback: (lines: Array<S
     } catch (ex: Throwable) {
         sendSignChange(location, lines.formatSign(3))
     }
-    // 注册回调函数
-    NMSSignListener.callback[name] = {
+    // 注册回调函数（捕获插件上下文，卸载/重载自动清理）
+    NMSSignListener.registerCallback(name) {
         callback(it)
         // 回收牌子
         try {

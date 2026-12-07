@@ -1,6 +1,5 @@
 package taboolib.module.kether.action.loop
 
-import taboolib.common.Inject
 import taboolib.library.kether.ArgTypes
 import taboolib.library.kether.ParsedAction
 import taboolib.module.kether.*
@@ -31,11 +30,10 @@ class ActionJoin(val source: List<ParsedAction<*>>, val separator: ParsedAction<
                 }
             }
             process(0)
-        }
+        }.whenComplete { _, err -> if (err != null) future.completeExceptionally(err) }
         return future
     }
 
-    @Inject
     internal companion object {
 
         /**
