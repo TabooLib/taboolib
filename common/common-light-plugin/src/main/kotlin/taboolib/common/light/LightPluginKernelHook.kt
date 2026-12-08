@@ -24,4 +24,12 @@ class LightPluginKernelHook : KernelHostHandler {
     override fun onKernelStop(lastHost: PluginContext) {
         LightPluginRuntime.stopNative()
     }
+
+    override fun onPluginDisabling(plugin: PluginContext) {
+        LightPluginRuntime.onNativePluginDetach(plugin)
+    }
+
+    override fun onPluginDetach(plugin: PluginContext) {
+        LightPluginRuntime.onNativePluginDetach(plugin)
+    }
 }

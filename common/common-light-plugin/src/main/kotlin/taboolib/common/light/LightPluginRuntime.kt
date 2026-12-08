@@ -178,6 +178,22 @@ object LightPluginRuntime {
     }
 
     /**
+     * 响应某个原生插件停用或分离，先按拓扑逆序卸载原生容器中直接或间接依赖它的轻插件。
+     *
+     * @param pluginContext 即将停用或已分离的原生插件上下文
+     */
+    internal fun onNativePluginDetach(pluginContext: PluginContext) {
+        val container = synchronized(lock) { nativeContainer } ?: return
+        if (container.isClosed) {
+            return
+        }
+        val results = container.unloadNativeDependents(pluginContext.pluginId)
+        if (results.isNotEmpty()) {
+            logLoadSummary("Unloaded dependents of '${pluginContext.pluginId}':", container.hostId, results)
+        }
+    }
+
+    /**
      * 响应全服最后一个 TabooLib 插件卸载，关闭原生容器并释放全部轻插件资源。
      */
     internal fun stopNative() {

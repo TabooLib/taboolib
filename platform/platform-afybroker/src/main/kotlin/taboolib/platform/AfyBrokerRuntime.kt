@@ -30,6 +30,10 @@ class AfyBrokerRuntime : PlatformProvider {
         return runCatching { Broker.getServer()?.pluginManager?.getPlugin(pluginName) != null }.getOrDefault(false)
     }
 
+    override fun resolveNativePluginClassLoader(pluginName: String): ClassLoader? {
+        return runCatching { Broker.getServer()?.pluginManager?.getPlugin(pluginName)?.javaClass?.classLoader }.getOrNull()
+    }
+
     override fun readPluginDescriptor(jarFile: File): PlatformPluginDescriptor? {
         JarFile(jarFile).use { jar ->
             val entry = jar.getJarEntry("broker.yml") ?: jar.getJarEntry("plugin.yml") ?: return null

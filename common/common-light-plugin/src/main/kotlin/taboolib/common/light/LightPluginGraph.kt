@@ -39,6 +39,35 @@ internal object LightPluginGraph {
         return loaded.filterKeys { it in visited }.values.toList()
     }
 
+    /** 沿硬、软依赖反向查找直接或间接依赖指定原生插件的全部已加载轻插件，按原加载顺序返回以便逆序卸载。 */
+    fun nativeDependentChain(nativePluginId: String, loaded: Map<String, LightPlugin>): List<LightPlugin> {
+        val nativeKey = normalizeKey(nativePluginId)
+        if (nativeKey in loaded) return emptyList()
+        val dependents = mutableMapOf<String, MutableList<String>>()
+        val roots = mutableListOf<String>()
+        for ((key, plugin) in loaded) {
+            for (dep in plugin.descriptor.depends + plugin.descriptor.softDepends) {
+                val depKey = normalizeKey(dep)
+                dependents.getOrPut(depKey) { mutableListOf() }.add(key)
+                if (depKey == nativeKey) {
+                    roots.add(key)
+                }
+            }
+        }
+        if (roots.isEmpty()) return emptyList()
+        val visited = linkedSetOf<String>()
+        val queue = ArrayDeque<String>()
+        for (root in roots) {
+            if (visited.add(root)) queue.add(root)
+        }
+        while (queue.isNotEmpty()) {
+            for (key in dependents[queue.removeFirst()].orEmpty()) {
+                if (visited.add(key)) queue.add(key)
+            }
+        }
+        return loaded.filterKeys { it in visited }.values.toList()
+    }
+
     /** 返回本批次可加载插件的拓扑顺序；其余插件的失败原因写入 [errors]。 */
     fun topologicalOrder(
         pending: Map<String, Pair<File, LightPluginDescriptor>>,

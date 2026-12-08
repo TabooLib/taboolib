@@ -35,4 +35,21 @@ public interface KernelHostHandler {
      * @param lastHost 最后一个卸载的宿主上下文
      */
     void onKernelStop(PluginContext lastHost);
+
+    /**
+     * 某个根插件即将执行 {@code DISABLE} 生命周期时触发（在其自身 {@code onDisable} 之前），
+     * 便于依赖该原生插件的轻插件先于其完成停用清理。
+     *
+     * @param plugin 即将停用的插件上下文
+     */
+    default void onPluginDisabling(PluginContext plugin) {
+    }
+
+    /**
+     * 非当前宿主的根插件完成卸载分离时触发（覆盖未经过正常 {@code DISABLE} 直接关闭上下文的场景）。
+     *
+     * @param plugin 已卸载分离的插件上下文
+     */
+    default void onPluginDetach(PluginContext plugin) {
+    }
 }

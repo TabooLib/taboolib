@@ -6,6 +6,7 @@ import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.function.getDataFolder
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.kernel.KernelHooks
 import taboolib.common.runtime.platform.PlatformProvider
 import java.io.File
 import java.util.Locale
@@ -247,6 +248,23 @@ class LightPluginContainer internal constructor(
         }
     }
 
+    /**
+     * 当某个被依赖的原生插件即将停用或分离时，按拓扑逆序卸载所有直接/间接依赖它的轻插件，
+     * 确保轻插件在原生前置彻底关闭前完成清理，且不残留陈旧原生插件类加载器引用。
+     */
+    internal fun unloadNativeDependents(nativePluginId: String): List<LightPluginResult> {
+        return lock.withLock {
+            if (closed.get()) return emptyList()
+            val affected = LightPluginGraph.nativeDependentChain(nativePluginId, loaded)
+            if (affected.isEmpty()) return emptyList()
+            val results = ArrayList<LightPluginResult>(affected.size)
+            PlatformFactory.batchCacheEvictions {
+                affected.asReversed().forEach { results += unloadLocked(it) }
+            }
+            results
+        }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         unregisterContainer(this)
@@ -274,16 +292,63 @@ class LightPluginContainer internal constructor(
         return mountLocked(jar, descriptor, provider)
     }
 
-    /** 校验硬依赖均已就绪后挂载，硬依赖与软依赖中已加载的轻插件类加载器对其可见。 */
+    /** 校验硬依赖均已就绪后挂载，硬依赖与软依赖中已加载的轻插件及原生插件类加载器均对其可见。 */
     private fun mountLocked(jar: File, descriptor: LightPluginDescriptor, provider: PlatformProvider?): LightPluginResult {
         val missing = descriptor.depends.filter { normalizeKey(it) !in loaded && !isNativePresent(it, provider) }
         if (missing.isNotEmpty()) {
             return LightPluginResult(false, descriptor.id, "LightPlugin '${descriptor.id}' is missing required plugin(s): ${missing.joinToString(", ")}")
         }
-        val depLoaders = (descriptor.depends + descriptor.softDepends).mapNotNull { loaded[normalizeKey(it)]?.classLoader }.distinct()
-        return loader.load(hostContext, provider, jar, descriptor, depLoaders).also { result ->
+        val declared = descriptor.depends + descriptor.softDepends
+        val depLoaders = declared.mapNotNull { loaded[normalizeKey(it)]?.classLoader }.distinct()
+        val parentLoader = resolveParentClassLoader(declared)
+        val nativeDepLoaders = resolveNativeDepLoaders(declared, provider, parentLoader)
+        return loader.load(hostContext, provider, jar, descriptor, depLoaders, parentLoader, nativeDepLoaders).also { result ->
             result.plugin?.let { loaded[normalizeKey(it.id)] = it }
         }
+    }
+
+    /**
+     * 在内核原生容器中，若轻插件显式声明依赖了某个活跃的 TabooLib 原生插件（如 Frontier），
+     * 优先将该原生插件的类加载器作为父加载器（保留 TabooLib 共享路由且避免 Paper 跨插件未声明依赖告警）；
+     * 私有容器始终以显式宿主类加载器作为父加载器。
+     */
+    private fun resolveParentClassLoader(declared: List<String>): ClassLoader? {
+        if (!isKernelManaged) {
+            return hostContext.pluginClassLoader
+        }
+        val activeTabooPlugins = KernelHooks.getActivePlugins()
+        for (name in declared) {
+            if (normalizeKey(name) in loaded) continue
+            val matched = activeTabooPlugins.firstOrNull { !it.isClosed && it.pluginId.equals(name, ignoreCase = true) }
+            val matchedLoader = matched?.pluginClassLoader
+            if (matchedLoader != null) {
+                return matchedLoader
+            }
+        }
+        return hostContext.pluginClassLoader
+    }
+
+    /**
+     * 解析声明在 `depend` / `softdepend` 中的原生平台插件类加载器（排除已作为父加载器的实例），
+     * 供 [LightPluginClassLoader] 委托查找其公开类。
+     */
+    private fun resolveNativeDepLoaders(
+        declared: List<String>,
+        provider: PlatformProvider?,
+        parentLoader: ClassLoader?,
+    ): List<ClassLoader> {
+        val activeTabooPlugins = KernelHooks.getActivePlugins()
+        val result = ArrayList<ClassLoader>()
+        for (name in declared) {
+            if (normalizeKey(name) in loaded) continue
+            val cl = activeTabooPlugins.firstOrNull { !it.isClosed && it.pluginId.equals(name, ignoreCase = true) }?.pluginClassLoader
+                ?: provider?.resolveNativePluginClassLoader(name)
+                ?: continue
+            if (cl !== parentLoader && result.none { it === cl }) {
+                result += cl
+            }
+        }
+        return result
     }
 
     private fun unloadLocked(plugin: LightPlugin): LightPluginResult {

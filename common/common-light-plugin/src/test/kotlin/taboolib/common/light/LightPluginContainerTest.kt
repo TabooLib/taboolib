@@ -7,13 +7,18 @@ import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import taboolib.common.LifeCycle
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.kernel.KernelHooks
+import taboolib.common.runtime.platform.PlatformProvider
 import java.io.File
+import java.net.URLClassLoader
+import javax.tools.ToolProvider
 
 class LightPluginContainerTest {
 
@@ -320,5 +325,95 @@ class LightPluginContainerTest {
         assertEquals(pluginsDir, LightPluginRuntime.dataRoot(hostInPlugins))
         assertEquals(File("plugins"), LightPluginRuntime.dataRoot(hostAtRoot))
         assertEquals(File("plugins"), LightPluginRuntime.dataRoot(hostWithoutData))
+    }
+
+    @Test
+    fun `native plugin dependencies delegate classloading only to declared dependents`() {
+        val vaultLoader = compileIsolatedClass("com.external.vault", "VaultApi")
+        try {
+            platform.nativePlugins += "Vault"
+            platform.nativePluginClassLoaders["Vault"] = vaultLoader
+            pluginJar(dir, "with-vault", depend = listOf("Vault"))
+            pluginJar(dir, "without-vault")
+
+            assertAllSuccess(container.loadAll())
+            val withVault = container.get("with-vault")!!
+            val withoutVault = container.get("without-vault")!!
+
+            val loadedClass = withVault.classLoader.loadClass("com.external.vault.VaultApi")
+            assertSame(vaultLoader, loadedClass.classLoader)
+            assertThrows(ClassNotFoundException::class.java) {
+                withoutVault.classLoader.loadClass("com.external.vault.VaultApi")
+            }
+        } finally {
+            vaultLoader.close()
+        }
+    }
+
+    @Test
+    fun `kernel-managed container binds declared active TabooLib native depend as parent and cascades unload`() {
+        val adyLoader = compileIsolatedClass("com.host.ady", "AdyApi")
+        val frontierLoader = compileIsolatedClass("com.host.frontier", "FrontierApi")
+        val adyCtx = PluginContext("Adyeshach", "2.1.35", File(tempDir, "Adyeshach"), null, adyLoader, Any()).apply {
+            put(PlatformProvider.CONTEXT_KEY, platform)
+            currentLifeCycle = LifeCycle.ACTIVE
+        }.also { hosts += it }
+        val frontierCtx = PluginContext("Frontier", "1.0.0", File(tempDir, "Frontier"), null, frontierLoader, Any()).apply {
+            put(PlatformProvider.CONTEXT_KEY, platform)
+            currentLifeCycle = LifeCycle.ACTIVE
+        }.also { hosts += it }
+        val nativeDir = File(tempDir, "native-light").apply { mkdirs() }
+        val nativeContainer = LightPluginContainer(
+            initialHostContext = adyCtx,
+            directory = nativeDir,
+            dataRoot = File(tempDir, "plugins"),
+            stagingDir = File(nativeDir, ".runtime"),
+            containerId = "TestNative",
+            isKernelManaged = true,
+            createDirIfMissing = true,
+        )
+        try {
+            KernelHooks.onPluginAttach(adyCtx)
+            KernelHooks.onPluginAttach(frontierCtx)
+            platform.nativePlugins += listOf("Adyeshach", "Frontier")
+            platform.nativePluginClassLoaders["Adyeshach"] = adyLoader
+            platform.nativePluginClassLoaders["Frontier"] = frontierLoader
+
+            pluginJar(nativeDir, "auction", depend = listOf("Frontier"))
+            pluginJar(nativeDir, "auction-ext", depend = listOf("auction"))
+            pluginJar(nativeDir, "standalone")
+
+            assertAllSuccess(nativeContainer.loadAll())
+            val auction = nativeContainer.get("auction")!!
+            val standalone = nativeContainer.get("standalone")!!
+            // 原生容器应直接以声明依赖的活跃 TabooLib 原生插件 Frontier 作为父加载器，而非首宿主 Adyeshach
+            assertSame(frontierLoader, auction.classLoader.parent)
+            assertSame(adyLoader, standalone.classLoader.parent)
+            assertSame(frontierLoader, auction.classLoader.loadClass("com.host.frontier.FrontierApi").classLoader)
+
+            platform.events.clear()
+            val unloaded = nativeContainer.unloadNativeDependents("Frontier")
+            assertAllSuccess(unloaded)
+            assertEquals(listOf("DISABLE:auction-ext", "DISABLE:auction"), platform.toggles())
+            assertNull(nativeContainer.get("auction"))
+            assertNull(nativeContainer.get("auction-ext"))
+            assertSame(standalone, nativeContainer.get("standalone"))
+        } finally {
+            nativeContainer.close()
+            KernelHooks.onPluginDetach(frontierCtx)
+            KernelHooks.onPluginDetach(adyCtx)
+            frontierLoader.close()
+            adyLoader.close()
+        }
+    }
+
+    private fun compileIsolatedClass(pkg: String, simpleName: String): URLClassLoader {
+        val work = File(tempDir, "isolated-$simpleName-${System.nanoTime()}").apply { mkdirs() }
+        val src = File(work, "${pkg.replace('.', '/')}/$simpleName.java").apply { parentFile.mkdirs() }
+        src.writeText("package $pkg; public class $simpleName {}\n")
+        val compiler = ToolProvider.getSystemJavaCompiler() ?: error("JDK compiler unavailable")
+        val code = compiler.run(null, null, null, "-d", work.absolutePath, src.absolutePath)
+        assertEquals(0, code, "Failed to compile $pkg.$simpleName")
+        return URLClassLoader(arrayOf(work.toURI().toURL()), null)
     }
 }

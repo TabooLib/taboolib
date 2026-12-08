@@ -67,6 +67,9 @@ internal class FakePlatform : PlatformProvider {
     /** 视为已安装的平台原生插件。 */
     val nativePlugins = mutableSetOf<String>()
 
+    /** 已安装原生插件对应的隔离类加载器（用于验证跨原生插件委托查表）。 */
+    val nativePluginClassLoaders = mutableMapOf<String, ClassLoader>()
+
     /** 推进到 `ENABLE` 时抛异常的轻插件 ID。 */
     val failOnEnable = mutableSetOf<String>()
 
@@ -81,6 +84,9 @@ internal class FakePlatform : PlatformProvider {
     override fun open(context: PluginContext): PlatformSession = Session(context)
 
     override fun isNativePluginPresent(pluginName: String): Boolean = nativePlugins.any { it.equals(pluginName, ignoreCase = true) }
+
+    override fun resolveNativePluginClassLoader(pluginName: String): ClassLoader? =
+        nativePluginClassLoaders.entries.firstOrNull { it.key.equals(pluginName, ignoreCase = true) }?.value
 
     override fun readPluginDescriptor(jarFile: File): PlatformPluginDescriptor? = JarFile(jarFile).use { jar ->
         val entry = jar.getJarEntry(DESCRIPTOR_ENTRY) ?: return null

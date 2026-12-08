@@ -44,6 +44,12 @@ class VelocityRuntime : PlatformProvider {
         }.getOrDefault(false)
     }
 
+    override fun resolveNativePluginClassLoader(pluginName: String): ClassLoader? {
+        return runCatching {
+            lastProxyServer?.pluginManager?.getPlugin(pluginName.lowercase())?.orElse(null)?.instance?.orElse(null)?.javaClass?.classLoader
+        }.getOrNull()
+    }
+
     override fun readPluginDescriptor(jarFile: File): PlatformPluginDescriptor? {
         JarFile(jarFile).use { jar ->
             val entry = jar.getJarEntry("velocity-plugin.json") ?: return null

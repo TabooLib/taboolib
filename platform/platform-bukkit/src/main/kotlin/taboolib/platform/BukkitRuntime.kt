@@ -32,6 +32,10 @@ class BukkitRuntime : PlatformProvider {
         return runCatching { Bukkit.getPluginManager()?.getPlugin(pluginName) != null }.getOrDefault(false)
     }
 
+    override fun resolveNativePluginClassLoader(pluginName: String): ClassLoader? {
+        return runCatching { Bukkit.getPluginManager()?.getPlugin(pluginName)?.javaClass?.classLoader }.getOrNull()
+    }
+
     override fun readPluginDescriptor(jarFile: File): PlatformPluginDescriptor? {
         JarFile(jarFile).use { jar ->
             val entry = jar.getJarEntry("plugin.yml") ?: return null

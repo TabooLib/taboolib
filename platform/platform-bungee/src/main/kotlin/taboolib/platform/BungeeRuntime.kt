@@ -29,6 +29,10 @@ class BungeeRuntime : PlatformProvider {
         return runCatching { ProxyServer.getInstance()?.pluginManager?.getPlugin(pluginName) != null }.getOrDefault(false)
     }
 
+    override fun resolveNativePluginClassLoader(pluginName: String): ClassLoader? {
+        return runCatching { ProxyServer.getInstance()?.pluginManager?.getPlugin(pluginName)?.javaClass?.classLoader }.getOrNull()
+    }
+
     override fun readPluginDescriptor(jarFile: File): PlatformPluginDescriptor? {
         JarFile(jarFile).use { jar ->
             val entry = jar.getJarEntry("bungee.yml") ?: jar.getJarEntry("plugin.yml") ?: return null

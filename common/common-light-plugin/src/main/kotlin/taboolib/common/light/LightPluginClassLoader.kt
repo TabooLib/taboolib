@@ -22,11 +22,12 @@ import java.util.LinkedHashMap
  *       `getResources` 合并子模块与父加载器资源并按 URL 去重，保证 `META-INF/services/` SPI 发现正常。</li>
  * </ul>
  */
-class LightPluginClassLoader(
+class LightPluginClassLoader @JvmOverloads constructor(
     val pluginId: String,
     stagedJar: File,
     parent: ClassLoader,
     private val dependencyLoaders: List<LightPluginClassLoader> = emptyList(),
+    private val nativeDependencyLoaders: List<ClassLoader> = emptyList(),
 ) : URLClassLoader(arrayOf(stagedJar.toURI().toURL()), parent) {
 
     override fun findClass(name: String): Class<*> {
@@ -41,6 +42,12 @@ class LightPluginClassLoader(
                     if (found != null) {
                         return found
                     }
+                }
+            }
+            for (nativeLoader in nativeDependencyLoaders) {
+                try {
+                    return nativeLoader.loadClass(name)
+                } catch (_: ClassNotFoundException) {
                 }
             }
             throw notInSelf

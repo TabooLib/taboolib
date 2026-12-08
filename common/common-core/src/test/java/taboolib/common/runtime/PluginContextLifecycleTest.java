@@ -498,4 +498,59 @@ public class PluginContextLifecycleTest {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    @Test
+    void kernelHooksNotifiesNonHostDisablingAndDetach() {
+        List<String> events = new ArrayList<>();
+        String handlerId = "test-non-host-detach-" + System.nanoTime();
+        KernelHostHandler handler = new KernelHostHandler() {
+            @Override
+            public String id() {
+                return handlerId;
+            }
+
+            @Override
+            public void onKernelStart(PluginContext hostContext) {
+                events.add("start:" + hostContext.getPluginId());
+            }
+
+            @Override
+            public void onHostHandoff(PluginContext oldHost, PluginContext newHost) {
+                events.add("handoff:" + oldHost.getPluginId() + "->" + newHost.getPluginId());
+            }
+
+            @Override
+            public void onKernelStop(PluginContext lastHost) {
+                events.add("stop:" + lastHost.getPluginId());
+            }
+
+            @Override
+            public void onPluginDisabling(PluginContext plugin) {
+                events.add("disabling:" + plugin.getPluginId());
+            }
+
+            @Override
+            public void onPluginDetach(PluginContext plugin) {
+                events.add("detach:" + plugin.getPluginId());
+            }
+        };
+        PluginContext hostA = new PluginContext(new Object(), "HostA", getClass().getClassLoader());
+        PluginContext pluginB = new PluginContext(new Object(), "PluginB", getClass().getClassLoader());
+        KernelHooks.registerKernelHandler(handler);
+        try {
+            KernelHooks.onPluginAttach(hostA);
+            KernelHooks.onPluginAttach(pluginB);
+            KernelHooks.onPluginDisabling(pluginB);
+            KernelHooks.onPluginDetach(pluginB);
+            KernelHooks.onPluginDisabling(hostA);
+            KernelHooks.onPluginDetach(hostA);
+        } finally {
+            pluginB.close();
+            hostA.close();
+        }
+        assertEquals(
+                Arrays.asList("start:HostA", "disabling:PluginB", "detach:PluginB", "disabling:HostA", "stop:HostA"),
+                events
+        );
+    }
 }

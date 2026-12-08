@@ -141,9 +141,38 @@ public final class KernelHooks {
     }
 
     /**
+     * 根插件进入 {@code DISABLE} 前调用，通知全服宿主处理器先卸载依赖该原生插件的子资源（如原生轻插件）。
+     *
+     * @param ctx 即将停用的插件上下文（为 {@code null} 时忽略）
+     */
+    public static void onPluginDisabling(PluginContext ctx) {
+        if (ctx == null) {
+            return;
+        }
+        List<KernelHostHandler> handlers;
+        PluginContext scope;
+        synchronized (LOCK) {
+            if (KERNEL_HANDLERS.isEmpty()) {
+                return;
+            }
+            handlers = new ArrayList<>(KERNEL_HANDLERS.values());
+            scope = currentHost != null ? currentHost : ctx;
+        }
+        for (int i = handlers.size() - 1; i >= 0; i--) {
+            KernelHostHandler handler = handlers.get(i);
+            try {
+                ScopedContext.runWith(scope, () -> handler.onPluginDisabling(ctx));
+            } catch (Throwable ex) {
+                logFailure(handler, "onPluginDisabling", ex);
+            }
+        }
+    }
+
+    /**
      * 插件卸载时调用：
      * - 若卸载的是当前 KERNEL 宿主且仍有其他存活插件，触发宿主交接（Host Handoff）；
-     * - 若最后一个存活插件卸载（1 -> 0），触发全部 KERNEL 处理器停机清理。
+     * - 若最后一个存活插件卸载（1 -> 0），触发全部 KERNEL 处理器停机清理；
+     * - 若卸载的是非宿主原生插件，触发 {@link KernelHostHandler#onPluginDetach(PluginContext)} 清理依赖该插件的资源。
      *
      * @param ctx 正在卸载的插件上下文（为 {@code null} 时忽略）
      */
@@ -152,14 +181,17 @@ public final class KernelHooks {
             return;
         }
         PluginContext nextHost = null;
+        PluginContext hostSnapshot = null;
         boolean wasHost = false;
         boolean stopAll = false;
         List<KernelHostHandler> handlers = Collections.emptyList();
         synchronized (LOCK) {
             ACTIVE_PLUGINS.remove(ctx);
+            if (!KERNEL_HANDLERS.isEmpty()) {
+                handlers = new ArrayList<>(KERNEL_HANDLERS.values());
+            }
             if (currentHost == ctx) {
                 wasHost = true;
-                handlers = new ArrayList<>(KERNEL_HANDLERS.values());
                 if (ACTIVE_PLUGINS.isEmpty()) {
                     currentHost = null;
                     stopAll = true;
@@ -167,9 +199,22 @@ public final class KernelHooks {
                     nextHost = ACTIVE_PLUGINS.get(0);
                     currentHost = nextHost;
                 }
+            } else {
+                hostSnapshot = currentHost;
             }
         }
         if (!wasHost) {
+            if (hostSnapshot != null && !handlers.isEmpty()) {
+                PluginContext scope = hostSnapshot;
+                for (int i = handlers.size() - 1; i >= 0; i--) {
+                    KernelHostHandler handler = handlers.get(i);
+                    try {
+                        ScopedContext.runWith(scope, () -> handler.onPluginDetach(ctx));
+                    } catch (Throwable ex) {
+                        logFailure(handler, "onPluginDetach", ex);
+                    }
+                }
+            }
             return;
         }
         if (stopAll) {

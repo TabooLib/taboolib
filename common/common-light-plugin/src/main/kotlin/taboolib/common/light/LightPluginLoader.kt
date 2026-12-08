@@ -40,6 +40,8 @@ internal class LightPluginLoader(
         sourceJar: File,
         descriptor: LightPluginDescriptor,
         depLoaders: List<LightPluginClassLoader>,
+        parentLoader: ClassLoader? = null,
+        nativeDepLoaders: List<ClassLoader> = emptyList(),
     ): LightPluginResult {
         val startNanos = System.nanoTime()
         val id = descriptor.id
@@ -48,7 +50,7 @@ internal class LightPluginLoader(
         }
 
         val hostId = hostContext.pluginId
-        val hostLoader = hostContext.pluginClassLoader ?: return failure("Host context '$hostId' has no active ClassLoader.")
+        val hostLoader = parentLoader ?: hostContext.pluginClassLoader ?: return failure("Host context '$hostId' has no active ClassLoader.")
         val nativePlugin = hostContext.nativePlugin ?: return failure("Host context '$hostId' has no active native plugin.")
         if (provider == null) return failure("No PlatformProvider available for host '$hostId'.")
 
@@ -61,7 +63,7 @@ internal class LightPluginLoader(
             .getOrElse { return failure("Failed to stage light plugin JAR '${sourceJar.name}': ${it.message}", it) }
 
         val dataFolder = File(dataRoot, id)
-        val classLoader = LightPluginClassLoader(id, stagedJar, hostLoader, depLoaders)
+        val classLoader = LightPluginClassLoader(id, stagedJar, hostLoader, depLoaders, nativeDepLoaders)
         // 记录已创建到哪一步，供 catch 中按实际进度回滚
         var context: PluginContext? = null
         var session: PlatformSession? = null

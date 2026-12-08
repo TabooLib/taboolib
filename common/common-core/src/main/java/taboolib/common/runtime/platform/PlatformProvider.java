@@ -48,6 +48,18 @@ public interface PlatformProvider {
     }
 
     /**
+     * 解析已加载原生平台插件的类加载器，供轻插件在声明 {@code depend} / {@code softdepend} 原生插件时直接委托加载其公开类，
+     * 避免在 Paper 严格类加载隔离、Velocity、AfyBroker 等环境下因宿主并非被依赖插件而触发 {@code ClassNotFoundException} 或未声明依赖告警。
+     *
+     * @param pluginName 原生平台插件名
+     * @return 目标原生插件的类加载器，未找到或不可用时返回 {@code null}
+     */
+    @Nullable
+    default ClassLoader resolveNativePluginClassLoader(String pluginName) {
+        return null;
+    }
+
+    /**
      * 使用当前平台原生解析器读取插件 JAR 内的平台描述文件（如 Bukkit {@code plugin.yml}、Bungee {@code bungee.yml}、
      * Velocity {@code velocity-plugin.json}、AfyBroker {@code broker.yml}）；无对应描述文件时返回 {@code null}。
      *

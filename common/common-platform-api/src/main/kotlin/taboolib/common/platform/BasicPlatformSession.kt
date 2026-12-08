@@ -68,6 +68,9 @@ open class BasicPlatformSession(
             }
             LifeCycle.DISABLE -> {
                 use {
+                    if (!ctx.isChild) {
+                        KernelHooks.onPluginDisabling(ctx)
+                    }
                     val plugin = Plugin.getInstance(ctx)
                     if (plugin != null && !ctx.isStopped) {
                         ScopedContext.runWith(ctx) { plugin.onDisable() }
