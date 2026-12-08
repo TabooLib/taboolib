@@ -3,6 +3,7 @@ package taboolib.module.kether
 import taboolib.common.TabooLib
 import taboolib.common.platform.ProxyCommandSender
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.CompletableFuture
@@ -10,18 +11,28 @@ import java.util.concurrent.ConcurrentHashMap
 
 object KetherShell {
 
-    val mainCache: Cache
-        get() = Kether.currentState().mainCache
+    inline val mainCache: Cache
+        get() = mainCacheFor(TabooLib.callerContextOrNull())
 
-    fun eval(source: List<String>, options: ScriptOptions = ScriptOptions()): CompletableFuture<Any?> {
-        return eval(source.joinToString("\n"), options)
+    fun mainCacheFor(ctx: PluginContext?): Cache {
+        return if (ctx != null) Kether.stateFor(ctx).mainCache else Kether.fallbackState.mainCache
     }
 
-    fun eval(source: String, options: ScriptOptions = ScriptOptions()): CompletableFuture<Any?> {
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun eval(source: List<String>, options: ScriptOptions = ScriptOptions()): CompletableFuture<Any?> {
+        return eval(source.joinToString("\n"), options, TabooLib.callerContextOrNull())
+    }
+
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun eval(source: String, options: ScriptOptions = ScriptOptions()): CompletableFuture<Any?> {
+        return eval(source, options, TabooLib.callerContextOrNull())
+    }
+
+    fun eval(source: String, options: ScriptOptions, ctx: PluginContext?): CompletableFuture<Any?> {
         fun process(): CompletableFuture<Any?> {
             val s = if (source.startsWith("def ")) source else "def main = { $source }"
             val cacheKey = if (options.namespace.isEmpty()) s else "${options.namespace.joinToString(",")}\u0000$s"
-            val activeCtx = TabooLib.activeContextOrNull()
+            val activeCtx = ctx ?: TabooLib.activeContextOrNull()
             val effectiveCache = if (options.cache === Kether.fallbackState.mainCache && activeCtx != null) {
                 Kether.stateFor(activeCtx).mainCache
             } else {
@@ -62,7 +73,12 @@ object KetherShell {
                 options.context(it)
             }.runActions()
         }
-        return if (options.sandbox) runKether(detailError = options.detailError) { process() } ?: CompletableFuture.completedFuture(null) else process()
+        val prev = if (ctx != null) ScopedContext.push(ctx) else null
+        return try {
+            if (options.sandbox) runKether(detailError = options.detailError) { process() } ?: CompletableFuture.completedFuture(null) else process()
+        } finally {
+            if (ctx != null) ScopedContext.pop(prev)
+        }
     }
 
     @Deprecated(

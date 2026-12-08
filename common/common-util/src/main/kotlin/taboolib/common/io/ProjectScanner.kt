@@ -8,7 +8,6 @@ import org.tabooproject.reflex.ReflexClassMap
 import taboolib.common.TabooLib
 import taboolib.common.BinaryCache
 import taboolib.common.runtime.ContextKey
-import java.lang.invoke.MethodHandles
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import java.io.File
@@ -52,7 +51,7 @@ fun getRunningClassMapInJar(ctx: PluginContext): Map<String, ReflexClass> {
  * 当前插件的所有类（在本体中，按当前 PluginContext 路由）
  */
 inline val runningClassMapInJar: Map<String, ReflexClass>
-    get() = getRunningClassMapInJar(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningClassMapInJar(TabooLib.callerContext())
 
 const val CLASS_INDEX_RESOURCE = TABOOLIB_INDEX_ENTRY
 
@@ -110,7 +109,7 @@ fun getRunningClassMap(ctx: PluginContext): Map<String, ReflexClass> {
  * 当前插件的所有类
  */
 inline val runningClassMap: Map<String, ReflexClass>
-    get() = getRunningClassMap(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningClassMap(TabooLib.callerContext())
 
 fun getRunningClassNames(ctx: PluginContext): Set<String> {
     return getRunningClassMap(ctx).keys
@@ -120,7 +119,7 @@ fun getRunningClassNames(ctx: PluginContext): Set<String> {
  * 当前插件的所有类名（轻量只读键集，不触发 ReflexClass 反序列化，适用于内部类前缀匹配等场景）
  */
 inline val runningClassNames: Set<String>
-    get() = getRunningClassNames(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningClassNames(TabooLib.callerContext())
 
 private val KNOWN_LIBRARY_PACKAGES = arrayOf(
     "taboolib.",
@@ -167,7 +166,7 @@ fun getRunningClassMapWithoutLibrary(ctx: PluginContext): Map<String, ReflexClas
  * 当前插件的所有类（排除第三方库）
  */
 inline val runningClassMapWithoutLibrary: Map<String, ReflexClass>
-    get() = getRunningClassMapWithoutLibrary(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningClassMapWithoutLibrary(TabooLib.callerContext())
 
 fun getRunningClasses(ctx: PluginContext): List<ReflexClass> {
     return LinkedList(getRunningClassMap(ctx).values)
@@ -177,7 +176,7 @@ fun getRunningClasses(ctx: PluginContext): List<ReflexClass> {
  * 当前插件的所有类的集合
  */
 inline val runningClasses: List<ReflexClass>
-    get() = getRunningClasses(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningClasses(TabooLib.callerContext())
 
 fun getRunningClassesWithoutLibrary(ctx: PluginContext): List<ReflexClass> {
     return LinkedList(getRunningClassMapWithoutLibrary(ctx).values)
@@ -187,7 +186,7 @@ fun getRunningClassesWithoutLibrary(ctx: PluginContext): List<ReflexClass> {
  * 当前插件的所有类的集合（排除 TabooLib 第三方库）
  */
 inline val runningClassesWithoutLibrary: List<ReflexClass>
-    get() = getRunningClassesWithoutLibrary(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningClassesWithoutLibrary(TabooLib.callerContext())
 
 fun getRunningExactClassMap(ctx: PluginContext): Map<String, ReflexClass> {
     return getRunningClassMap(ctx).filter { !it.key.contains('$') && it.key.substringAfterLast('$').toIntOrNull() == null }
@@ -197,7 +196,7 @@ fun getRunningExactClassMap(ctx: PluginContext): Map<String, ReflexClass> {
  * 当前插件的所有类（排除匿名类、内部类）
  */
 inline val runningExactClassMap: Map<String, ReflexClass>
-    get() = getRunningExactClassMap(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningExactClassMap(TabooLib.callerContext())
 
 fun getRunningExactClasses(ctx: PluginContext): List<ReflexClass> {
     return LinkedList(getRunningExactClassMap(ctx).values)
@@ -207,7 +206,7 @@ fun getRunningExactClasses(ctx: PluginContext): List<ReflexClass> {
  * 当前插件的所有类的集合（排除匿名类、内部类）
  */
 inline val runningExactClasses: List<ReflexClass>
-    get() = getRunningExactClasses(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningExactClasses(TabooLib.callerContext())
 
 /**
  * 获取指定插件上下文本体 JAR 的资源映射（按 PluginContext 隔离，绝不回退到 L2 common JAR）。
@@ -233,13 +232,13 @@ fun getRunningResources(ctx: PluginContext): Map<String, ByteArray> {
  * 当前插件的所有资源文件（在本体中）
  */
 inline val runningResourcesInJar: Map<String, ByteArray>
-    get() = getRunningResourcesInJar(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningResourcesInJar(TabooLib.callerContext())
 
 /**
  * 当前插件的所有资源文件
  */
 inline val runningResources: Map<String, ByteArray>
-    get() = getRunningResources(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getRunningResources(TabooLib.callerContext())
 
 /**
  * 运行期动态加载的文件

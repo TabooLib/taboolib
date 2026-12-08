@@ -83,8 +83,8 @@ object ParallelSystem : ClassVisitor(0) {
     private val LOCAL_TASKS_KEY = ContextKey.of<ConcurrentHashMap<String, Task>>("ParallelSystem.localTasks")
     private val threadId = AtomicInteger(0)
 
-    val localTaskMap: ConcurrentHashMap<String, Task>
-        get() = tasksFor(TabooLib.activeContext())
+    inline val localTaskMap: ConcurrentHashMap<String, Task>
+        get() = tasksFor(TabooLib.callerContext())
 
     val globalTaskMap: MutableMap<String, CompletableFuture<*>> = ConcurrentHashMap()
 
@@ -95,7 +95,7 @@ object ParallelSystem : ClassVisitor(0) {
         }
     }
 
-    private fun tasksFor(ctx: PluginContext): ConcurrentHashMap<String, Task> {
+    fun tasksFor(ctx: PluginContext): ConcurrentHashMap<String, Task> {
         return ctx.getOrPut(LOCAL_TASKS_KEY) {
             val map = ConcurrentHashMap<String, Task>()
             ctx.addCloseable {

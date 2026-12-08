@@ -586,8 +586,8 @@ class BukkitPluginE2ETest {
     }
 
     /**
-     * 字节码门禁：验证所有核心 Kotlin 上下文敏感 API 已采用 inline + MethodHandles.lookup().lookupClass() -> TabooLib.contextOf(Class) 方案，
-     * 且全仓已无残留 @ContextAware 注解。
+     * 字节码门禁：验证所有核心 Kotlin 上下文敏感 API 已采用 inline + TabooLib.callerContext[OrNull]() 哨兵方案
+     *（由 taboolib-gradle-plugin 打包时折叠为 PluginContextHolder.require/getOrNull），且全仓已无残留 @ContextAware 注解。
      */
     @Test
     fun testInlineContextAwareApisEmbedMethodHandlesLookupInRealCompiledBytecode() {
@@ -619,7 +619,7 @@ class BukkitPluginE2ETest {
             "taboolib/module/configuration/ConfigLoader\$Companion",
             "taboolib/platform/BukkitCommand\$Companion",
         )
-        val ownersWithLookup = mutableSetOf<String>()
+        val ownersWithCallerContext = mutableSetOf<String>()
         val staleAnnotations = mutableListOf<String>()
 
         classDirs.forEach { root ->
@@ -632,8 +632,7 @@ class BukkitPluginE2ETest {
 
                     override fun visitMethod(acc: Int, name: String, desc: String, sig: String?, exc: Array<out String>?): MethodVisitor {
                         return object : MethodVisitor(Opcodes.ASM9) {
-                            var sawLookup = false
-                            var sawContextOf = false
+                            var sawCallerContext = false
 
                             override fun visitAnnotation(descriptor: String?, visible: Boolean): AnnotationVisitor? {
                                 if (descriptor == "Ltaboolib/common/runtime/ContextAware;") {
@@ -643,17 +642,16 @@ class BukkitPluginE2ETest {
                             }
 
                             override fun visitMethodInsn(opcode: Int, callOwner: String?, callName: String?, callDesc: String?, itf: Boolean) {
-                                if (callOwner == "java/lang/invoke/MethodHandles" && callName == "lookup") {
-                                    sawLookup = true
-                                }
-                                if (callOwner == "taboolib/common/TabooLib" && callName == "contextOf") {
-                                    sawContextOf = true
+                                if (callOwner == "taboolib/common/TabooLib" &&
+                                    (callName == "callerContext" || callName == "callerContextOrNull")
+                                ) {
+                                    sawCallerContext = true
                                 }
                             }
 
                             override fun visitEnd() {
-                                if (sawLookup && sawContextOf) {
-                                    ownersWithLookup += owner
+                                if (sawCallerContext) {
+                                    ownersWithCallerContext += owner
                                 }
                             }
                         }
@@ -663,8 +661,8 @@ class BukkitPluginE2ETest {
         }
 
         assertTrue(staleAnnotations.isEmpty(), "No @ContextAware annotations should remain: $staleAnnotations")
-        val missing = expectedInlineOwners - ownersWithLookup
-        assertTrue(missing.isEmpty(), "Expected MethodHandles.lookup() -> TabooLib.contextOf in: $missing")
+        val missing = expectedInlineOwners - ownersWithCallerContext
+        assertTrue(missing.isEmpty(), "Expected TabooLib.callerContext[OrNull]() in: $missing")
     }
 
     /**

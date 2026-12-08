@@ -12,6 +12,7 @@ import org.tabooproject.reflex.Reflex.Companion.invokeMethod
 import taboolib.common.TabooLib
 import taboolib.common.platform.function.submit as submitPlatform
 import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.platform.BukkitExecutor
 import taboolib.platform.BukkitPlatform
@@ -30,8 +31,13 @@ import java.util.function.Consumer
 /**
  * 在指定位置所属的 Folia 区域线程中执行回调并返回结果。
  */
-fun <T> Location.callRegion(executor: () -> T): T {
-    return callRegionTask(this, executor) { plugin, run, future ->
+@Suppress("NOTHING_TO_INLINE")
+inline fun <T> Location.callRegion(noinline executor: () -> T): T {
+    return callRegion(executor, TabooLib.callerContext())
+}
+
+fun <T> Location.callRegion(executor: () -> T, ctx: PluginContext): T {
+    return callRegionTask(this, ctx, executor) { plugin, run, future ->
         val task = FoliaExecutor.REGION_SCHEDULER.run(plugin, this) { run.run() }
         if (task == null) {
             future.completeExceptionally(IllegalStateException("Region scheduler rejected task."))
@@ -46,19 +52,24 @@ fun <T> Location.callRegion(executor: () -> T): T {
  * @param useScheduler 在非 Folia 环境下是否使用调度器（默认 true）
  */
 @JvmOverloads
-fun Location.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
-    return runPlatformTask(executor, useScheduler) { plugin, run ->
+@Suppress("NOTHING_TO_INLINE")
+inline fun Location.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
+    return runTask(executor, useScheduler, TabooLib.callerContext())
+}
+
+fun Location.runTask(executor: Runnable, useScheduler: Boolean, ctx: PluginContext): PlatformExecutor.PlatformTask {
+    return runPlatformTask(ctx, executor, useScheduler) { plugin, run ->
         // Folia 环境下，使用 RegionScheduler
         FoliaExecutor.REGION_SCHEDULER.run(plugin, this) { run.run() }
     }
 }
 
 private inline fun runPlatformTask(
+    ctx: PluginContext,
     executor: Runnable,
     useScheduler: Boolean,
     schedule: (Plugin, Runnable) -> ScheduledTask?,
 ): PlatformExecutor.PlatformTask {
-    val ctx = TabooLib.activeContext()
     // 如果不是 Folia 环境
     if (!Folia.isFolia) {
         return if (useScheduler) {
@@ -84,15 +95,28 @@ private inline fun runPlatformTask(
  * @param executor 调度器具体行为
  */
 @JvmOverloads
-fun Location.submit(
+@Suppress("NOTHING_TO_INLINE")
+inline fun Location.submit(
     now: Boolean = false,
     async: Boolean = false,
     delay: Long = 0,
     period: Long = 0,
     useScheduler: Boolean = true,
-    executor: PlatformExecutor.PlatformTask.() -> Unit,
+    noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
 ): PlatformExecutor.PlatformTask {
-    return submitRegionTask(now, async, delay, period, useScheduler, executor) { plugin, callback ->
+    return submit(now, async, delay, period, useScheduler, executor, TabooLib.callerContext())
+}
+
+fun Location.submit(
+    now: Boolean,
+    async: Boolean,
+    delay: Long,
+    period: Long,
+    useScheduler: Boolean,
+    executor: PlatformExecutor.PlatformTask.() -> Unit,
+    ctx: PluginContext,
+): PlatformExecutor.PlatformTask {
+    return submitRegionTask(ctx, now, async, delay, period, useScheduler, executor) { plugin, callback ->
         // Folia 环境下，使用 RegionScheduler 在指定位置执行
         val scheduler = FoliaExecutor.REGION_SCHEDULER
         when {
@@ -110,8 +134,13 @@ fun Location.submit(
 /**
  * 在实体所属的 Folia 实体线程中执行回调并返回结果。
  */
-fun <T> Entity.callRegion(executor: () -> T): T {
-    return callRegionTask(this, executor) { plugin, run, future ->
+@Suppress("NOTHING_TO_INLINE")
+inline fun <T> Entity.callRegion(noinline executor: () -> T): T {
+    return callRegion(executor, TabooLib.callerContext())
+}
+
+fun <T> Entity.callRegion(executor: () -> T, ctx: PluginContext): T {
+    return callRegionTask(this, ctx, executor) { plugin, run, future ->
         val task = FoliaExecutor.getEntityScheduler(this).run(plugin, { run.run() }, {
             future.completeExceptionally(IllegalStateException("Entity scheduler retired."))
         })
@@ -128,8 +157,13 @@ fun <T> Entity.callRegion(executor: () -> T): T {
  * @param useScheduler 在非 Folia 环境下是否使用调度器（默认 true）
  */
 @JvmOverloads
-fun Entity.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
-    return runPlatformTask(executor, useScheduler) { plugin, run ->
+@Suppress("NOTHING_TO_INLINE")
+inline fun Entity.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
+    return runTask(executor, useScheduler, TabooLib.callerContext())
+}
+
+fun Entity.runTask(executor: Runnable, useScheduler: Boolean, ctx: PluginContext): PlatformExecutor.PlatformTask {
+    return runPlatformTask(ctx, executor, useScheduler) { plugin, run ->
         // Folia 环境下，使用 Entity Scheduler
         FoliaExecutor.getEntityScheduler(this).run(plugin, { run.run() }, null)
     }
@@ -146,15 +180,28 @@ fun Entity.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformEx
  * @param executor 调度器具体行为
  */
 @JvmOverloads
-fun Entity.submit(
+@Suppress("NOTHING_TO_INLINE")
+inline fun Entity.submit(
     now: Boolean = false,
     async: Boolean = false,
     delay: Long = 0,
     period: Long = 0,
     useScheduler: Boolean = true,
-    executor: PlatformExecutor.PlatformTask.() -> Unit,
+    noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
 ): PlatformExecutor.PlatformTask {
-    return submitRegionTask(now, async, delay, period, useScheduler, executor) { plugin, callback ->
+    return submit(now, async, delay, period, useScheduler, executor, TabooLib.callerContext())
+}
+
+fun Entity.submit(
+    now: Boolean,
+    async: Boolean,
+    delay: Long,
+    period: Long,
+    useScheduler: Boolean,
+    executor: PlatformExecutor.PlatformTask.() -> Unit,
+    ctx: PluginContext,
+): PlatformExecutor.PlatformTask {
+    return submitRegionTask(ctx, now, async, delay, period, useScheduler, executor) { plugin, callback ->
         // Folia 环境下，使用 Entity Scheduler
         val scheduler = FoliaExecutor.getEntityScheduler(this)
         when {
@@ -172,8 +219,9 @@ fun Entity.submit(
 /**
  * 在方块所属的 Folia 区域线程中执行回调并返回结果。
  */
-fun <T> Block.callRegion(executor: () -> T): T {
-    return location.callRegion(executor)
+@Suppress("NOTHING_TO_INLINE")
+inline fun <T> Block.callRegion(noinline executor: () -> T): T {
+    return location.callRegion(executor, TabooLib.callerContext())
 }
 
 /**
@@ -183,8 +231,9 @@ fun <T> Block.callRegion(executor: () -> T): T {
  * @param useScheduler 在非 Folia 环境下是否使用调度器（默认 true）
  */
 @JvmOverloads
-fun Block.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
-    return location.runTask(executor, useScheduler)
+@Suppress("NOTHING_TO_INLINE")
+inline fun Block.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
+    return location.runTask(executor, useScheduler, TabooLib.callerContext())
 }
 
 /**
@@ -198,15 +247,16 @@ fun Block.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExe
  * @param executor 调度器具体行为
  */
 @JvmOverloads
-fun Block.submit(
+@Suppress("NOTHING_TO_INLINE")
+inline fun Block.submit(
     now: Boolean = false,
     async: Boolean = false,
     delay: Long = 0,
     period: Long = 0,
     useScheduler: Boolean = true,
-    executor: PlatformExecutor.PlatformTask.() -> Unit,
+    noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
 ): PlatformExecutor.PlatformTask {
-    return location.submit(now, async, delay, period, useScheduler, executor)
+    return location.submit(now, async, delay, period, useScheduler, executor, TabooLib.callerContext())
 }
 
 // ============================================
@@ -216,8 +266,13 @@ fun Block.submit(
 /**
  * 在区块中心所属的 Folia 区域线程中执行回调并返回结果。
  */
-fun <T> Chunk.callRegion(executor: () -> T): T {
-    return centerLocation().callRegion(executor)
+@Suppress("NOTHING_TO_INLINE")
+inline fun <T> Chunk.callRegion(noinline executor: () -> T): T {
+    return callRegion(executor, TabooLib.callerContext())
+}
+
+fun <T> Chunk.callRegion(executor: () -> T, ctx: PluginContext): T {
+    return centerLocation().callRegion(executor, ctx)
 }
 
 /**
@@ -227,9 +282,14 @@ fun <T> Chunk.callRegion(executor: () -> T): T {
  * @param useScheduler 在非 Folia 环境下是否使用调度器（默认 true）
  */
 @JvmOverloads
-fun Chunk.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
+@Suppress("NOTHING_TO_INLINE")
+inline fun Chunk.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
+    return runTask(executor, useScheduler, TabooLib.callerContext())
+}
+
+fun Chunk.runTask(executor: Runnable, useScheduler: Boolean, ctx: PluginContext): PlatformExecutor.PlatformTask {
     val location = centerLocation()
-    return location.runTask(executor, useScheduler)
+    return location.runTask(executor, useScheduler, ctx)
 }
 
 /**
@@ -243,16 +303,29 @@ fun Chunk.runTask(executor: Runnable, useScheduler: Boolean = true): PlatformExe
  * @param executor 调度器具体行为
  */
 @JvmOverloads
-fun Chunk.submit(
+@Suppress("NOTHING_TO_INLINE")
+inline fun Chunk.submit(
     now: Boolean = false,
     async: Boolean = false,
     delay: Long = 0,
     period: Long = 0,
     useScheduler: Boolean = true,
+    noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
+): PlatformExecutor.PlatformTask {
+    return submit(now, async, delay, period, useScheduler, executor, TabooLib.callerContext())
+}
+
+fun Chunk.submit(
+    now: Boolean,
+    async: Boolean,
+    delay: Long,
+    period: Long,
+    useScheduler: Boolean,
     executor: PlatformExecutor.PlatformTask.() -> Unit,
+    ctx: PluginContext,
 ): PlatformExecutor.PlatformTask {
     val location = centerLocation()
-    return location.submit(now, async, delay, period, useScheduler, executor)
+    return location.submit(now, async, delay, period, useScheduler, executor, ctx)
 }
 
 // ============================================
@@ -262,15 +335,17 @@ fun Chunk.submit(
 /**
  * 在指定世界坐标所属的 Folia 区域线程中执行回调并返回结果。
  */
-fun <T> World.callRegion(x: Double, z: Double, executor: () -> T): T {
-    return Location(this, x, 64.0, z).callRegion(executor)
+@Suppress("NOTHING_TO_INLINE")
+inline fun <T> World.callRegion(x: Double, z: Double, noinline executor: () -> T): T {
+    return Location(this, x, 64.0, z).callRegion(executor, TabooLib.callerContext())
 }
 
 /**
  * 在指定世界方块坐标所属的 Folia 区域线程中执行回调并返回结果。
  */
-fun <T> World.callRegion(x: Int, y: Int, z: Int, executor: () -> T): T {
-    return Location(this, x.toDouble(), y.toDouble(), z.toDouble()).callRegion(executor)
+@Suppress("NOTHING_TO_INLINE")
+inline fun <T> World.callRegion(x: Int, y: Int, z: Int, noinline executor: () -> T): T {
+    return Location(this, x.toDouble(), y.toDouble(), z.toDouble()).callRegion(executor, TabooLib.callerContext())
 }
 
 /**
@@ -282,9 +357,10 @@ fun <T> World.callRegion(x: Int, y: Int, z: Int, executor: () -> T): T {
  * @param useScheduler 在非 Folia 环境下是否使用调度器（默认 true）
  */
 @JvmOverloads
-fun World.runTask(x: Double, z: Double, executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
+@Suppress("NOTHING_TO_INLINE")
+inline fun World.runTask(x: Double, z: Double, executor: Runnable, useScheduler: Boolean = true): PlatformExecutor.PlatformTask {
     val location = Location(this, x, 64.0, z)
-    return location.runTask(executor, useScheduler)
+    return location.runTask(executor, useScheduler, TabooLib.callerContext())
 }
 
 /**
@@ -300,7 +376,8 @@ fun World.runTask(x: Double, z: Double, executor: Runnable, useScheduler: Boolea
  * @param executor 调度器具体行为
  */
 @JvmOverloads
-fun World.submit(
+@Suppress("NOTHING_TO_INLINE")
+inline fun World.submit(
     x: Double,
     z: Double,
     now: Boolean = false,
@@ -308,10 +385,10 @@ fun World.submit(
     delay: Long = 0,
     period: Long = 0,
     useScheduler: Boolean = true,
-    executor: PlatformExecutor.PlatformTask.() -> Unit,
+    noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
 ): PlatformExecutor.PlatformTask {
     val location = Location(this, x, 64.0, z)
-    return location.submit(now, async, delay, period, useScheduler, executor)
+    return location.submit(now, async, delay, period, useScheduler, executor, TabooLib.callerContext())
 }
 
 private fun Chunk.centerLocation(): Location {
@@ -319,6 +396,7 @@ private fun Chunk.centerLocation(): Location {
 }
 
 private fun submitRegionTask(
+    ctx: PluginContext,
     now: Boolean,
     async: Boolean,
     delay: Long,
@@ -327,7 +405,6 @@ private fun submitRegionTask(
     executor: PlatformExecutor.PlatformTask.() -> Unit,
     schedule: (Plugin, Consumer<ScheduledTask>) -> ScheduledTask?,
 ): PlatformExecutor.PlatformTask {
-    val ctx = TabooLib.activeContext()
     // 异步任务或非 Folia 环境下需要调度的任务使用平台调度器
     if (async || (!Folia.isFolia && useScheduler)) {
         return submitPlatform(now, async, delay, period, executor, ctx)
@@ -347,13 +424,13 @@ private fun submitRegionTask(
 
 private fun <T> callRegionTask(
     target: Any,
+    ctx: PluginContext,
     executor: () -> T,
     schedule: (Plugin, Runnable, CompletableFuture<T>) -> Unit,
 ): T {
     if (isOwnedByCurrentRegion(target)) {
         return executor()
     }
-    val ctx = TabooLib.activeContext()
     val future = CompletableFuture<T>()
     schedule(BukkitPlatform.getNativePlugin(ctx), Runnable {
         future.completeWith { ScopedContext.callWith(ctx) { executor() } }

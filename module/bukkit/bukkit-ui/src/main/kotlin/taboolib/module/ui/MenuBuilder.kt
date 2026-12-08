@@ -99,8 +99,12 @@ private val rawTitleKernelHandler = object : KernelHostHandler {
  *
  * 虚拟菜单不需要开启该选项
  */
-fun enableRawTitleInVanillaInventory() {
-    val ctx = TabooLib.activeContextOrNull()
+@Suppress("NOTHING_TO_INLINE")
+inline fun enableRawTitleInVanillaInventory() {
+    enableRawTitleInVanillaInventory(TabooLib.callerContextOrNull())
+}
+
+fun enableRawTitleInVanillaInventory(ctx: PluginContext?) {
     var shouldRegisterKernelHandler = false
     synchronized(rawTitleLock) {
         if (ctx != null) {
@@ -143,9 +147,15 @@ fun enableRawTitleInVanillaInventory() {
  * 构建一个菜单
  */
 inline fun <reified T : Menu> buildMenu(title: String = "chest", builder: T.() -> Unit): Inventory {
-    val type = if (T::class.java.isInterface) Menu.getImplementation(T::class.java) else T::class.java
-    val instance = type.getDeclaredConstructor(String::class.java).newInstance(title) as T
-    return instance.also(builder).build()
+    val ctx = TabooLib.callerContextOrNull()
+    val prev = if (ctx != null) ScopedContext.push(ctx) else null
+    return try {
+        val type = if (T::class.java.isInterface) Menu.getImplementation(T::class.java) else T::class.java
+        val instance = type.getDeclaredConstructor(String::class.java).newInstance(title) as T
+        instance.also(builder).build()
+    } finally {
+        if (ctx != null) ScopedContext.pop(prev)
+    }
 }
 
 /**

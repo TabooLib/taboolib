@@ -25,4 +25,5 @@ dependencies {
     testImplementation("com.electronwill.night-config:json:3.6.7")
     testImplementation("com.electronwill.night-config:hocon:3.6.7")
     testImplementation("com.electronwill.night-config:core-conversion:6.0.0")
+    testImplementation("org.ow2.asm:asm:9.8")
 }

@@ -58,8 +58,12 @@ private fun saveState(state: LocalDataState, ctx: PluginContext) {
  * @param type 文件类型
  * @return [Configuration]
  */
-fun createTempData(path: String, saveTime: Long = 1200, type: Type? = null): Configuration {
-    val ctx = TabooLib.activeContext()
+@Suppress("NOTHING_TO_INLINE")
+inline fun createTempData(path: String, saveTime: Long = 1200, type: Type? = null): Configuration {
+    return createTempData(path, saveTime, type, TabooLib.callerContext())
+}
+
+fun createTempData(path: String, saveTime: Long, type: Type?, ctx: PluginContext): Configuration {
     val state = stateFor(ctx)
     val folder = state.dataFolder ?: getDataFolder(ctx).also { state.dataFolder = it }
     state.files[path]?.let { return it }
@@ -78,8 +82,9 @@ fun createTempData(path: String, saveTime: Long = 1200, type: Type? = null): Con
 }
 
 @Deprecated("Use createTempData instead.", ReplaceWith("createTempData(path, saveTime, type)"))
-fun createLocal(path: String, saveTime: Long = 1200, type: Type? = null): Configuration {
-    return createTempData(path, saveTime, type)
+@Suppress("NOTHING_TO_INLINE")
+inline fun createLocal(path: String, saveTime: Long = 1200, type: Type? = null): Configuration {
+    return createTempData(path, saveTime, type, TabooLib.callerContext())
 }
 
 object LocalData {

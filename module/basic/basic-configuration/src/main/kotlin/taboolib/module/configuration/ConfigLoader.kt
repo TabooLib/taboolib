@@ -10,7 +10,6 @@ import taboolib.common.inject.ClassVisitor
 import taboolib.common.platform.Awake
 import taboolib.common.platform.function.releaseResourceFile
 import taboolib.common.runtime.ContextKey
-import java.lang.invoke.MethodHandles
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.common5.FileWatcher
@@ -123,6 +122,6 @@ class ConfigLoader : ClassVisitor(1) {
         }
 
         inline val files: MutableMap<String, ConfigNodeFile>
-            get() = filesFor(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+            get() = filesFor(TabooLib.callerContext())
     }
 }

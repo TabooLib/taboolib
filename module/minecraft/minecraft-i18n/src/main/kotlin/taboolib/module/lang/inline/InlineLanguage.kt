@@ -1,5 +1,7 @@
 package taboolib.module.lang.inline
 
+import taboolib.common.TabooLib
+import taboolib.common.runtime.PluginContext
 import taboolib.library.configuration.ConfigurationSection
 import taboolib.module.configuration.util.getStringColored
 import taboolib.module.configuration.util.getStringListColored
@@ -22,22 +24,37 @@ import taboolib.module.configuration.util.getStringListColored
  * val display = section.getTranslatedString("lore.display")?.get(player)
  * ```
  */
-fun ConfigurationSection.getTranslatedString(path: String): TranslatedString? {
+@Suppress("NOTHING_TO_INLINE")
+inline fun ConfigurationSection.getTranslatedString(path: String): TranslatedString? {
+    return getTranslatedString(path, TabooLib.callerContextOrNull())
+}
+
+fun ConfigurationSection.getTranslatedString(path: String, ownerCtx: PluginContext?): TranslatedString? {
     val node = getLanguageNode(path)
     val defaultValue = getStringColored(path) ?: return null
-    return if (node != null) TranslatedString(node, defaultValue) else TranslatedString.of(defaultValue)
+    return if (node != null) TranslatedString(node, defaultValue, ownerCtx) else TranslatedString.of(defaultValue)
 }
 
-fun ConfigurationSection.getTranslatedString(path: String, def: String): TranslatedString {
+@Suppress("NOTHING_TO_INLINE")
+inline fun ConfigurationSection.getTranslatedString(path: String, def: String): TranslatedString {
+    return getTranslatedString(path, def, TabooLib.callerContextOrNull())
+}
+
+fun ConfigurationSection.getTranslatedString(path: String, def: String, ownerCtx: PluginContext?): TranslatedString {
     val node = getLanguageNode(path)
     val defaultValue = getStringColored(path) ?: def
-    return if (node != null) TranslatedString(node, defaultValue) else TranslatedString.of(defaultValue)
+    return if (node != null) TranslatedString(node, defaultValue, ownerCtx) else TranslatedString.of(defaultValue)
 }
 
-fun ConfigurationSection.getTranslatedStringList(path: String): TranslatedStringList {
+@Suppress("NOTHING_TO_INLINE")
+inline fun ConfigurationSection.getTranslatedStringList(path: String): TranslatedStringList {
+    return getTranslatedStringList(path, TabooLib.callerContextOrNull())
+}
+
+fun ConfigurationSection.getTranslatedStringList(path: String, ownerCtx: PluginContext?): TranslatedStringList {
     val node = getLanguageNode(path)
     val defaultValue = if (isList(path)) getStringListColored(path) else getStringColored(path)?.lines() ?: emptyList()
-    return if (node != null) TranslatedStringList(node, defaultValue) else TranslatedStringList.of(defaultValue)
+    return if (node != null) TranslatedStringList(node, defaultValue, ownerCtx) else TranslatedStringList.of(defaultValue)
 }
 
 fun ConfigurationSection.getLanguageNode(path: String): String? {

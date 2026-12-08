@@ -11,7 +11,6 @@ import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.common.runtime.kernel.KernelHooks
 import taboolib.common.runtime.kernel.KernelHostHandler
-import java.lang.invoke.MethodHandles
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -136,7 +135,7 @@ object PlatformFactory {
     /** 获取已被唤醒的 API 实例 */
     @Suppress("NOTHING_TO_INLINE")
     inline fun <T> getAPI(name: String): T {
-        return getAPI(name, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+        return getAPI(name, TabooLib.callerContext())
     }
 
     fun <T> getAPI(name: String, ctx: PluginContext): T {
@@ -147,7 +146,7 @@ object PlatformFactory {
     /** 获取已被唤醒的 API 实例（可能为空） */
     @Suppress("NOTHING_TO_INLINE")
     inline fun <T> getAPIOrNull(name: String): T? {
-        return getAPIOrNull(name, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+        return getAPIOrNull(name, TabooLib.callerContext())
     }
 
     fun <T> getAPIOrNull(name: String, ctx: PluginContext): T? {
@@ -157,7 +156,7 @@ object PlatformFactory {
     /** 获取已注册的跨平台服务 */
     @Suppress("NOTHING_TO_INLINE")
     inline fun <T> getService(name: String): T {
-        return getService(name, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+        return getService(name, TabooLib.callerContext())
     }
 
     fun <T> getService(name: String, ctx: PluginContext): T {
@@ -169,7 +168,7 @@ object PlatformFactory {
     /** 获取已注册的跨平台服务（可能为空） */
     @Suppress("NOTHING_TO_INLINE")
     inline fun <T> getServiceOrNull(name: String): T? {
-        return getServiceOrNull(name, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+        return getServiceOrNull(name, TabooLib.callerContext())
     }
 
     fun <T> getServiceOrNull(name: String, ctx: PluginContext): T? {

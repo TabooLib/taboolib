@@ -5,7 +5,6 @@ import taboolib.common.TabooLib
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.runtime.PluginContext
-import java.lang.invoke.MethodHandles
 
 /**
  * 当前运行平台
@@ -17,7 +16,7 @@ val runningPlatform: Platform = Platform.CURRENT
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun disablePlugin() {
-    disablePlugin(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    disablePlugin(TabooLib.callerContext())
 }
 
 fun disablePlugin(ctx: PluginContext) {
@@ -29,7 +28,7 @@ fun disablePlugin(ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun registerLifeCycleTask(lifeCycle: LifeCycle = LifeCycle.ENABLE, priority: Int = 0, runnable: Runnable) {
-    registerLifeCycleTask(lifeCycle, priority, runnable, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    registerLifeCycleTask(lifeCycle, priority, runnable, TabooLib.callerContext())
 }
 
 fun registerLifeCycleTask(lifeCycle: LifeCycle = LifeCycle.ENABLE, priority: Int = 0, runnable: Runnable, ctx: PluginContext) {

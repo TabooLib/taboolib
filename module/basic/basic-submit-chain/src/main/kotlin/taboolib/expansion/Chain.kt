@@ -72,9 +72,11 @@ private class ContextDispatcher(private val ownerCtx: PluginContext?, private va
     }
 }
 
-open class Chain<R>(val chain: suspend Chain<R>.() -> R) {
+open class Chain<R> @JvmOverloads constructor(
+    val chain: suspend Chain<R>.() -> R,
+    internal val ownerCtx: PluginContext? = TabooLib.activeContextOrNull(),
+) {
 
-    internal val ownerCtx: PluginContext? = TabooLib.activeContextOrNull()
     private val syncDispatcher: CoroutineDispatcher = if (ownerCtx != null) ContextDispatcher(ownerCtx, false) else SyncDispatcher
     private val asyncDispatcher: CoroutineDispatcher = if (ownerCtx != null) ContextDispatcher(ownerCtx, true) else AsyncDispatcher
 
@@ -165,10 +167,12 @@ open class Chain<R>(val chain: suspend Chain<R>.() -> R) {
     }
 }
 
-fun <R> chain(type: DispatcherType = ASYNC, block: suspend Chain<R>.() -> R): CompletableFuture<R> {
-    return Chain(block).run(type)
+@Suppress("NOTHING_TO_INLINE")
+inline fun <R> chain(type: DispatcherType = ASYNC, noinline block: suspend Chain<R>.() -> R): CompletableFuture<R> {
+    return Chain(block, TabooLib.callerContextOrNull()).run(type)
 }
 
-fun <R> submitChain(type: DispatcherType = ASYNC, block: suspend Chain<R>.() -> R): CompletableFuture<R> {
-    return Chain(block).run(type)
+@Suppress("NOTHING_TO_INLINE")
+inline fun <R> submitChain(type: DispatcherType = ASYNC, noinline block: suspend Chain<R>.() -> R): CompletableFuture<R> {
+    return Chain(block, TabooLib.callerContextOrNull()).run(type)
 }

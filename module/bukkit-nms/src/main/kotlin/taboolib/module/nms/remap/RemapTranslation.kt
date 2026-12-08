@@ -128,6 +128,9 @@ open class RemapTranslation : Remapper() {
      */
     fun translateMojangToSpigotOrKeepRuntime(key: String): String {
         val runtimeName = key.replace('/', '.')
+        if (!runtimeName.startsWith("net.minecraft.")) {
+            return key
+        }
         val spigotName = findMojangToSpigotName(key)
             ?: findRuntimeClassBySimpleName(runtimeName)?.replace('.', '/')
             ?: return key
@@ -146,6 +149,10 @@ open class RemapTranslation : Remapper() {
      */
     fun translateMojangToRuntimeOrKeep(key: String): String {
         val runtimeName = key.replace('/', '.')
+        // 非 NMS 类（如插件业务类）在共享 CoreLayer 中不可见，绝不能落入短类名映射被误改写为同名 NMS 类。
+        if (!runtimeName.startsWith("net.minecraft.")) {
+            return key
+        }
         if (hasRuntimeClass(runtimeName)) {
             return key
         }

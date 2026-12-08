@@ -3,7 +3,6 @@ package taboolib.common.util
 import taboolib.common.TabooLib
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
-import java.lang.invoke.MethodHandles
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
@@ -26,7 +25,23 @@ fun <T> unsafeLazy(initializer: () -> T): Lazy<T> {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> resettableLazy(vararg groups: String, synchronized: Boolean = false, noinline initializer: () -> T): ResettableLazy<T> {
-    return createResettableLazy(*groups, synchronized = synchronized, callerClass = MethodHandles.lookup().lookupClass(), initializer = initializer)
+    return createResettableLazy(*groups, synchronized = synchronized, ctx = TabooLib.callerContextOrNull(), initializer = initializer)
+}
+
+@PublishedApi
+internal fun <T> createResettableLazy(
+    vararg groups: String,
+    synchronized: Boolean,
+    ctx: PluginContext?,
+    initializer: () -> T,
+): ResettableLazy<T> {
+    val lazy = if (synchronized) {
+        ResettableSynchronizedLazyImpl(*groups, initializer = initializer)
+    } else {
+        ResettableLazyImpl(*groups, initializer = initializer)
+    }
+    ResettableLazy.register(lazy, ctx)
+    return lazy
 }
 
 @PublishedApi
@@ -36,13 +51,7 @@ internal fun <T> createResettableLazy(
     callerClass: Class<*>,
     initializer: () -> T,
 ): ResettableLazy<T> {
-    val lazy = if (synchronized) {
-        ResettableSynchronizedLazyImpl(*groups, initializer = initializer)
-    } else {
-        ResettableLazyImpl(*groups, initializer = initializer)
-    }
-    ResettableLazy.register(lazy, TabooLib.contextOfOrNull(callerClass))
-    return lazy
+    return createResettableLazy(*groups, synchronized = synchronized, ctx = TabooLib.contextOfOrNull(callerClass), initializer = initializer)
 }
 
 /**
@@ -150,7 +159,7 @@ abstract class ResettableLazy<T>(vararg val groups: String) : Lazy<T> {
 
         @Suppress("NOTHING_TO_INLINE")
         inline fun reset(vararg groups: String) {
-            reset(TabooLib.contextOfOrNull(MethodHandles.lookup().lookupClass()), *groups)
+            reset(TabooLib.callerContextOrNull(), *groups)
         }
 
         fun reset(ctx: PluginContext?, vararg groups: String) {

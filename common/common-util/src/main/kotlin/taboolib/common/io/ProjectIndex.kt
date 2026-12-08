@@ -9,7 +9,6 @@ import taboolib.common.TabooLib
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import java.io.File
-import java.lang.invoke.MethodHandles
 import java.util.concurrent.ConcurrentHashMap
 import java.util.jar.JarFile
 
@@ -71,7 +70,7 @@ fun getPluginClassIndex(ctx: PluginContext): ClassIndex {
  * 当前插件本体 JAR 的编译期类索引（按当前 [PluginContext] 路由，零全包扫盘）。
  */
 inline val runningClassIndex: ClassIndex
-    get() = getPluginClassIndex(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getPluginClassIndex(TabooLib.callerContext())
 
 /**
  * 按索引条目解析并缓存指定插件上下文中的单个类（未命中索引或 JAR 条目缺失时返回 `null`）。
@@ -149,21 +148,21 @@ fun getSubClasses(superType: Class<*>, ctx: PluginContext): List<ReflexClass> {
  * 查询当前插件中类级标注了 [A] 的类（O(1) 走编译期 [ClassIndex]，避免 `runningClassMapInJar` 全包扫描）。
  */
 inline fun <reified A : Annotation> findClassesWithAnnotation(): List<ReflexClass> {
-    return getClassesWithAnnotation(A::class.java, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return getClassesWithAnnotation(A::class.java, TabooLib.callerContext())
 }
 
 /**
  * 查询当前插件中类、字段或方法任意位置标注了 [A] 的类（O(1) 走编译期 [ClassIndex]）。
  */
 inline fun <reified A : Annotation> findClassesWithAnyAnnotation(): List<ReflexClass> {
-    return getClassesWithAnyAnnotation(A::class.java, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return getClassesWithAnyAnnotation(A::class.java, TabooLib.callerContext())
 }
 
 /**
  * 查询当前插件中直接或间接继承/实现 [T] 的子类型（走编译期 [ClassIndex] 继承图）。
  */
 inline fun <reified T> findSubClasses(): List<ReflexClass> {
-    return getSubClasses(T::class.java, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return getSubClasses(T::class.java, TabooLib.callerContext())
 }
 
 /** 释放指定插件上下文缓存的编译期索引与按需解析出的 [ReflexClass]（由 `DISABLE` 阶段调用）。 */

@@ -7,6 +7,7 @@ import taboolib.common.platform.Awake
 import taboolib.common.platform.ProxyPlayer
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.ScopedContext
 import taboolib.module.configuration.Configuration
 import taboolib.module.lang.event.PlayerSelectLocaleEvent
 import taboolib.module.lang.event.SystemSelectLocaleEvent
@@ -71,70 +72,77 @@ object Language {
         return ctx.getOrPut(STATE_KEY) { State() }
     }
 
-    private fun currentState(): State = stateFor(TabooLib.activeContext())
-
     /** 语言文件路径 */
-    var path: String
-        get() = currentState().path
-        set(value) { currentState().path = value }
+    inline var path: String
+        get() = stateFor(TabooLib.callerContext()).path
+        set(value) { stateFor(TabooLib.callerContext()).path = value }
 
     /**
      * 语言文件释放路径
      */
-    var releasePath: String
-        get() = currentState().releasePath
-        set(value) { currentState().releasePath = value }
+    inline var releasePath: String
+        get() = stateFor(TabooLib.callerContext()).releasePath
+        set(value) { stateFor(TabooLib.callerContext()).releasePath = value }
 
     /** 默认语言文件 */
-    var default: String
-        get() = currentState().default
-        set(value) { currentState().default = value }
+    inline var default: String
+        get() = stateFor(TabooLib.callerContext()).default
+        set(value) { stateFor(TabooLib.callerContext()).default = value }
 
     /** 文本转换 */
-    val textTransfer: ArrayList<TextTransfer>
-        get() = currentState().textTransfer
+    inline val textTransfer: ArrayList<TextTransfer>
+        get() = stateFor(TabooLib.callerContext()).textTransfer
 
     /** 语言文件缓存 */
-    val languageFile: ConcurrentHashMap<String, LanguageFile>
-        get() = currentState().languageFile
+    inline val languageFile: ConcurrentHashMap<String, LanguageFile>
+        get() = stateFor(TabooLib.callerContext()).languageFile
 
     /** 语言文件代码 */
-    val languageCode: HashSet<String>
-        get() = currentState().languageCode
+    inline val languageCode: HashSet<String>
+        get() = stateFor(TabooLib.callerContext()).languageCode
 
     /** 语言文件代码转换 */
-    val languageCodeTransfer: HashMap<String, String>
-        get() = currentState().languageCodeTransfer
+    inline val languageCodeTransfer: HashMap<String, String>
+        get() = stateFor(TabooLib.callerContext()).languageCodeTransfer
 
     /** 语言文件类型 */
     @Suppress("SpellCheckingInspection")
-    val languageType: HashMap<String, Class<out Type>>
-        get() = currentState().languageType
+    inline val languageType: HashMap<String, Class<out Type>>
+        get() = stateFor(TabooLib.callerContext()).languageType
 
     /** 是否在语言文件中启用 SimpleComponent 格式化 */
-    var enableSimpleComponent: Boolean
-        get() = currentState().enableSimpleComponent
-        set(value) { currentState().enableSimpleComponent = value }
+    inline var enableSimpleComponent: Boolean
+        get() = stateFor(TabooLib.callerContext()).enableSimpleComponent
+        set(value) { stateFor(TabooLib.callerContext()).enableSimpleComponent = value }
 
     /**
      * 是否启用文件监听
      * 于 2024/11/20 起，不再默认启用
      */
-    var enableFileWatcher: Boolean
-        get() = currentState().enableFileWatcher
-        set(value) { currentState().enableFileWatcher = value }
+    inline var enableFileWatcher: Boolean
+        get() = stateFor(TabooLib.callerContext()).enableFileWatcher
+        set(value) { stateFor(TabooLib.callerContext()).enableFileWatcher = value }
 
     /**
      * 重设根目录
      * 传入 "i18n" 会将语言文件写入 "i18n/{0}/{1}" 目录
      */
-    fun setRoot(path: String) {
-        releasePath = "$path/{0}/{1}"
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun setRoot(path: String) {
+        setRoot(path, TabooLib.callerContext())
+    }
+
+    fun setRoot(path: String, ctx: PluginContext) {
+        stateFor(ctx).releasePath = "$path/{0}/{1}"
     }
 
     /** 添加新的语言文件 */
-    fun addLanguage(vararg code: String) {
-        val ctx = TabooLib.activeContext()
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun addLanguage(vararg code: String) {
+        addLanguage(*code, ctx = TabooLib.callerContext())
+    }
+
+    fun addLanguage(vararg code: String, ctx: PluginContext) {
         val state = stateFor(ctx)
         val shouldReload = synchronized(state.reloadLock) {
             state.languageCode += code
@@ -147,27 +155,52 @@ object Language {
     }
 
     /** 获取玩家语言 */
-    fun getLocale(player: ProxyPlayer): String {
-        val transfer = currentState().languageCodeTransfer
-        return PlayerSelectLocaleEvent(player, transfer[player.locale.lowercase()] ?: player.locale).run {
-            call()
-            locale
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun getLocale(player: ProxyPlayer): String {
+        return getLocale(player, TabooLib.callerContext())
+    }
+
+    fun getLocale(player: ProxyPlayer, ctx: PluginContext): String {
+        val transfer = stateFor(ctx).languageCodeTransfer
+        val prev = ScopedContext.push(ctx)
+        return try {
+            PlayerSelectLocaleEvent(player, transfer[player.locale.lowercase()] ?: player.locale).run {
+                call()
+                locale
+            }
+        } finally {
+            ScopedContext.pop(prev)
         }
     }
 
     /** 获取控制台语言 */
-    fun getLocale(): String {
-        val transfer = currentState().languageCodeTransfer
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun getLocale(): String {
+        return getLocale(TabooLib.callerContext())
+    }
+
+    fun getLocale(ctx: PluginContext): String {
+        val transfer = stateFor(ctx).languageCodeTransfer
         val code = Locale.getDefault().toLanguageTag().replace("-", "_").lowercase()
-        return SystemSelectLocaleEvent(transfer[code] ?: code).run {
-            call()
-            locale
+        val prev = ScopedContext.push(ctx)
+        return try {
+            SystemSelectLocaleEvent(transfer[code] ?: code).run {
+                call()
+                locale
+            }
+        } finally {
+            ScopedContext.pop(prev)
         }
     }
 
     @Awake(LifeCycle.INIT)
-    fun reload() {
+    private fun onInit() {
         reload(TabooLib.activeContext())
+    }
+
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun reload() {
+        reload(TabooLib.callerContext())
     }
 
     fun reload(ctx: PluginContext) {

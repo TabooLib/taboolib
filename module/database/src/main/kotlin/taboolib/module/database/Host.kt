@@ -26,10 +26,18 @@ abstract class Host<T : ColumnBuilder> {
 
     abstract val driverClass: String
 
-    fun createDataSource(autoRelease: Boolean = true, withoutConfig: Boolean = false): DataSource {
-        val ctx = if (autoRelease) TabooLib.activeContext() else null
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun createDataSource(autoRelease: Boolean = true, withoutConfig: Boolean = false): DataSource {
+        return createDataSource(
+            autoRelease,
+            withoutConfig,
+            if (autoRelease) TabooLib.callerContext() else null
+        )
+    }
+
+    fun createDataSource(autoRelease: Boolean, withoutConfig: Boolean, ctx: PluginContext?): DataSource {
         val dataSource = if (withoutConfig) Database.createDataSourceWithoutConfig(this) else Database.createDataSource(this)
-        if (ctx != null) {
+        if (autoRelease && ctx != null) {
             val state = stateOf(ctx)
             val hikari = dataSource as HikariDataSource
             if (state.released.get() || ctx.isClosed) {

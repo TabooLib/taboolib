@@ -390,4 +390,112 @@ public class PluginContextLifecycleTest {
             b.close();
         }
     }
+
+    @Test
+    void testPluginContextHolderAutoBindsIsolatesAndUnbinds() throws Exception {
+        byte[] holderABytes = generateContextHolderBytes("com/holder/alpha/boot/PluginContextHolder");
+        byte[] holderBBytes = generateContextHolderBytes("com/holder/beta/boot/PluginContextHolder");
+        InMemoryClassLoader clA = new InMemoryClassLoader(getClass().getClassLoader(), "com.holder.alpha.boot.PluginContextHolder", holderABytes);
+        InMemoryClassLoader clB = new InMemoryClassLoader(getClass().getClassLoader(), "com.holder.beta.boot.PluginContextHolder", holderBBytes);
+        URLClassLoader clChildWithoutOwnHolder = new URLClassLoader(new URL[0], clA);
+        PluginContext ctxA = new PluginContext("Alpha", "1.0", tempDir.toFile(), null, clA, new Object()).pluginPackage("com.holder.alpha");
+        PluginContext ctxB = new PluginContext("Beta", "1.0", tempDir.toFile(), null, clB, new Object()).pluginPackage("com.holder.beta");
+        PluginContext ctxChild = new PluginContext("Child", "1.0", tempDir.toFile(), null, clChildWithoutOwnHolder, new Object()).pluginPackage("com.holder.alpha");
+        try {
+            Class<?> holderA = clA.loadClass("com.holder.alpha.boot.PluginContextHolder");
+            Class<?> holderB = clB.loadClass("com.holder.beta.boot.PluginContextHolder");
+
+            // 脱栈线程直读各自 Holder，零 ThreadLocal，且子加载器不得篡改父插件 Holder
+            assertSame(ctxA, CompletableFuture.supplyAsync(() -> invokeHolder(holderA, "require")).join());
+            assertSame(ctxA, CompletableFuture.supplyAsync(() -> invokeHolder(holderA, "getOrNull")).join());
+            assertSame(ctxB, CompletableFuture.supplyAsync(() -> invokeHolder(holderB, "require")).join());
+            assertSame(ctxB, CompletableFuture.supplyAsync(() -> invokeHolder(holderB, "getOrNull")).join());
+
+            // 关闭 A 后立即解绑并 Fail-Fast，B 不受影响
+            ctxA.close();
+            assertNull(CompletableFuture.supplyAsync(() -> invokeHolder(holderA, "getOrNull")).join());
+            assertThrows(MissingPluginContextException.class, () -> invokeHolderUnwrapped(holderA, "require"));
+            assertSame(ctxB, CompletableFuture.supplyAsync(() -> invokeHolder(holderB, "require")).join());
+        } finally {
+            ctxChild.close();
+            ctxA.close();
+            ctxB.close();
+            clChildWithoutOwnHolder.close();
+            clA.close();
+            clB.close();
+        }
+    }
+
+    private static PluginContext invokeHolder(Class<?> holder, String method) {
+        try {
+            return (PluginContext) holder.getMethod(method).invoke(null);
+        } catch (Throwable ex) {
+            throw new RuntimeException(ex);
+        }
+    }
+
+    private static PluginContext invokeHolderUnwrapped(Class<?> holder, String method) throws Throwable {
+        try {
+            return (PluginContext) holder.getMethod(method).invoke(null);
+        } catch (java.lang.reflect.InvocationTargetException ex) {
+            throw ex.getTargetException();
+        }
+    }
+
+    private static byte[] generateContextHolderBytes(String internalName) {
+        String ctxType = "taboolib/common/runtime/PluginContext";
+        String ctxDesc = "L" + ctxType + ";";
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER, internalName, null, "java/lang/Object", null);
+        cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_VOLATILE, "context", ctxDesc, null, null).visitEnd();
+        MethodVisitor bind = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "bind", "(" + ctxDesc + ")V", null, null);
+        bind.visitCode();
+        bind.visitVarInsn(Opcodes.ALOAD, 0);
+        bind.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "context", ctxDesc);
+        bind.visitInsn(Opcodes.RETURN);
+        bind.visitMaxs(0, 0);
+        bind.visitEnd();
+
+        MethodVisitor unbind = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "unbind", "(" + ctxDesc + ")V", null, null);
+        org.objectweb.asm.Label clear = new org.objectweb.asm.Label();
+        org.objectweb.asm.Label end = new org.objectweb.asm.Label();
+        unbind.visitCode();
+        unbind.visitVarInsn(Opcodes.ALOAD, 0);
+        unbind.visitJumpInsn(Opcodes.IFNULL, clear);
+        unbind.visitFieldInsn(Opcodes.GETSTATIC, internalName, "context", ctxDesc);
+        unbind.visitVarInsn(Opcodes.ALOAD, 0);
+        unbind.visitJumpInsn(Opcodes.IF_ACMPNE, end);
+        unbind.visitLabel(clear);
+        unbind.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+        unbind.visitInsn(Opcodes.ACONST_NULL);
+        unbind.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "context", ctxDesc);
+        unbind.visitLabel(end);
+        unbind.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+        unbind.visitInsn(Opcodes.RETURN);
+        unbind.visitMaxs(0, 0);
+        unbind.visitEnd();
+
+        for (String[] pair : new String[][]{{"getOrNull", "activeContextOrNull"}, {"require", "activeContext"}}) {
+            MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, pair[0], "()" + ctxDesc, null, null);
+            org.objectweb.asm.Label fallback = new org.objectweb.asm.Label();
+            mv.visitCode();
+            mv.visitFieldInsn(Opcodes.GETSTATIC, internalName, "context", ctxDesc);
+            mv.visitVarInsn(Opcodes.ASTORE, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitJumpInsn(Opcodes.IFNULL, fallback);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, ctxType, "isClosed", "()Z", false);
+            mv.visitJumpInsn(Opcodes.IFNE, fallback);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitLabel(fallback);
+            mv.visitFrame(Opcodes.F_APPEND, 1, new Object[]{ctxType}, 0, null);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "taboolib/common/TabooLib", pair[1], "()" + ctxDesc, false);
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }

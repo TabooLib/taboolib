@@ -28,7 +28,6 @@ import taboolib.common.platform.function.getAdapterService
 import taboolib.common.platform.function.submit
 import taboolib.common.platform.service.PlatformCommand
 import taboolib.common.runtime.ContextKey
-import java.lang.invoke.MethodHandles
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.unsafeLazy
@@ -414,10 +413,10 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
         }
 
         var permissionProvider: (command: CommandStructure) -> String
-            inline get() = getPermissionProvider(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+            inline get() = getPermissionProvider(TabooLib.callerContext())
             @Suppress("NOTHING_TO_INLINE")
             inline set(noinline value) {
-                setPermissionProvider(value, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+                setPermissionProvider(value, TabooLib.callerContext())
             }
     }
 }

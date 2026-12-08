@@ -32,14 +32,18 @@ object Components {
     private val USE_ADVENTURE_KEY = ContextKey.of<Boolean>("Components.useAdventure")
 
     /** 使用adventure作为底层（按 PluginContext 隔离，脱栈读默认 false） */
-    var useAdventure: Boolean
-        get() = TabooLib.activeContextOrNull()?.get(USE_ADVENTURE_KEY) ?: false
+    inline var useAdventure: Boolean
+        get() = isUseAdventure(TabooLib.callerContextOrNull())
         set(value) {
-            TabooLib.activeContext().put(USE_ADVENTURE_KEY, value)
+            setUseAdventure(value, TabooLib.callerContext())
         }
 
-    fun isUseAdventure(ctx: PluginContext): Boolean {
-        return ctx.get(USE_ADVENTURE_KEY) ?: false
+    fun isUseAdventure(ctx: PluginContext?): Boolean {
+        return ctx?.get(USE_ADVENTURE_KEY) ?: false
+    }
+
+    fun setUseAdventure(value: Boolean, ctx: PluginContext) {
+        ctx.put(USE_ADVENTURE_KEY, value)
     }
 
     /** 创建空白块 */

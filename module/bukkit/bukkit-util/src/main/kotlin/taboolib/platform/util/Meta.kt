@@ -6,12 +6,11 @@ import org.bukkit.metadata.Metadatable
 import taboolib.common.TabooLib
 import taboolib.common.runtime.PluginContext
 import taboolib.platform.BukkitPlatform
-import java.lang.invoke.MethodHandles
 
 /** 以标记执行 */
 @Suppress("NOTHING_TO_INLINE")
 inline fun Metadatable.runMeta(key: String, value: Any = true, noinline func: () -> Unit) {
-    val ctx = TabooLib.contextOf(MethodHandles.lookup().lookupClass())
+    val ctx = TabooLib.callerContext()
     setMeta(key, value, ctx)
     try {
         func()
@@ -24,7 +23,7 @@ inline fun Metadatable.runMeta(key: String, value: Any = true, noinline func: ()
 @Suppress("NOTHING_TO_INLINE")
 inline fun Metadatable.runMetaIf(key: String, value: Any = true, noinline func: () -> Boolean): Boolean {
     if (!hasMeta(key)) {
-        val ctx = TabooLib.contextOf(MethodHandles.lookup().lookupClass())
+        val ctx = TabooLib.callerContext()
         setMeta(key, value, ctx)
         try {
             return func()
@@ -37,7 +36,7 @@ inline fun Metadatable.runMetaIf(key: String, value: Any = true, noinline func: 
 
 @Suppress("NOTHING_TO_INLINE")
 inline fun Metadatable.setMeta(key: String, value: Any) {
-    setMeta(key, value, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    setMeta(key, value, TabooLib.callerContext())
 }
 
 fun Metadatable.setMeta(key: String, value: Any, ctx: PluginContext) {
@@ -62,7 +61,7 @@ fun Metadatable.getMetaFirstOrNull(key: String): MetadataValue? {
 
 @Suppress("NOTHING_TO_INLINE")
 inline fun Metadatable.removeMeta(key: String) {
-    removeMeta(key, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    removeMeta(key, TabooLib.callerContext())
 }
 
 fun Metadatable.removeMeta(key: String, ctx: PluginContext) {

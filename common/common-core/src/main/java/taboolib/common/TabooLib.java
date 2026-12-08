@@ -160,6 +160,50 @@ public class TabooLib {
     }
 
     /**
+     * 若插件 JAR 内存在构建期生成的 {@code <pluginPackage>.boot.PluginContextHolder}（且归属指定类加载器），
+     * 在启动时绑定唯一 {@link PluginContext}，供字节码折叠后的插件调用点零反查直读。
+     *
+     * @param classLoader   插件类加载器
+     * @param pluginPackage 插件业务根包名
+     * @param ctx           目标插件上下文
+     */
+    public static void bindContextHolder(@Nullable ClassLoader classLoader, @Nullable String pluginPackage, @Nullable PluginContext ctx) {
+        if (ctx == null || pluginPackage == null || pluginPackage.isEmpty() || !isRegistrablePluginLoader(classLoader)) {
+            return;
+        }
+        invokeContextHolder(classLoader, pluginPackage, "bind", ctx);
+    }
+
+    /**
+     * 在插件卸载关闭时解除 {@code <pluginPackage>.boot.PluginContextHolder} 的上下文强引用。
+     *
+     * @param classLoader   插件类加载器
+     * @param pluginPackage 插件业务根包名
+     * @param ctx           期望解绑的插件上下文
+     */
+    public static void unbindContextHolder(@Nullable ClassLoader classLoader, @Nullable String pluginPackage, @Nullable PluginContext ctx) {
+        if (classLoader == null || pluginPackage == null || pluginPackage.isEmpty()) {
+            return;
+        }
+        invokeContextHolder(classLoader, pluginPackage, "unbind", ctx);
+    }
+
+    private static void invokeContextHolder(ClassLoader classLoader, String pluginPackage, String methodName, @Nullable PluginContext ctx) {
+        try {
+            Class<?> holder = Class.forName(pluginPackage + ".boot.PluginContextHolder", false, classLoader);
+            // 仅绑定由该插件自身类加载器定义的 Holder，防止轻插件或同服插件误写宿主/其他插件槽位
+            if (holder.getClassLoader() != classLoader) {
+                return;
+            }
+            holder.getMethod(methodName, PluginContext.class).invoke(null, ctx);
+        } catch (ClassNotFoundException | NoClassDefFoundError | NoSuchMethodException ignored) {
+            // 未经新构建插件打包的旧包或单测无此 Holder，回退 CALLER_CONTEXT / ScopedContext
+        } catch (Throwable ex) {
+            warning("Failed to " + methodName + " PluginContextHolder for " + pluginPackage + ": " + ex);
+        }
+    }
+
+    /**
      * 根据调用方 {@code Class<?>} 解析 {@link PluginContext}（供 Kotlin {@code inline} API 经 {@code MethodHandles.lookup().lookupClass()} 调用）。
      * 优先按调用方所属类加载器 O(1) 词法命中，其次回退线程局部 {@link ScopedContext}。
      *
@@ -190,6 +234,28 @@ public class TabooLib {
             throw new MissingPluginContextException("TabooLib.contextOf(" + (caller != null ? caller.getName() : "null") + ")");
         }
         return ctx;
+    }
+
+    /**
+     * 编译期插件上下文占位入口：由 {@code taboolib-gradle-plugin} 在打包时折叠为插件自有的
+     * {@code <pluginPkg>.boot.PluginContextHolder.require()}；未经打包插件处理的场景回退 {@link #activeContext()}。
+     *
+     * @return 当前插件上下文（非 {@code null}）
+     */
+    @NotNull
+    public static PluginContext callerContext() {
+        return activeContext();
+    }
+
+    /**
+     * 编译期可空插件上下文占位入口：由 {@code taboolib-gradle-plugin} 打包时折叠为
+     * {@code <pluginPkg>.boot.PluginContextHolder.getOrNull()}；未打包场景回退 {@link #activeContextOrNull()}。
+     *
+     * @return 当前插件上下文或 {@code null}
+     */
+    @Nullable
+    public static PluginContext callerContextOrNull() {
+        return activeContextOrNull();
     }
 
     /**

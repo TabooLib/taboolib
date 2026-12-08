@@ -10,7 +10,6 @@ import taboolib.common.platform.service.PlatformListener
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import java.io.Closeable
-import java.lang.invoke.MethodHandles
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -29,7 +28,7 @@ private fun listenerService(ctx: PluginContext): PlatformListener {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun Class<*>.isListened(): Boolean {
-    return isListened(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return isListened(TabooLib.callerContext())
 }
 
 fun Class<*>.isListened(ctx: PluginContext): Boolean {
@@ -46,7 +45,7 @@ inline fun <T> registerBukkitListener(
     ignoreCancelled: Boolean = true,
     noinline func: Closeable.(T) -> Unit,
 ): ProxyListener {
-    return registerBukkitListener(event, priority, ignoreCancelled, func, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return registerBukkitListener(event, priority, ignoreCancelled, func, TabooLib.callerContext())
 }
 
 private fun <T> registerScopedListener(
@@ -84,7 +83,7 @@ inline fun <T> registerBungeeListener(
     ignoreCancelled: Boolean = false,
     noinline func: Closeable.(T) -> Unit,
 ): ProxyListener {
-    return registerBungeeListener(event, level, ignoreCancelled, func, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return registerBungeeListener(event, level, ignoreCancelled, func, TabooLib.callerContext())
 }
 
 fun <T> registerBungeeListener(
@@ -109,7 +108,7 @@ inline fun <T> registerAfyBrokerListener(
     ignoreCancelled: Boolean = false,
     noinline func: Closeable.(T) -> Unit,
 ): ProxyListener {
-    return registerAfyBrokerListener(event, level, ignoreCancelled, func, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return registerAfyBrokerListener(event, level, ignoreCancelled, func, TabooLib.callerContext())
 }
 
 fun <T> registerAfyBrokerListener(
@@ -133,7 +132,7 @@ inline fun <T> registerVelocityListener(
     postOrder: PostOrder = PostOrder.NORMAL,
     noinline func: Closeable.(T) -> Unit,
 ): ProxyListener {
-    return registerVelocityListener(event, postOrder, func, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return registerVelocityListener(event, postOrder, func, TabooLib.callerContext())
 }
 
 fun <T> registerVelocityListener(
@@ -152,7 +151,7 @@ fun <T> registerVelocityListener(
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun unregisterListener(proxyListener: ProxyListener) {
-    unregisterListener(proxyListener, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    unregisterListener(proxyListener, TabooLib.callerContext())
 }
 
 fun unregisterListener(proxyListener: ProxyListener, ctx: PluginContext) {

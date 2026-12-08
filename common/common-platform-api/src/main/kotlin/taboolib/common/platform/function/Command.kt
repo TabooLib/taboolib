@@ -8,10 +8,9 @@ import taboolib.common.platform.command.CommandStructure
 import taboolib.common.platform.command.component.CommandBase
 import taboolib.common.platform.service.PlatformCommand
 import taboolib.common.runtime.PluginContext
-import java.lang.invoke.MethodHandles
 
 inline val commandService: PlatformCommand
-    get() = getCommandService(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getCommandService(TabooLib.callerContext())
 
 fun getCommandService(ctx: PluginContext): PlatformCommand {
     return PlatformFactory.services(ctx)?.command ?: PlatformFactory.getService(ctx)
@@ -27,7 +26,7 @@ inline fun registerCommand(
     completer: CommandCompleter,
     noinline commandBuilder: CommandBase.() -> Unit,
 ) {
-    registerCommand(command, executor, completer, commandBuilder, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    registerCommand(command, executor, completer, commandBuilder, TabooLib.callerContext())
 }
 
 fun registerCommand(
@@ -45,7 +44,7 @@ fun registerCommand(
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun unregisterCommand(command: CommandStructure) {
-    unregisterCommand(command, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    unregisterCommand(command, TabooLib.callerContext())
 }
 
 fun unregisterCommand(command: CommandStructure, ctx: PluginContext) {
@@ -58,7 +57,7 @@ fun unregisterCommand(command: CommandStructure, ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun unregisterCommand(command: String) {
-    unregisterCommand(command, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    unregisterCommand(command, TabooLib.callerContext())
 }
 
 fun unregisterCommand(command: String, ctx: PluginContext) {
@@ -70,7 +69,7 @@ fun unregisterCommand(command: String, ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun unregisterCommands() {
-    unregisterCommands(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    unregisterCommands(TabooLib.callerContext())
 }
 
 fun unregisterCommands(ctx: PluginContext) {

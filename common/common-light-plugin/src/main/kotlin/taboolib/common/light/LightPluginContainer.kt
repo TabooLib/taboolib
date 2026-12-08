@@ -8,7 +8,6 @@ import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.platform.PlatformProvider
 import java.io.File
-import java.lang.invoke.MethodHandles
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -327,7 +326,7 @@ class LightPluginContainer internal constructor(
          */
         @Suppress("NOTHING_TO_INLINE")
         inline fun of(directory: File? = null): LightPluginContainer {
-            val ctx = TabooLib.contextOf(MethodHandles.lookup().lookupClass())
+            val ctx = TabooLib.callerContext()
             return of(ctx, directory)
         }
 

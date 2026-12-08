@@ -179,7 +179,17 @@ public final class PluginContext implements AutoCloseable {
      * @return 当前上下文实例
      */
     public PluginContext pluginPackage(@Nullable String pluginPackage) {
+        String previous = this.pluginPackage;
         this.pluginPackage = pluginPackage;
+        ClassLoader loader = this.pluginClassLoader;
+        if (loader != null) {
+            if (previous != null && !previous.isEmpty() && !previous.equals(pluginPackage)) {
+                TabooLib.unbindContextHolder(loader, previous, this);
+            }
+            if (pluginPackage != null && !pluginPackage.isEmpty() && !closed) {
+                TabooLib.bindContextHolder(loader, pluginPackage, this);
+            }
+        }
         return this;
     }
 
@@ -511,7 +521,11 @@ public final class PluginContext implements AutoCloseable {
             closeQuietly(snapshot.get(i));
         }
         ClassLoader primaryLoader = pluginClassLoader;
+        String pkg = pluginPackage;
         if (primaryLoader != null) {
+            if (pkg != null && !pkg.isEmpty()) {
+                TabooLib.unbindContextHolder(primaryLoader, pkg, this);
+            }
             TabooLib.unregisterContext(primaryLoader, this);
         }
         for (ClassLoader extraLoader : boundClassLoaders) {

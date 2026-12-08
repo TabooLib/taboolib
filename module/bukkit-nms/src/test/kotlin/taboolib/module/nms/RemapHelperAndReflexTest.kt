@@ -18,6 +18,7 @@ import taboolib.module.nms.remap.RemapHelper
 import taboolib.module.nms.remap.RemapReflex
 import taboolib.module.nms.remap.RemapReflexPaper
 import taboolib.module.nms.remap.RemapReflexSpigot
+import taboolib.module.nms.remap.RemapTranslation
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.ref.WeakReference
@@ -214,6 +215,24 @@ class RemapHelperAndReflexTest {
             Reflex.remapper.clear()
             Reflex.remapper.addAll(prevRemappers)
         }
+    }
+
+    @Test
+    fun testRemapTranslationDoesNotRewritePluginClassCollidingWithNmsSimpleName() {
+        val paperMap = Mapping().apply {
+            classMapSpigotToMojang["net.minecraft.network.protocol.PacketType"] = "java.lang.String"
+            classMapMojangToSpigot["java.lang.String"] = "net.minecraft.network.protocol.PacketType"
+        }
+        MinecraftVersion.overrideMappings(Mapping(), paperMap)
+
+        val translation = RemapTranslation()
+        // 插件业务类与 NMS 类同名（如 PacketType）且在共享 CoreLayer 中不可见时，必须保持原类名不被改写。
+        val pluginInternal = "sh/asgard/frontier/gameplay/story/cameron/api/protocol/PacketType"
+        assertEquals(pluginInternal, translation.translateMojangToRuntimeOrKeep(pluginInternal))
+        assertEquals(pluginInternal, translation.translateMojangToSpigotOrKeepRuntime(pluginInternal))
+        // 同理，普通非 NMS 类也不应触发短类名回落
+        val fakeString = "com/example/plugin/String"
+        assertEquals(fakeString, translation.translateMojangToRuntimeOrKeep(fakeString))
     }
 
     private fun buildSimpleClassJar(jarFile: File, internalName: String): File {

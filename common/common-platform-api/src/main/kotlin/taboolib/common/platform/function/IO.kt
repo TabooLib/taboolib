@@ -8,21 +8,20 @@ import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.service.PlatformIO
 import taboolib.common.runtime.PluginContext
 import java.io.File
-import java.lang.invoke.MethodHandles
 import java.util.jar.JarFile
 
 /**
  * 动态读取当前 PluginContext 的 PlatformIO
  */
 inline val ioService: PlatformIO
-    get() = getIoService(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getIoService(TabooLib.callerContext())
 
 fun getIoService(ctx: PluginContext): PlatformIO {
     return PlatformFactory.services(ctx)?.io ?: PlatformFactory.getService(ctx)
 }
 
 inline val ioServiceOrNull: PlatformIO?
-    get() = getIoServiceOrNull(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getIoServiceOrNull(TabooLib.callerContext())
 
 fun getIoServiceOrNull(ctx: PluginContext): PlatformIO? {
     return PlatformFactory.services(ctx)?.io
@@ -48,7 +47,7 @@ fun debug(vararg message: Any?) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun info(vararg message: Any?) {
-    info(*message, ctx = TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    info(*message, ctx = TabooLib.callerContext())
 }
 
 fun info(vararg message: Any?, ctx: PluginContext) {
@@ -65,7 +64,7 @@ fun info(vararg message: Any?, ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun severe(vararg message: Any?) {
-    severe(*message, ctx = TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    severe(*message, ctx = TabooLib.callerContext())
 }
 
 fun severe(vararg message: Any?, ctx: PluginContext) {
@@ -82,7 +81,7 @@ fun severe(vararg message: Any?, ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun warning(vararg message: Any?) {
-    warning(*message, ctx = TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    warning(*message, ctx = TabooLib.callerContext())
 }
 
 fun warning(vararg message: Any?, ctx: PluginContext) {
@@ -99,7 +98,7 @@ fun warning(vararg message: Any?, ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun releaseResourceFile(source: String, replace: Boolean = false, target: String = source): File {
-    return releaseResourceFile(source, replace, target, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return releaseResourceFile(source, replace, target, TabooLib.callerContext())
 }
 
 fun releaseResourceFile(source: String, replace: Boolean = false, target: String = source, ctx: PluginContext): File {
@@ -111,7 +110,7 @@ fun releaseResourceFile(source: String, replace: Boolean = false, target: String
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun releaseResourceFolder(prefix: String, replace: Boolean = false) {
-    releaseResourceFolder(prefix, replace, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    releaseResourceFolder(prefix, replace, TabooLib.callerContext())
 }
 
 fun releaseResourceFolder(prefix: String, replace: Boolean = false, ctx: PluginContext) {
@@ -168,7 +167,7 @@ fun releaseResourceFolder(prefix: String, replace: Boolean = false, ctx: PluginC
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun getJarFile(): File {
-    return getJarFile(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return getJarFile(TabooLib.callerContext())
 }
 
 fun getJarFile(ctx: PluginContext): File {
@@ -180,7 +179,7 @@ fun getJarFile(ctx: PluginContext): File {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun getDataFolder(): File {
-    return getDataFolder(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return getDataFolder(TabooLib.callerContext())
 }
 
 fun getDataFolder(ctx: PluginContext): File {

@@ -3,6 +3,13 @@ package taboolib.module.lang
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+import taboolib.common.TabooLib
+import taboolib.common.platform.ProxyCommandSender
 import taboolib.common.platform.ProxyPlayer
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
@@ -393,5 +400,166 @@ class MinecraftI18nTest {
         } finally {
             ctx.close()
         }
+    }
+
+    @Test
+    fun testInlineLangApisWorkOnDetachedThreadWithoutScopedContext() {
+        val className = DetachedLangCaller::class.java.name
+        val classResource = className.replace('.', '/') + ".class"
+        val rawClassBytes = javaClass.classLoader.getResourceAsStream(classResource)!!.use { it.readBytes() }
+        val holderInternal = "test/detached/boot/PluginContextHolder"
+        val holderClassName = holderInternal.replace('/', '.')
+        val holderBytes = generateHolderClass(holderInternal)
+
+        var foldedCalls = 0
+        val cw = ClassWriter(0)
+        ClassReader(rawClassBytes).accept(object : ClassVisitor(Opcodes.ASM9, cw) {
+            override fun visitMethod(
+                access: Int,
+                name: String?,
+                descriptor: String?,
+                signature: String?,
+                exceptions: Array<out String>?
+            ): MethodVisitor {
+                val mv = super.visitMethod(access, name, descriptor, signature, exceptions)
+                return object : MethodVisitor(Opcodes.ASM9, mv) {
+                    override fun visitMethodInsn(opcode: Int, owner: String?, mName: String?, mDesc: String?, itf: Boolean) {
+                        if (opcode == Opcodes.INVOKESTATIC &&
+                            owner == "taboolib/common/TabooLib" &&
+                            mDesc == "()Ltaboolib/common/runtime/PluginContext;" &&
+                            (mName == "callerContext" || mName == "callerContextOrNull")
+                        ) {
+                            foldedCalls++
+                            super.visitMethodInsn(
+                                Opcodes.INVOKESTATIC,
+                                holderInternal,
+                                if (mName == "callerContext") "require" else "getOrNull",
+                                mDesc,
+                                false
+                            )
+                            return
+                        }
+                        super.visitMethodInsn(opcode, owner, mName, mDesc, itf)
+                    }
+                }
+            }
+        }, 0)
+        assertTrue(foldedCalls >= 3, "Expected kotlinc to inline TabooLib.callerContext() into DetachedLangCaller, got $foldedCalls")
+        val classBytes = cw.toByteArray()
+
+        val pluginLoader = object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                val bytes = when (name) {
+                    className -> classBytes
+                    holderClassName -> holderBytes
+                    else -> null
+                }
+                if (bytes != null) {
+                    val loaded = findLoadedClass(name) ?: defineClass(name, bytes, 0, bytes.size)
+                    if (resolve) resolveClass(loaded)
+                    return loaded
+                }
+                return super.loadClass(name, resolve)
+            }
+        }
+        val dataFolder = tempDir.resolve("data-DetachedLang").toFile().apply { mkdirs() }
+        val jarFile = buildPluginJar(
+            "DetachedLang",
+            mapOf(
+                "lang/zh_CN.yml" to """
+                    greeting: '&a你好, {0}!'
+                    tips:
+                      - '行1-{0}'
+                      - '行2'
+                """.trimIndent()
+            )
+        )
+        val ctx = PluginContext("DetachedLang", "1.0.0", dataFolder, jarFile, pluginLoader, Any())
+            .pluginPackage("test.detached")
+        TabooLib.registerContext(pluginLoader, ctx)
+        try {
+            ScopedContext.runWith(ctx) {
+                Language.releasePath = "${tempDir.resolve("released-detached").toAbsolutePath().toString().replace('\\', '/')}/{0}/lang/{1}"
+                Language.enableFileWatcher = false
+                Language.reload(ctx)
+            }
+            val callerClass = pluginLoader.loadClass(className)
+            val callerInstance = callerClass.getDeclaredConstructor().newInstance()
+            val readMethod = callerClass.getMethod("read", ProxyCommandSender::class.java, String::class.java, String::class.java)
+            val sendMethod = callerClass.getMethod("send", ProxyCommandSender::class.java, String::class.java, String::class.java)
+            val listMethod = callerClass.getMethod("readList", ProxyCommandSender::class.java, String::class.java, String::class.java)
+
+            val fake = FakePlayerRecord("DetachedUser", "zh_CN")
+            val proxy = fake.asProxy()
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                val result = pool.submit(Callable {
+                    assertNull(ScopedContext.currentOrNull(), "Detached thread must have no ScopedContext")
+                    val text = readMethod.invoke(callerInstance, proxy, "greeting", "Steve") as String?
+                    val list = listMethod.invoke(callerInstance, proxy, "tips", "42") as List<*>
+                    sendMethod.invoke(callerInstance, proxy, "greeting", "Alex")
+                    assertNull(ScopedContext.currentOrNull(), "ScopedContext must be cleaned up after call")
+                    Triple(text, list, fake.messages.toList())
+                }).get(10, TimeUnit.SECONDS)
+
+                assertEquals("§a你好, Steve!", result.first)
+                assertEquals(listOf("行1-42", "行2"), result.second)
+                assertEquals(listOf("§a你好, Alex!"), result.third)
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            TabooLib.unregisterContext(pluginLoader, ctx)
+            ctx.close()
+        }
+    }
+
+    private fun generateHolderClass(internalName: String): ByteArray {
+        val desc = "Ltaboolib/common/runtime/PluginContext;"
+        val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, internalName, null, "java/lang/Object", null)
+        cw.visitField(Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_VOLATILE, "context", desc, null, null).visitEnd()
+        cw.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "bind", "($desc)V", null, null).apply {
+            visitCode()
+            visitVarInsn(Opcodes.ALOAD, 0)
+            visitFieldInsn(Opcodes.PUTSTATIC, internalName, "context", desc)
+            visitInsn(Opcodes.RETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "unbind", "($desc)V", null, null).apply {
+            visitCode()
+            visitInsn(Opcodes.ACONST_NULL)
+            visitFieldInsn(Opcodes.PUTSTATIC, internalName, "context", desc)
+            visitInsn(Opcodes.RETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        for (method in listOf("require", "getOrNull")) {
+            cw.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, method, "()$desc", null, null).apply {
+                visitCode()
+                visitFieldInsn(Opcodes.GETSTATIC, internalName, "context", desc)
+                visitInsn(Opcodes.ARETURN)
+                visitMaxs(0, 0)
+                visitEnd()
+            }
+        }
+        cw.visitEnd()
+        return cw.toByteArray()
+    }
+}
+
+class DetachedLangCaller {
+
+    fun read(sender: ProxyCommandSender, node: String, arg: String): String? {
+        return sender.asLangTextOrNull(node, arg)
+    }
+
+    fun readList(sender: ProxyCommandSender, node: String, arg: String): List<String> {
+        return sender.asLangTextList(node, arg)
+    }
+
+    fun send(sender: ProxyCommandSender, node: String, arg: String) {
+        sender.sendLang(node, arg)
     }
 }

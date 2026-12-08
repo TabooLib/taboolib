@@ -583,6 +583,9 @@ public final class ModuleLoader {
             if (deps == null || !deps.hasArtifact("kotlin-stdlib-jdk8")) {
                 specs.add(new String[]{"kotlin-stdlib-jdk8", config.repoCentral, GROUP_KOTLIN, "kotlin-stdlib-jdk8", kotlinVersion});
             }
+            if (deps == null || !deps.hasArtifact("kotlin-reflect")) {
+                specs.add(new String[]{"kotlin-reflect", config.repoCentral, GROUP_KOTLIN, "kotlin-reflect", kotlinVersion});
+            }
             if (coroutinesVersion != null && !"null".equalsIgnoreCase(coroutinesVersion) && (deps == null || !deps.hasArtifact("kotlinx-coroutines-core-jvm"))) {
                 specs.add(new String[]{"kotlinx-coroutines-core-jvm", config.repoCentral, GROUP_KOTLINX, "kotlinx-coroutines-core-jvm", coroutinesVersion});
             }
@@ -638,7 +641,7 @@ public final class ModuleLoader {
     private static boolean isDepsReady(RuntimeLayers.DepsLayer deps, String kotlinVersion, String coroutinesVersion) {
         if (deps == null) return false;
         if (kotlinVersion != null && !"null".equalsIgnoreCase(kotlinVersion)) {
-            if (!deps.hasArtifact("kotlin-stdlib") || !deps.hasArtifact("kotlin-stdlib-jdk8")) return false;
+            if (!deps.hasArtifact("kotlin-stdlib") || !deps.hasArtifact("kotlin-stdlib-jdk8") || !deps.hasArtifact("kotlin-reflect")) return false;
             if (coroutinesVersion != null && !"null".equalsIgnoreCase(coroutinesVersion) && (!deps.hasArtifact("kotlinx-coroutines-core-jvm") || !deps.isCoroutinesWarmupScheduled())) {
                 return false;
             }

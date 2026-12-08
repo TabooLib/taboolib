@@ -5,7 +5,6 @@ import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.function.submit
 import taboolib.common.platform.service.PlatformIO
 import taboolib.common.runtime.PluginContext
-import java.lang.invoke.MethodHandles
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -63,7 +62,7 @@ internal fun <T> executeSync(ctx: PluginContext, inlineOnMain: Boolean, func: ()
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> sync(noinline func: () -> T): T {
-    return executeSync(TabooLib.contextOf(MethodHandles.lookup().lookupClass()), inlineOnMain = false, func = func)
+    return executeSync(TabooLib.callerContext(), inlineOnMain = false, func = func)
 }
 
 fun <T> sync(ctx: PluginContext, func: () -> T): T {
@@ -78,7 +77,7 @@ fun <T> sync(ctx: PluginContext, func: () -> T): T {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> runSync(noinline func: () -> T): T {
-    return executeSync(TabooLib.contextOf(MethodHandles.lookup().lookupClass()), inlineOnMain = true, func = func)
+    return executeSync(TabooLib.callerContext(), inlineOnMain = true, func = func)
 }
 
 fun <T> runSync(ctx: PluginContext, func: () -> T): T {

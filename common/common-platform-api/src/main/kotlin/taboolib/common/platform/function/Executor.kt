@@ -4,13 +4,12 @@ import taboolib.common.TabooLib
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.service.PlatformExecutor
 import taboolib.common.runtime.PluginContext
-import java.lang.invoke.MethodHandles
 
 /**
  * 动态读取当前 PluginContext 的 PlatformExecutor
  */
 inline val executorService: PlatformExecutor
-    get() = getExecutorService(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    get() = getExecutorService(TabooLib.callerContext())
 
 fun getExecutorService(ctx: PluginContext): PlatformExecutor {
     return PlatformFactory.services(ctx)?.executor ?: PlatformFactory.getService(ctx)
@@ -21,7 +20,7 @@ fun getExecutorService(ctx: PluginContext): PlatformExecutor {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun startExecutor() {
-    startExecutor(TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    startExecutor(TabooLib.callerContext())
 }
 
 fun startExecutor(ctx: PluginContext) {
@@ -33,7 +32,7 @@ fun startExecutor(ctx: PluginContext) {
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun runTask(executor: Runnable): PlatformExecutor.PlatformTask {
-    return runTask(executor, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return runTask(executor, TabooLib.callerContext())
 }
 
 fun runTask(executor: Runnable, ctx: PluginContext): PlatformExecutor.PlatformTask {
@@ -52,7 +51,7 @@ inline fun submit(
     period: Long = 0,
     noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
 ): PlatformExecutor.PlatformTask {
-    return submit(now, async, delay, period, executor, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return submit(now, async, delay, period, executor, TabooLib.callerContext())
 }
 
 fun submit(
@@ -77,7 +76,7 @@ inline fun submitAsync(
     period: Long = 0,
     noinline executor: PlatformExecutor.PlatformTask.() -> Unit,
 ): PlatformExecutor.PlatformTask {
-    return submitAsync(now, delay, period, executor, TabooLib.contextOf(MethodHandles.lookup().lookupClass()))
+    return submitAsync(now, delay, period, executor, TabooLib.callerContext())
 }
 
 fun submitAsync(
