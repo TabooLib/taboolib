@@ -194,10 +194,10 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
             }
             if (rollback) {
                 cleanupEntry(entry)
-                sync()
+                requestSync()
             } else if (serverBootCompleted.get() || ctx.currentLifeCycle.ordinal >= LifeCycle.ACTIVE.ordinal) {
-                // 运行期动态注册或热重载立即同步命令树；初次开服 ENABLE 期间跳过逐条 syncCommands，交由服务端 enablePlugins 结束后的统一同步
-                sync()
+                // 运行期动态注册或热重载合并到下一 tick 统一同步命令树，避免同 tick 卸载/重注册与 Paper 异步命令构建线程并发冲突
+                requestSync()
             }
         }, ctx = ctx)
     }
@@ -219,7 +219,7 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
         } else {
             knownCommands.remove(command)
         }
-        sync()
+        requestSync()
     }
 
     override fun unregisterCommands() {
@@ -232,7 +232,7 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
             return
         }
         entries.forEach { cleanupEntry(it) }
-        sync()
+        requestSync()
     }
 
     override fun close() {
@@ -249,7 +249,7 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
             return
         }
         entries.forEach { cleanupEntry(it) }
-        runCatching { sync() }
+        runCatching { requestSync() }
     }
 
     private fun cleanupEntry(entry: RegisteredCommandEntry) {
@@ -295,14 +295,45 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
         return isSupportedUnknownCommand
     }
 
+    /**
+     * 将同一 tick 内的命令注销/重注册合并为下一 tick 单次同步，避免热重载期间修改命令树与 Paper 异步命令构建线程并发冲突。
+     */
+    private fun requestSync() {
+        if (syncCommandsMethod == null) {
+            return
+        }
+        if (!syncScheduled.compareAndSet(false, true)) {
+            return
+        }
+        val scheduled = runCatching {
+            val hostPlugin = resolveSyncHostPlugin(context)
+            if (hostPlugin != null && hostPlugin.isEnabled) {
+                Bukkit.getScheduler().runTaskLater(hostPlugin, Runnable {
+                    syncScheduled.set(false)
+                    sync()
+                }, 1L)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!scheduled) {
+            syncScheduled.set(false)
+            sync()
+        }
+    }
+
     fun sync() {
         // 1.13 sync commands
         val method = syncCommandsMethod ?: return
         runCatching {
             method.invoke(Bukkit.getServer())
-            val players = Bukkit.getOnlinePlayers()
-            if (players.isNotEmpty()) {
-                players.forEach { it.invokeMethod<Void>("updateCommands") }
+            // Paper 1.20.5+ Brigadier 下 CraftServer.syncCommands() 已向所有在线玩家异步派发 sendCommands，避免重复触发第二轮并发构建
+            if (!hasPaperBrigadierCommands) {
+                val players = Bukkit.getOnlinePlayers()
+                if (players.isNotEmpty()) {
+                    players.forEach { it.invokeMethod<Void>("updateCommands") }
+                }
             }
             isSupportedUnknownCommand = true
         }
@@ -312,9 +343,28 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
 
         private val serverBootCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
 
+        private val syncScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        private val hasPaperBrigadierCommands: Boolean by unsafeLazy {
+            runCatching {
+                Class.forName("io.papermc.paper.command.brigadier.PaperCommands")
+                true
+            }.getOrDefault(false)
+        }
+
         private val syncCommandsMethod: java.lang.reflect.Method? by unsafeLazy {
             runCatching {
                 Bukkit.getServer().javaClass.getMethod("syncCommands")
+            }.getOrNull()
+        }
+
+        private fun resolveSyncHostPlugin(context: PluginContext): Plugin? {
+            val own = runCatching { BukkitPlatform.getNativePlugin(context) }.getOrNull()
+            if (own != null && own.isEnabled) {
+                return own
+            }
+            return runCatching {
+                Bukkit.getPluginManager().plugins.firstOrNull { it.isEnabled }
             }.getOrNull()
         }
 
