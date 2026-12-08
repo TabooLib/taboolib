@@ -87,7 +87,7 @@ flowchart TB
 | 资源路径 | 位置 | 来源 | 用途 |
 | --- | --- | --- | --- |
 | `META-INF/taboolib/manifest.properties` | 插件 JAR | 插件构建期生成 | 声明共享运行时元数据（由 `PluginManifest` 解析并参与全服预扫与版本协商） |
-| `META-INF/taboolib/env.properties` | 插件 JAR；工作目录下为 `env.properties` | 可选配置 | 覆盖仓库地址、`file-libs`、`file-light-plugins`、`cache-dir`、`core-jar`、`taboolib-dev` 等运行环境参数 |
+| `META-INF/taboolib/env.properties` | 插件 JAR；工作目录下为 `env.properties` | 可选配置 | 覆盖仓库地址、`file-libs`、`file-light-plugins`、`file-light-plugins-data`、`cache-dir`、`core-jar`、`taboolib-dev` 等运行环境参数 |
 
 ### `META-INF/taboolib/manifest.properties` 字段说明（`PluginManifest`）
 

@@ -12,12 +12,14 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import taboolib.boot.Environment
 import taboolib.common.LifeCycle
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.kernel.KernelHooks
 import taboolib.common.runtime.platform.PlatformProvider
 import java.io.File
 import java.net.URLClassLoader
+import java.util.Properties
 import javax.tools.ToolProvider
 
 class LightPluginContainerTest {
@@ -404,6 +406,57 @@ class LightPluginContainerTest {
             KernelHooks.onPluginDetach(adyCtx)
             frontierLoader.close()
             adyLoader.close()
+        }
+    }
+
+    @Test
+    fun `native light plugin dataRoot supports optional env and system property overrides`() {
+        val prevDir = System.getProperty("taboolib.light-plugins")
+        val prevData = System.getProperty("taboolib.light-plugins-data")
+        val pluginsDir = File(tempDir, "plugins").apply { mkdirs() }
+        val hostData = File(pluginsDir, "HostPlugin").apply { mkdirs() }
+        val nativeDir = File(tempDir, "custom-light-plugins").apply { mkdirs() }
+        val customDataRoot = File(tempDir, "shared-data")
+        val nativeHost = PluginContext("HostPlugin", "1.0.0", hostData, null, javaClass.classLoader, Any()).apply {
+            put(PlatformProvider.CONTEXT_KEY, platform)
+            currentLifeCycle = LifeCycle.ACTIVE
+        }.also { hosts += it }
+
+        try {
+            System.setProperty("taboolib.light-plugins", nativeDir.absolutePath)
+            System.clearProperty("taboolib.light-plugins-data")
+
+            // Environment 优先级：系统属性 > env.properties > null，忽略纯空白
+            val env = Properties().apply { setProperty("file-light-plugins-data", "  self  ") }
+            assertEquals("self", Environment.fileLightPluginsData(env))
+            assertNull(Environment.fileLightPluginsData(Properties().apply { setProperty("file-light-plugins-data", "   ") }))
+            System.setProperty("taboolib.light-plugins-data", "  ${customDataRoot.absolutePath}  ")
+            assertEquals(customDataRoot.absolutePath, Environment.fileLightPluginsData(env))
+
+            // LightPluginRuntime.dataRoot 解析：默认 plugins/、self -> directory()、plugins -> plugins/、自定义路径
+            System.clearProperty("taboolib.light-plugins-data")
+            assertEquals(pluginsDir, LightPluginRuntime.dataRoot(nativeHost))
+
+            System.setProperty("taboolib.light-plugins-data", "self")
+            assertEquals(nativeDir, LightPluginRuntime.dataRoot(nativeHost))
+
+            System.setProperty("taboolib.light-plugins-data", "plugins")
+            assertEquals(pluginsDir, LightPluginRuntime.dataRoot(nativeHost))
+
+            System.setProperty("taboolib.light-plugins-data", customDataRoot.absolutePath)
+            assertEquals(customDataRoot, LightPluginRuntime.dataRoot(nativeHost))
+
+            // 端到端验证：开启 self 后原生容器将数据目录直接落在 light-plugins/<id>/
+            System.setProperty("taboolib.light-plugins-data", "self")
+            pluginJar(nativeDir, "demo")
+            LightPluginRuntime.startNative(nativeHost)
+            val runtimeContainer = LightPluginRuntime.container()
+            assertEquals(nativeDir, runtimeContainer?.dataRoot)
+            assertEquals(File(nativeDir, "demo"), runtimeContainer?.get("demo")?.dataFolder)
+        } finally {
+            LightPluginRuntime.stopNative()
+            if (prevDir == null) System.clearProperty("taboolib.light-plugins") else System.setProperty("taboolib.light-plugins", prevDir)
+            if (prevData == null) System.clearProperty("taboolib.light-plugins-data") else System.setProperty("taboolib.light-plugins-data", prevData)
         }
     }
 

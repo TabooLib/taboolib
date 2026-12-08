@@ -256,6 +256,36 @@ public final class Environment {
     }
 
     /**
+     * 解析当前生效的原生轻插件数据根目录配置（基于运行时快照与 {@code -Dtaboolib.light-plugins-data}）。
+     * 未配置或为空时返回 {@code null}，表示沿用默认策略（与普通插件同级位于 {@code plugins/}）。
+     *
+     * @return 显式配置的数据根目录（支持 {@code "self"}、{@code "plugins"} 或具体路径），未配置时返回 {@code null}
+     */
+    public static String fileLightPluginsData() {
+        return fileLightPluginsData(current());
+    }
+
+    /**
+     * 解析原生轻插件数据根目录配置（优先级：{@code -Dtaboolib.light-plugins-data} → {@code env} 中的 {@code file-light-plugins-data} → {@code null}）。
+     *
+     * @param env 环境属性表（可为 {@code null}）
+     * @return 去除首尾空白后的配置值，未配置或空白时返回 {@code null}
+     */
+    public static String fileLightPluginsData(Properties env) {
+        String sys = System.getProperty("taboolib.light-plugins-data");
+        if (sys != null && !sys.trim().isEmpty()) {
+            return sys.trim();
+        }
+        if (env != null) {
+            String prop = env.getProperty("file-light-plugins-data");
+            if (prop != null && !prop.trim().isEmpty()) {
+                return prop.trim();
+            }
+        }
+        return null;
+    }
+
+    /**
      * 返回下载连接超时毫秒数（优先 {@code -Dtaboolib.download.connect-timeout}，默认 {@value #DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_MS}）。
      *
      * @return 连接超时（毫秒）

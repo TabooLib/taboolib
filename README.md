@@ -139,7 +139,7 @@ taboolib {
 }
 ```
 
-把构建出的 JAR 放进服务端根目录的 `light-plugins/`（目录需要自己创建）。服务器上至少要有一个普通的 TabooLib 插件，轻插件在它启用后加载，数据目录仍然是 `plugins/<插件名>`。目录位置可以用 `-Dtaboolib.light-plugins=<路径>` 或 `env.properties` 里的 `file-light-plugins` 修改。
+把构建出的 JAR 放进服务端根目录的 `light-plugins/`（目录需要自己创建）。服务器上至少要有一个普通的 TabooLib 插件，轻插件在它启用后加载，数据目录默认是 `plugins/<插件名>`。目录位置可以用 `-Dtaboolib.light-plugins=<路径>` 或 `env.properties` 里的 `file-light-plugins` 修改；数据根目录可以用 `-Dtaboolib.light-plugins-data=<路径|self|plugins>` 或 `env.properties` 里的 `file-light-plugins-data` 覆盖（配成 `self` 或 `light-plugins` 即可落到 `light-plugins/<插件名>`）。
 
 ## 运维指令
 
