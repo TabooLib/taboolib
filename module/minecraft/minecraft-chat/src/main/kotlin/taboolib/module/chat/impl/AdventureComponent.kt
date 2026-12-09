@@ -81,9 +81,8 @@ class AdventureComponent() : ComponentText {
     }
 
     override fun append(other: ComponentText): ComponentText {
-        other as? AdventureComponent ?: throw UnsupportedVersionException()
         flush()
-        latest += other.component
+        latest += toAdventureComponent(other)
         return this
     }
 
@@ -97,7 +96,7 @@ class AdventureComponent() : ComponentText {
             text,
             obj.map {
                 when (it) {
-                    is AdventureComponent -> it.component
+                    is ComponentText -> toAdventureComponent(it)
                     is ComponentLike -> it
                     else -> Component.text(it.toString())
                 }
@@ -131,11 +130,11 @@ class AdventureComponent() : ComponentText {
     }
 
     override fun hoverText(text: String): ComponentText {
-        return hoverText(ComponentText.of(text))
+        return hoverText(AdventureComponent().append(text))
     }
 
     override fun hoverText(text: List<String>): ComponentText {
-        val component = ComponentText.empty()
+        val component = AdventureComponent()
         text.forEachIndexed { index, s ->
             component.append(s)
             if (index != text.size - 1) {
@@ -146,8 +145,7 @@ class AdventureComponent() : ComponentText {
     }
 
     override fun hoverText(text: ComponentText): ComponentText {
-        text as? AdventureComponent ?: error("Unsupported component type.")
-        latest.hoverEvent(HoverEvent.showText(text.component))
+        latest.hoverEvent(HoverEvent.showText(toAdventureComponent(text)))
         return this
     }
 
@@ -157,13 +155,21 @@ class AdventureComponent() : ComponentText {
     }
 
     override fun hoverEntity(id: String, type: String?, name: String?): ComponentText {
-        return hoverEntity(id, type, name?.let { Components.text(name) })
+        return hoverEntity(id, type, name?.let { AdventureComponent().append(it) })
     }
 
     override fun hoverEntity(id: String, type: String?, name: ComponentText?): ComponentText {
-        val component = if (name is AdventureComponent) name.component else null
+        val component = name?.let { toAdventureComponent(it) }
         latest.hoverEvent(HoverEvent.showEntity(Key.key(type!!), UUID.fromString(id), component))
         return this
+    }
+
+    private fun toAdventureComponent(other: ComponentText): Component {
+        return if (other is AdventureComponent) {
+            other.component
+        } else {
+            GsonComponentSerializer.gson().deserialize(other.toRawMessage())
+        }
     }
 
     override fun click(action: ClickAction, value: String): ComponentText {

@@ -33,7 +33,7 @@ import java.util.function.Consumer
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> Location.callRegion(noinline executor: () -> T): T {
-    return callRegion(executor, TabooLib.callerContext())
+    return if (!Folia.isFolia) executor() else callRegion(executor, TabooLib.callerContext())
 }
 
 fun <T> Location.callRegion(executor: () -> T, ctx: PluginContext): T {
@@ -136,7 +136,7 @@ fun Location.submit(
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> Entity.callRegion(noinline executor: () -> T): T {
-    return callRegion(executor, TabooLib.callerContext())
+    return if (!Folia.isFolia) executor() else callRegion(executor, TabooLib.callerContext())
 }
 
 fun <T> Entity.callRegion(executor: () -> T, ctx: PluginContext): T {
@@ -221,7 +221,7 @@ fun Entity.submit(
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> Block.callRegion(noinline executor: () -> T): T {
-    return location.callRegion(executor, TabooLib.callerContext())
+    return if (!Folia.isFolia) executor() else location.callRegion(executor, TabooLib.callerContext())
 }
 
 /**
@@ -268,7 +268,7 @@ inline fun Block.submit(
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> Chunk.callRegion(noinline executor: () -> T): T {
-    return callRegion(executor, TabooLib.callerContext())
+    return if (!Folia.isFolia) executor() else callRegion(executor, TabooLib.callerContext())
 }
 
 fun <T> Chunk.callRegion(executor: () -> T, ctx: PluginContext): T {
@@ -337,7 +337,7 @@ fun Chunk.submit(
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> World.callRegion(x: Double, z: Double, noinline executor: () -> T): T {
-    return Location(this, x, 64.0, z).callRegion(executor, TabooLib.callerContext())
+    return if (!Folia.isFolia) executor() else Location(this, x, 64.0, z).callRegion(executor, TabooLib.callerContext())
 }
 
 /**
@@ -345,7 +345,7 @@ inline fun <T> World.callRegion(x: Double, z: Double, noinline executor: () -> T
  */
 @Suppress("NOTHING_TO_INLINE")
 inline fun <T> World.callRegion(x: Int, y: Int, z: Int, noinline executor: () -> T): T {
-    return Location(this, x.toDouble(), y.toDouble(), z.toDouble()).callRegion(executor, TabooLib.callerContext())
+    return if (!Folia.isFolia) executor() else Location(this, x.toDouble(), y.toDouble(), z.toDouble()).callRegion(executor, TabooLib.callerContext())
 }
 
 /**

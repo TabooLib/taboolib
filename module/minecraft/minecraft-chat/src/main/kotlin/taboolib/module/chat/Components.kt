@@ -47,8 +47,11 @@ object Components {
     }
 
     /** 创建空白块 */
-    fun empty(): ComponentText {
-        return if (useAdventure) {
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun empty(): ComponentText = empty(TabooLib.callerContextOrNull())
+
+    fun empty(ctx: PluginContext?): ComponentText {
+        return if (isUseAdventure(ctx)) {
             AdventureComponent()
         } else {
             DefaultComponent()
@@ -56,27 +59,35 @@ object Components {
     }
 
     /** 创建文本块 */
-    @JvmOverloads
-    fun text(text: String, color: Boolean = true): ComponentText = empty().append(text, color)
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun text(text: String, color: Boolean = true): ComponentText = empty(TabooLib.callerContextOrNull()).append(text, color)
 
     /** 创建分数文本块 */
-    fun score(name: String, objective: String): ComponentText = empty().appendScore(name, objective)
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun score(name: String, objective: String): ComponentText = empty(TabooLib.callerContextOrNull()).appendScore(name, objective)
 
     /** 创建按键文本块 */
-    fun keybind(key: String): ComponentText = empty().appendKeybind(key)
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun keybind(key: String): ComponentText = empty(TabooLib.callerContextOrNull()).appendKeybind(key)
 
     /** 创建选择器文本块 */
-    fun selector(selector: String): ComponentText = empty().appendSelector(selector)
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun selector(selector: String): ComponentText = empty(TabooLib.callerContextOrNull()).appendSelector(selector)
 
     /** 创建翻译文本块 */
-    fun translation(text: String, vararg obj: Any): ComponentText = empty().appendTranslation(text, *obj)
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun translation(text: String, vararg obj: Any): ComponentText = empty(TabooLib.callerContextOrNull()).appendTranslation(text, *obj)
 
     /** 创建翻译文本块 */
-    fun translation(text: String, obj: List<Any>): ComponentText = empty().appendTranslation(text, obj)
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun translation(text: String, obj: List<Any>): ComponentText = empty(TabooLib.callerContextOrNull()).appendTranslation(text, obj)
 
     /** 从原始信息中读取 */
-    fun parseRaw(text: String): ComponentText {
-        return if (useAdventure) {
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun parseRaw(text: String): ComponentText = parseRaw(text, TabooLib.callerContextOrNull())
+
+    fun parseRaw(text: String, ctx: PluginContext?): ComponentText {
+        return if (isUseAdventure(ctx)) {
             AdventureComponent(GsonComponentSerializer.gson().deserialize(text))
         } else {
             DefaultComponent(ComponentSerializer.parse(text).toList())

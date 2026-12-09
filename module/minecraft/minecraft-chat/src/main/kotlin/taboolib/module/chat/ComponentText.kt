@@ -143,16 +143,19 @@ interface ComponentText : Source {
 
     companion object {
 
-        fun empty(): ComponentText {
-            return Components.empty()
+        @Suppress("NOTHING_TO_INLINE")
+        inline fun empty(): ComponentText {
+            return Components.empty(taboolib.common.TabooLib.callerContextOrNull())
         }
 
-        fun of(text: String): ComponentText {
-            return Components.text(text)
+        @Suppress("NOTHING_TO_INLINE")
+        inline fun of(text: String): ComponentText {
+            return Components.empty(taboolib.common.TabooLib.callerContextOrNull()).append(text)
         }
 
-        fun raw(raw: String): ComponentText {
-            return Components.parseRaw(raw)
+        @Suppress("NOTHING_TO_INLINE")
+        inline fun raw(raw: String): ComponentText {
+            return Components.parseRaw(raw, taboolib.common.TabooLib.callerContextOrNull())
         }
     }
 }

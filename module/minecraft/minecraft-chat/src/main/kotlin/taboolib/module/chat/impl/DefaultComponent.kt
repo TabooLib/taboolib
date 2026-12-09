@@ -103,9 +103,12 @@ class DefaultComponent() : ComponentText {
     }
 
     override fun append(other: ComponentText): ComponentText {
-        other as? DefaultComponent ?: throw UnsupportedVersionException()
         flush()
-        latest += other.component
+        if (other is DefaultComponent) {
+            latest += other.component
+        } else {
+            latest += ComponentSerializer.parse(other.toRawMessage())
+        }
         return this
     }
 
@@ -115,7 +118,7 @@ class DefaultComponent() : ComponentText {
 
     override fun appendTranslation(text: String, obj: List<Any>): ComponentText {
         flush()
-        latest += TranslatableComponent(text, *obj.map { if (it is DefaultComponent) it.component else it }.toTypedArray())
+        latest += TranslatableComponent(text, *obj.map { if (it is ComponentText) toBungeeComponent(it) else it }.toTypedArray())
         return this
     }
 
@@ -144,11 +147,11 @@ class DefaultComponent() : ComponentText {
     }
 
     override fun hoverText(text: String): ComponentText {
-        return hoverText(ComponentText.of(text))
+        return hoverText(DefaultComponent().append(text))
     }
 
     override fun hoverText(text: List<String>): ComponentText {
-        val component = ComponentText.empty()
+        val component = DefaultComponent()
         text.forEachIndexed { index, s ->
             component.append(s)
             if (index != text.size - 1) {
@@ -159,13 +162,13 @@ class DefaultComponent() : ComponentText {
     }
 
     override fun hoverText(text: ComponentText): ComponentText {
-        text as? DefaultComponent ?: error("Unsupported component type.")
+        val bungee = toBungeeComponent(text)
         try {
-            latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_TEXT, Text(arrayOf(text.component))) }
+            latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_TEXT, Text(arrayOf(bungee))) }
         } catch (_: NoClassDefFoundError) {
-            latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_TEXT, arrayOf(text.component)) }
+            latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_TEXT, arrayOf(bungee)) }
         } catch (_: NoSuchMethodError) {
-            latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_TEXT, arrayOf(text.component)) }
+            latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_TEXT, arrayOf(bungee)) }
         }
         return this
     }
@@ -193,12 +196,21 @@ class DefaultComponent() : ComponentText {
 
     override fun hoverEntity(id: String, type: String?, name: ComponentText?): ComponentText {
         try {
-            val component = if (name is DefaultComponent) name.component else null
+            val component = name?.let { toBungeeComponent(it) }
             latest.forEach { it.hoverEvent = HoverEvent(HoverEvent.Action.SHOW_ENTITY, Entity(type, id, component)) }
         } catch (_: NoClassDefFoundError) {
             TODO("Unsupported hover entity for this version.")
         }
         return this
+    }
+
+    private fun toBungeeComponent(other: ComponentText): BaseComponent {
+        return if (other is DefaultComponent) {
+            other.component
+        } else {
+            val parsed = ComponentSerializer.parse(other.toRawMessage())
+            if (parsed.size == 1) parsed[0] else TextComponent(*parsed)
+        }
     }
 
     override fun click(action: ClickAction, value: String): ComponentText {

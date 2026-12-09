@@ -244,4 +244,19 @@ class MinecraftChatTest {
             ctxB.close()
         }
     }
+
+    @Test
+    fun testCrossImplementationComponentAppendAndHover() {
+        val defaultChild = DefaultComponent().append("FromDefault")
+        val advParent = AdventureComponent().append("Adv:").append(defaultChild).hoverText(defaultChild)
+        assertTrue(advParent.toPlainText().contains("Adv:"))
+        assertTrue(advParent.toPlainText().contains("FromDefault"))
+        assertTrue(advParent.toRawMessage().contains("FromDefault"))
+
+        val advChild = AdventureComponent().append("FromAdventure")
+        val defaultParent = DefaultComponent().append("Def:").append(advChild).hoverText(advChild)
+        assertTrue(defaultParent.toPlainText().contains("Def:"))
+        assertTrue(defaultParent.toPlainText().contains("FromAdventure"))
+        assertTrue(defaultParent.toRawMessage().contains("FromAdventure"))
+    }
 }
