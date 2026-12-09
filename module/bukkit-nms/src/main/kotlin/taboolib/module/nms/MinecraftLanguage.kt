@@ -11,7 +11,6 @@ import taboolib.common.io.newFile
 import taboolib.common.platform.Awake
 import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
-import taboolib.common.platform.function.info
 import taboolib.common.util.t
 import java.io.File
 import java.net.URL
@@ -167,7 +166,7 @@ object MinecraftLanguage {
             }
             // 检查本地文件是否有效
             if (!checkFiles()) {
-                info(
+                TabooLib.println(
                     """
                         正在下载 Minecraft 语言文件 ...
                         Downloading Minecraft language files ...

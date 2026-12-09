@@ -174,20 +174,59 @@ class NmsStableIsolationTest {
         }
     }
 
+    class ScoreboardCaller : java.util.function.Consumer<Player> {
+        override fun accept(player: Player) = player.sendScoreboard("title", "line")
+    }
+
+    @Test
+    fun testUnscopedScoreboardCallResolvesEachPluginOnTheSameWorker() {
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val fixture = ScoreboardCaller::class.java
+        val bytes = fixture.getResourceAsStream("/${fixture.name.replace('.', '/')}.class")!!.use { it.readBytes() }
+        val seen = mutableListOf<String>()
+        val player = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
+            require(method.name == "getUniqueId")
+            seen += TabooLib.activeContext().pluginId
+            UUID.randomUUID() // 未上线的玩家不需要构造 NMS 包。
+        } as Player
+        try {
+            for (id in listOf("First", "Second")) {
+                val loader = object : ClassLoader(javaClass.classLoader) {
+                    fun defineCaller() = defineClass(fixture.name, bytes, 0, bytes.size)
+                }
+                val ctx = PluginContext(Any(), id, loader)
+                TabooLib.registerContext(loader, ctx)
+                try {
+                    @Suppress("UNCHECKED_CAST")
+                    val caller = loader.defineCaller().getDeclaredConstructor().newInstance() as java.util.function.Consumer<Player>
+                    worker.submit {
+                        assertNull(ScopedContext.currentOrNull())
+                        caller.accept(player)
+                        assertNull(ScopedContext.currentOrNull())
+                    }.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                } finally {
+                    TabooLib.unregisterContext(loader, ctx)
+                    ctx.close()
+                }
+            }
+            assertEquals(listOf("First", "Second"), seen)
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
     @Test
     fun testNmsTranslateSeparatesCacheKeysByLocale() {
-        val translateField = Class.forName("taboolib.module.nms.NMSTranslateKt").getDeclaredField("translate")
-        translateField.isAccessible = true
+        // 预置语言样本时避开会触发真实网络下载的公开 getter。
+        val field = MinecraftLanguage::class.java.getDeclaredField("_files").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
-        val cache = translateField.get(null) as ConcurrentHashMap<String, String>
-        assertTrue(cache is ConcurrentHashMap<*, *>, "NMSTranslate cache must be thread-safe ConcurrentHashMap")
-
-        val prevFiles = HashMap(MinecraftLanguage.files)
+        val files = field.get(MinecraftLanguage) as ConcurrentHashMap<String, MinecraftLanguage.LanguageFile>
+        val prevFiles = HashMap(files)
         try {
             val zhJson = JsonObject().apply { addProperty("block.minecraft.stone", "石头") }
             val enJson = JsonObject().apply { addProperty("block.minecraft.stone", "Stone") }
-            MinecraftLanguage.files["zh_cn"] = MinecraftLanguage.LanguageFile.FormatJson(File("zh_cn"), zhJson)
-            MinecraftLanguage.files["en_gb"] = MinecraftLanguage.LanguageFile.FormatJson(File("en_gb"), enJson)
+            files["zh_cn"] = MinecraftLanguage.LanguageFile.FormatJson(File("zh_cn"), zhJson)
+            files["en_gb"] = MinecraftLanguage.LanguageFile.FormatJson(File("en_gb"), enJson)
 
             val resolveMethod = Class.forName("taboolib.module.nms.NMSTranslateKt").getDeclaredMethod("resolveLanguage", Player::class.java)
             resolveMethod.isAccessible = true
@@ -206,8 +245,8 @@ class NmsStableIsolationTest {
             assertEquals("Stone", enResolved.second["block.minecraft.stone"])
             assertNotEquals(zhResolved.first, enResolved.first, "Different player locales must produce distinct cache prefixes")
         } finally {
-            MinecraftLanguage.files.clear()
-            MinecraftLanguage.files.putAll(prevFiles)
+            files.clear()
+            files.putAll(prevFiles)
         }
     }
 

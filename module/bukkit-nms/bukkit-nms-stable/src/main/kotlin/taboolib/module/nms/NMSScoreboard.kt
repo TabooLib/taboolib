@@ -9,6 +9,7 @@ import taboolib.common.platform.KernelScoped
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.runtime.ContextKey
+import taboolib.common.runtime.ScopedContext
 import taboolib.common.util.unsafeLazy
 import taboolib.module.nms.type.ChatColorFormat
 import taboolib.module.nms.type.PlayerScoreboard
@@ -16,6 +17,7 @@ import taboolib.platform.util.PlayerSessionMap
 import taboolib.platform.util.getMeta
 import taboolib.platform.util.getMetaFirstOrNull
 import taboolib.platform.util.setMeta
+import java.lang.invoke.MethodHandles
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicReference
@@ -27,7 +29,8 @@ private val PLAYER_SCOREBOARD_MAP_KEY = ContextKey.of<PlayerSessionMap<PlayerSco
 private val activeScoreboardMaps = CopyOnWriteArraySet<PlayerSessionMap<PlayerScoreboard>>()
 private val fallbackScoreboardMapRef = AtomicReference<PlayerSessionMap<PlayerScoreboard>?>()
 
-private fun getScoreboardMap(): PlayerSessionMap<PlayerScoreboard> {
+@PublishedApi
+internal fun getScoreboardMap(): PlayerSessionMap<PlayerScoreboard> {
     val ctx = TabooLib.activeContextOrNull()
     if (ctx != null && !ctx.isClosed) {
         return ctx.getOrPut(PLAYER_SCOREBOARD_MAP_KEY) {
@@ -49,12 +52,24 @@ private fun getScoreboardMap(): PlayerSessionMap<PlayerScoreboard> {
     return fallbackScoreboardMapRef.get()!!
 }
 
+/** 在插件调用点解析所有者，覆盖原生线程上的首次建队、元数据写入与后续发包。 */
+@PublishedApi
+internal inline fun Player.withScoreboard(action: (PlayerScoreboard) -> Unit) {
+    val owner = TabooLib.contextOf(MethodHandles.lookup().lookupClass())
+    val previous = ScopedContext.push(owner)
+    try {
+        val board = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+        action(board)
+    } finally {
+        ScopedContext.pop(previous)
+    }
+}
+
 /**
  * 发送记分板数据包
  * @param content 记分板内容（设置为空时注销记分板）
  */
-fun Player.sendScoreboard(vararg content: String) {
-    val scoreboard = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+inline fun Player.sendScoreboard(vararg content: String) = withScoreboard { scoreboard ->
     if (content.isEmpty()) {
         scoreboard.sendContent(emptyList())
     } else {
@@ -68,8 +83,7 @@ fun Player.sendScoreboard(vararg content: String) {
  * @param prefix 前缀,传入""时为清除前缀
  * @param player 发包给的玩家,传入Null时为给全体发送
  */
-fun Player.setPrefix(prefix: String, player: Player?) {
-    val scoreboard = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+inline fun Player.setPrefix(prefix: String, player: Player?) = withScoreboard { scoreboard ->
     if (prefix.isNotEmpty()) {
         scoreboard.setPrefix(prefix, player)
     } else {
@@ -82,8 +96,7 @@ fun Player.setPrefix(prefix: String, player: Player?) {
  * @param suffix 后缀,传入""时为清除后缀
  *  * @param player 发包给的玩家,传入Null时为给全体发送
  */
-fun Player.setSuffix(suffix: String, player: Player?) {
-    val scoreboard = getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) } ?: return
+inline fun Player.setSuffix(suffix: String, player: Player?) = withScoreboard { scoreboard ->
     if (suffix.isNotEmpty()) {
         scoreboard.setSuffix(suffix, player)
     } else {
@@ -96,8 +109,8 @@ fun Player.setSuffix(suffix: String, player: Player?) {
  * @param color 颜色
  * @param target 数据包接收单位, 传入 null 时为给全体发送
  */
-fun Player.setTeamColor(color: ChatColorFormat, target: Player? = null) {
-    getScoreboardMap().getOrCreate(uniqueId) { PlayerScoreboard(this) }?.setColor(color, target)
+inline fun Player.setTeamColor(color: ChatColorFormat, target: Player? = null) = withScoreboard { scoreboard ->
+    scoreboard.setColor(color, target)
 }
 
 /**
