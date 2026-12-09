@@ -178,6 +178,7 @@ class LightPluginContainerTest {
         assertTrue(result.success, result.message)
         assertTrue(result.message.contains("v2.0.0") && result.message.contains("cascaded 1 dependent"), result.message)
         assertEquals(listOf("DISABLE:child", "DISABLE:base", "ENABLE:base", "ENABLE:child"), platform.toggles())
+        assertEquals(listOf("ACTIVE:child", "RELOAD:base", "RELOAD:child"), platform.events.takeLast(3))
         val newBase = container.get("base")!!
         assertEquals("2.0.0", newBase.version)
         assertNotSame(oldBase.classLoader, newBase.classLoader)
@@ -256,6 +257,7 @@ class LightPluginContainerTest {
 
         assertAllSuccess(results)
         assertEquals(listOf("base", "extra"), results.map { it.id })
+        assertEquals(listOf("RELOAD:base"), platform.events.filter { it.startsWith("RELOAD:") })
         assertNotSame(oldBase, container.get("base"))
     }
 

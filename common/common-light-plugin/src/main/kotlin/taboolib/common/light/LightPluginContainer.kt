@@ -1,5 +1,6 @@
 package taboolib.common.light
 
+import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
 import taboolib.common.light.LightPluginGraph.normalizeKey
 import taboolib.common.platform.PlatformFactory
@@ -205,7 +206,8 @@ class LightPluginContainer internal constructor(
             val affected = LightPluginGraph.dependentChain(key, loaded)
             PlatformFactory.batchCacheEvictions { affected.asReversed().forEach(::unloadLocked) }
             val provider = PlatformProvider.resolveFor(hostContext)
-            val results = affected.associateWith { remountLocked(it.sourceJar, provider) }
+            val mounted = affected.map { remountLocked(it.sourceJar, provider) }
+            val results = affected.zip(finishReload(mounted)).toMap()
 
             val primary = results.getValue(target)
             val failures = (results - target).values.filterNot { it.success }.map { "${it.id} (${it.message})" }
@@ -226,8 +228,9 @@ class LightPluginContainer internal constructor(
     fun reloadAll(): List<LightPluginResult> {
         return lock.withLock {
             if (isInactive()) return emptyList()
+            val previous = loaded.keys.toSet()
             unloadAllLocked()
-            loadAll()
+            finishReload(loadAll(), previous)
         }
     }
 
@@ -349,6 +352,20 @@ class LightPluginContainer internal constructor(
             }
         }
         return result
+    }
+
+    /** 只有整批挂载成功才分发；重扫中新发现的 JAR 只走首次加载。 */
+    private fun finishReload(results: List<LightPluginResult>, previous: Set<String>? = null): List<LightPluginResult> {
+        if (results.any { !it.success }) return results
+        return results.map { result ->
+            if (previous != null && normalizeKey(result.id) !in previous) return@map result
+            try {
+                result.plugin?.session?.lifeCycle(LifeCycle.RELOAD)
+                result
+            } catch (ex: Exception) {
+                result.copy(success = false, message = "Reload hook failed for '${result.id}': ${ex.message}", cause = ex)
+            }
+        }
     }
 
     private fun unloadLocked(plugin: LightPlugin): LightPluginResult {

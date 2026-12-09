@@ -322,7 +322,9 @@ public class TabooLib {
         }
         long time = execution(() -> ScopedContext.runWith(ctx, () -> {
             // 记录生命周期
-            ctx.setCurrentLifeCycle(lifeCycle);
+            if (lifeCycle != LifeCycle.RELOAD) {
+                ctx.setCurrentLifeCycle(lifeCycle);
+            }
             // 运行生命周期任务
             List<LifeCycleTask> taskList = ctx.drainLifeCycleTasks(lifeCycle);
             for (LifeCycleTask task : taskList) {

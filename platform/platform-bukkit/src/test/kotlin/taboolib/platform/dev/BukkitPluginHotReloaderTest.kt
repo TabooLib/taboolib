@@ -147,6 +147,7 @@ class BukkitPluginHotReloaderTest {
             // 3. 传 --force 时放行重载，且保活租约确保 DepPool/CorePool 在卸载窗口中未被关闭
             val depLoaderBefore = depPool.loader()
             val coreLoaderBefore = corePool.loader()
+            lateinit var newContext: PluginContext
             fakePm.onLoadFile = { file ->
                 assertEquals(originalLeafJar.canonicalFile, file.canonicalFile, "Should load original unwrapped JAR")
                 val reacquiredDeps = ClassLoaderRegistry.acquireExisting("taboolib:deps", "LeafPlugin-v2")
@@ -155,7 +156,15 @@ class BukkitPluginHotReloaderTest {
                 assertNotNull(reacquiredCore, "CorePool must stay pinned during sole-plugin hot reload")
                 assertSame(depLoaderBefore, reacquiredDeps!!.loader())
                 assertSame(coreLoaderBefore, reacquiredCore!!.loader())
-                fakePm.registerMockPlugin("LeafPlugin", "2.0.0", file, "com.example.LeafPluginImpl", emptyList(), emptyList())
+                fakePm.registerMockPlugin("LeafPlugin", "2.0.0", file, "com.example.LeafPluginImpl", emptyList(), emptyList()).also { fresh ->
+                    newContext = PluginContext("LeafPlugin", "2.0.0", tempDir.toFile(), file, fresh.javaClass.classLoader, fresh)
+                    newContext.currentLifeCycle = taboolib.common.LifeCycle.ENABLE
+                    newContext.registerLifeCycleTask(taboolib.common.LifeCycle.RELOAD, 0) { fakePm.events += "awake-reload" }
+                    taboolib.common.platform.Plugin.setInstance(object : taboolib.common.platform.Plugin() {
+                        override fun onReload() { fakePm.events += "main-reload" }
+                    }, newContext)
+                    KernelHooks.onPluginAttach(newContext)
+                }
             }
 
             val reloaded = BukkitPluginHotReloader.reload("LeafPlugin", force = true)
@@ -163,6 +172,12 @@ class BukkitPluginHotReloaderTest {
             assertTrue(reloaded.warnings.any { it.contains("ConsumerPlugin") })
             assertEquals("2.0.0", fakePm.getPlugin("LeafPlugin")?.description?.version)
             assertTrue(fakePm.events.containsAll(listOf("disable:LeafPlugin", "onLoad:LeafPlugin:2.0.0", "enable:LeafPlugin:2.0.0")))
+
+            assertFalse(fakePm.events.contains("main-reload"))
+            taboolib.common.platform.BasicPlatformSession(newContext).lifeCycle(taboolib.common.LifeCycle.ACTIVE)
+            assertEquals(listOf("awake-reload", "main-reload"), fakePm.events.takeLast(2))
+            KernelHooks.onPluginDetach(newContext)
+            newContext.close()
 
             // 4. 验证 DevCommandKernelHook 经 KernelHooks SPI + PlatformCommand 自动注册、响应 /taboo dev list 并在 1->0 时注销
             KernelHooks.resetForTesting()

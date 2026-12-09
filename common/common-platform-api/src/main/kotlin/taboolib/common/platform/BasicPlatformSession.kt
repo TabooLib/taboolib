@@ -2,6 +2,7 @@ package taboolib.common.platform
 
 import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
+import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.common.runtime.kernel.KernelHooks
@@ -65,7 +66,9 @@ open class BasicPlatformSession(
                 if (plugin != null && !ctx.isStopped) {
                     ScopedContext.runWith(ctx) { plugin.onActive() }
                 }
+                if (ctx.remove(RELOAD_PENDING) == true) notifyReload(ctx)
             }
+            LifeCycle.RELOAD -> notifyReload(ctx)
             LifeCycle.DISABLE -> {
                 use {
                     if (!ctx.isChild) {
@@ -101,6 +104,21 @@ open class BasicPlatformSession(
     }
 
     companion object {
+
+        private val RELOAD_PENDING = ContextKey.of<Boolean>("Plugin.reloadPending")
+
+        /** 热重载成功后通知新实例；平台延迟激活时在 onActive 返回后分发。 */
+        fun notifyReload(ctx: PluginContext) {
+            if (ctx.isStopped || ctx.isClosed) return
+            if (ctx.currentLifeCycle < LifeCycle.ACTIVE) {
+                ctx.putIfAbsent(RELOAD_PENDING, true)
+                return
+            }
+            TabooLib.lifeCycle(LifeCycle.RELOAD, ctx)
+            Plugin.getInstance(ctx)?.let { plugin ->
+                if (!ctx.isStopped) ScopedContext.runWith(ctx) { plugin.onReload() }
+            }
+        }
 
         fun resolveCodeSource(nativePlugin: Any): File? {
             val loc = runCatching { nativePlugin.javaClass.protectionDomain?.codeSource?.location }.getOrNull() ?: return null

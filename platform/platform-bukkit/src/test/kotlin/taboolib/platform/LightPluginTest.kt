@@ -114,9 +114,15 @@ class LightPluginTest {
                         import java.io.File;
                         import java.nio.charset.StandardCharsets;
                         import java.nio.file.Files;
-                        public final class ShopFeature {
+                        public final class ShopFeature extends taboolib.common.platform.Plugin {
+                            @Override public void onReload() {
+                                LightPluginTest.getEvents().add("MAIN_RELOAD:" + TabooLib.activeContext().getPluginId());
+                            }
+                            @Awake(LifeCycle.RELOAD) public static void afterReload() {
+                                LightPluginTest.getEvents().add("AWAKE_RELOAD:" + TabooLib.activeContext().getPluginId());
+                            }
                             @Awake(LifeCycle.ENABLE)
-                            public static void onEnable() throws Exception {
+                            public static void enableFeature() throws Exception {
                                 String id = TabooLib.activeContext().getPluginId();
                                 boolean child = TabooLib.activeContext().isChild();
                                 String ack = HostBus.ping(id);
@@ -125,11 +131,11 @@ class LightPluginTest {
                                 LightPluginTest.getEvents().add("ENABLE:" + id + ":child=" + child + ":" + ack + ":" + cfgText);
                             }
                             @Awake(LifeCycle.ACTIVE)
-                            public static void onActive() {
+                            public static void activeFeature() {
                                 LightPluginTest.getEvents().add("ACTIVE:" + TabooLib.activeContext().getPluginId());
                             }
                             @Awake(LifeCycle.DISABLE)
-                            public static void onDisable() {
+                            public static void disableFeature() {
                                 LightPluginTest.getEvents().add("DISABLE:" + TabooLib.activeContext().getPluginId());
                             }
                         }
@@ -205,6 +211,11 @@ class LightPluginTest {
             assertFalse(KernelHooks.getActivePlugins().contains(shop.context))
             assertFalse(KernelHooks.getActivePlugins().contains(quest.context))
 
+            assertFalse(events.any { "RELOAD:" in it })
+            repeat(2) { assertTrue(container.reload("shop").success) }
+            assertEquals(2, events.count { it == "AWAKE_RELOAD:shop" })
+            assertEquals(2, events.count { it == "MAIN_RELOAD:shop" })
+            assertEquals(LifeCycle.ACTIVE, container.get("shop")!!.context.currentLifeCycle)
             assertTrue(container.unload("shop").success)
             assertTrue(events.contains("DISABLE:shop"))
             assertNull(container.get("shop"))

@@ -2,6 +2,7 @@ package taboolib.common.dev
 
 import taboolib.boot.ClassLoaderRegistry
 import taboolib.common.platform.BasicPlatformSession
+import taboolib.common.runtime.kernel.KernelHooks
 import java.io.File
 
 /**
@@ -109,6 +110,10 @@ abstract class AbstractPluginReloader<T : Any> : DevPluginReloader {
                         totalMs = totalMs,
                         warnings = warnings,
                     )
+                }
+                val context = KernelHooks.getActivePlugins().firstOrNull { !it.isClosed && it.pluginId.equals(newName, ignoreCase = true) }
+                if (context != null) {
+                    BasicPlatformSession.notifyReload(context)
                 }
                 DevReloadOutcome(
                     success = true,

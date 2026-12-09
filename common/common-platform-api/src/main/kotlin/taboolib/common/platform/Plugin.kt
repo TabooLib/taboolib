@@ -26,6 +26,9 @@ abstract class Plugin {
     /** 当服务器启动完成时调用。 */
     open fun onActive() {}
 
+    /** 插件热重载成功后，在新实例激活完成时调用一次。 */
+    open fun onReload() {}
+
     /** 当卸载插件时调用。 */
     open fun onDisable() {}
 

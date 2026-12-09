@@ -42,5 +42,8 @@ public enum LifeCycle {
     ACTIVE,
 
     /** 平台插件卸载（{@code onDisable}）阶段。 */
-    DISABLE
+    DISABLE,
+
+    /** 插件热重载成功后，对本次重建并激活的新实例触发一次。 */
+    RELOAD
 }
