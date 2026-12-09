@@ -55,10 +55,13 @@ internal object UiTestHarness {
 
     val onlinePlayers = CopyOnWriteArrayList<Player>()
     val calledEvents = CopyOnWriteArrayList<Event>()
+    @Volatile
+    var primaryThread = true
 
     fun installMockServer() {
         onlinePlayers.clear()
         calledEvents.clear()
+        primaryThread = true
         val services = SimpleServicesManager()
         val itemFactory = createMockItemFactory()
         val pm = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PluginManager::class.java)) { _, m, args ->
@@ -91,7 +94,7 @@ internal object UiTestHarness {
                 "getName" -> "Paper"
                 "getVersion" -> "git-Paper-133 (MC: 1.21.4)"
                 "getBukkitVersion" -> "1.21.4-R0.1-SNAPSHOT"
-                "isPrimaryThread" -> true
+                "isPrimaryThread" -> primaryThread
                 "createInventory" -> createInventoryFromArgs(args)
                 else -> defaultReturn(m.returnType)
             }

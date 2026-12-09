@@ -15,14 +15,15 @@ import org.bukkit.craftbukkit.util.CraftChatMessage
 import org.bukkit.entity.Player
 import org.bukkit.event.inventory.InventoryCloseEvent
 import org.bukkit.inventory.ItemStack
+import taboolib.common.TabooLib
 import taboolib.common.UnsupportedVersionException
-import taboolib.common.platform.function.isPrimaryThread
 import taboolib.common.platform.function.submit
 import taboolib.module.nms.MinecraftVersion
 import taboolib.module.nms.Packet
 import taboolib.module.nms.sendBundlePacket
 import taboolib.module.nms.sendPacket
 import taboolib.module.ui.InventoryViewProxy
+import taboolib.module.ui.MenuHolder
 import taboolib.platform.util.isAir
 import taboolib.platform.util.isNotAir
 
@@ -287,6 +288,19 @@ class InventoryHandlerImpl : InventoryHandler() {
             }
         }
 
+        private fun submitWithOwner(task: () -> Unit) {
+            val ownerCtx = MenuHolder.holderFromInventory(inventory)?.ownerContext
+                ?: playerRemoteInventoryOwnerMap[viewer.name]
+                ?: TabooLib.activeContextOrNull()
+            if (ownerCtx != null) {
+                if (!ownerCtx.isClosed) {
+                    submit(executor = { task() }, ctx = ownerCtx)
+                }
+            } else {
+                submit { task() }
+            }
+        }
+
         override fun close(sendPacket: Boolean) {
             if (isClosed) {
                 return
@@ -301,16 +315,16 @@ class InventoryHandlerImpl : InventoryHandler() {
                 }
             }
             // 处理回调
-            if (isPrimaryThread) {
+            if (Bukkit.isPrimaryThread()) {
                 onCloseCallback?.invoke()
             } else {
-                submit { onCloseCallback?.invoke() }
+                submitWithOwner { onCloseCallback?.invoke() }
             }
             // 唤起事件
-            if (isPrimaryThread) {
+            if (Bukkit.isPrimaryThread()) {
                 Bukkit.getPluginManager().callEvent(InventoryCloseEvent(createInventoryView()))
             } else {
-                submit { Bukkit.getPluginManager().callEvent(InventoryCloseEvent(createInventoryView())) }
+                submitWithOwner { Bukkit.getPluginManager().callEvent(InventoryCloseEvent(createInventoryView())) }
             }
         }
 
@@ -403,7 +417,7 @@ class InventoryHandlerImpl : InventoryHandler() {
                 else -> inventory.getStorageItem(slotNum - inventory.size)
             }
             // 处理回调
-            submit { onClickCallback?.invoke(RemoteInventory.ClickEvent(vClickType.toBukkit(), slotNum, buttonNum, clickItem ?: air)) }
+            submitWithOwner { onClickCallback?.invoke(RemoteInventory.ClickEvent(vClickType.toBukkit(), slotNum, buttonNum, clickItem ?: air)) }
             // 处理页面
             if (clickItem.isNotAir()) {
                 // 一般点击方式

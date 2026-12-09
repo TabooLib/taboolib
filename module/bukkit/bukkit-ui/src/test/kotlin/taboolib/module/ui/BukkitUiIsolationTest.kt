@@ -23,6 +23,7 @@ import taboolib.module.ui.virtual.InventoryHandler
 import taboolib.module.ui.virtual.RemoteInventory
 import taboolib.module.ui.virtual.VirtualInventory
 import taboolib.module.ui.virtual.inject
+import taboolib.module.ui.virtual.openVirtualInventory
 import taboolib.module.ui.virtual.virtualize
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
@@ -380,6 +381,53 @@ class BukkitUiIsolationTest {
         } finally {
             runCatching { sessionA.context.close() }
             runCatching { sessionB.context.close() }
+        }
+    }
+
+    @Test
+    fun testOpenVirtualInventoryOffThreadWithoutScopedContextUsesMenuOwnerContext() {
+        val session = UiTestHarness.createPluginSession("AsyncVirt", tempDir)
+        val instanceField = InventoryHandler::class.java.getDeclaredField("instance\$delegate").apply {
+            isAccessible = true
+        }
+        val lazyDelegate = instanceField.get(null)
+        val valueField = lazyDelegate.javaClass.getDeclaredField("_value").apply {
+            isAccessible = true
+        }
+        val originalValue = valueField.get(lazyDelegate)
+        try {
+            val player = UiTestHarness.createMockPlayer("AsyncVirtViewer")
+            val inv = ScopedContext.callWith(session.context) {
+                buildMenu<Chest>("AsyncVirtMenu") {
+                    rows(1)
+                    virtualize()
+                }
+            } as VirtualInventory
+
+            val fakeRemote = FakeRemoteInventory(77, player.player, inv, "AsyncVirtMenu") {}
+            val fakeHandler = object : InventoryHandler() {
+                override fun craftChatMessageToPlain(message: Any): String = message.toString()
+                override fun parseToCraftChatMessage(source: String): Any = source
+                override fun openInventory(
+                    player: org.bukkit.entity.Player,
+                    inventory: VirtualInventory,
+                    cursorItem: ItemStack,
+                    updateId: Boolean,
+                ): RemoteInventory = fakeRemote
+            }
+            valueField.set(lazyDelegate, fakeHandler)
+
+            // 模拟虚拟线程：非主线程且无 ScopedContext 绑定
+            UiTestHarness.primaryThread = false
+            assertNull(taboolib.common.TabooLib.activeContextOrNull())
+            val opened = player.player.openVirtualInventory(inv)
+            assertSame(fakeRemote, opened)
+            assertSame(session.context, InventoryHandler.playerRemoteInventoryOwnerMap[player.name])
+            assertTrue(UiTestHarness.calledEvents.any { it is org.bukkit.event.inventory.InventoryOpenEvent })
+        } finally {
+            UiTestHarness.primaryThread = true
+            valueField.set(lazyDelegate, originalValue)
+            runCatching { session.context.close() }
         }
     }
 

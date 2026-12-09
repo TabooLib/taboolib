@@ -9,7 +9,6 @@ import org.bukkit.event.inventory.InventoryOpenEvent
 import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.InventoryView
 import org.bukkit.inventory.ItemStack
-import taboolib.common.platform.function.isPrimaryThread
 import taboolib.common.platform.function.submit
 import taboolib.module.nms.MinecraftVersion
 import taboolib.module.ui.ClickEvent
@@ -35,10 +34,12 @@ fun HumanEntity.openVirtualInventory(inventory: VirtualInventory, updateId: Bool
     val ownerCtx = taboolib.module.ui.MenuHolder.holderFromInventory(inventory)?.ownerContext ?: taboolib.common.TabooLib.activeContextOrNull()
     InventoryHandler.bindOwner(name, ownerCtx)
     // 唤起事件
-    if (isPrimaryThread) {
+    if (Bukkit.isPrimaryThread()) {
         Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView()))
     } else if (ownerCtx != null) {
-        submit(executor = { Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView())) }, ctx = ownerCtx)
+        if (!ownerCtx.isClosed) {
+            submit(executor = { Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView())) }, ctx = ownerCtx)
+        }
     } else {
         submit { Bukkit.getPluginManager().callEvent(InventoryOpenEvent(remoteInventory.createInventoryView())) }
     }
