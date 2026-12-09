@@ -23,7 +23,7 @@ TabooLib 正式创建于 2018/02/06，是面向 Minecraft（Java 版）的跨平
 |--------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | ![](https://img.shields.io/badge/dynamic/json?label=Version&query=%24.tag_name&url=https%3A%2F%2Fapi.github.com%2Frepos%2FTabooLib%2FTabooLib%2Freleases%2Flatest) | ![](https://img.shields.io/badge/dynamic/json?label=Date&query=%24.created_at&url=https%3A%2F%2Fapi.github.com%2Frepos%2FTabooLib%2FTabooLib%2Freleases%2Flatest) | ![](https://img.shields.io/badge/dynamic/json?label=Author&query=%24.author.login&url=https%3A%2F%2Fapi.github.com%2Frepos%2FTabooLib%2FTabooLib%2Freleases%2Flatest) | ![](https://img.shields.io/badge/dynamic/json?label=Plugin&query=%24.tag_name&url=https%3A%2F%2Fapi.github.com%2Frepos%2FTabooLib%2Ftaboolib-gradle-plugin%2Freleases%2Flatest) |
 
-上表显示的是最新的正式发行版。6.5 的框架版本号形如 `6.5.0-<7 位提交号>`，对应的构建插件是 [taboolib-gradle-plugin](https://github.com/TabooLib/taboolib-gradle-plugin) `3.0.1`，它只接受 `6.5.` 开头的框架版本。
+上表显示的是最新的正式发行版。6.5 的框架版本号形如 `6.5.0-<7 位提交号>`，对应的构建插件是 [taboolib-gradle-plugin](https://github.com/TabooLib/taboolib-gradle-plugin) `3.0.3`，它只接受 `6.5.` 开头的框架版本。
 
 ## 支持范围
 
@@ -44,7 +44,7 @@ import io.izzel.taboolib.gradle.*
 
 plugins {
     java
-    id("io.izzel.taboolib") version "3.0.1"
+    id("io.izzel.taboolib") version "3.0.3"
     id("org.jetbrains.kotlin.jvm") version "1.8.22"
 }
 
@@ -156,7 +156,7 @@ taboolib {
 
 ## 从 6.3 升级
 
-构建脚本的写法没有变。把构建插件换成 `3.0.1`，把 `version { taboolib = ... }` 改成 6.5 的版本号；`env { install(...) }`、`description { ... }`、`relocate(...)`、`exclude(...)`、`taboo(...)`，以及 `taboolibMainTask`、`taboolibBuildApi`、`taboolibRefreshDependencies` 三个任务都照常使用。
+构建脚本的写法没有变。把构建插件换成 `3.0.3`，把 `version { taboolib = ... }` 改成 6.5 的版本号；`env { install(...) }`、`description { ... }`、`relocate(...)`、`exclude(...)`、`taboo(...)`，以及 `taboolibMainTask`、`taboolibBuildApi`、`taboolibRefreshDependencies` 三个任务都照常使用。
 
 需要留意的变化：
 
