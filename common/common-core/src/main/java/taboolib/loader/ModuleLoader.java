@@ -51,7 +51,7 @@ public final class ModuleLoader {
     public static final String GROUP_TABOOLIB = "io.izzel.taboolib";
 
     /** 内置托管的 Reflex 与 Analyser 版本号。 */
-    public static final String REFLEX_VERSION = "1.2.8";
+    public static final String REFLEX_VERSION = "1.2.9";
 
     /** 内置托管的 OW2 ASM 9 版本号。 */
     public static final String ASM_VERSION = "9.8";

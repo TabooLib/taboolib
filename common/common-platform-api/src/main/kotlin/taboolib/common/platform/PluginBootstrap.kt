@@ -107,7 +107,7 @@ internal object PluginBootstrap {
 
     private fun contextClassFinder(ctx: PluginContext): ClassAnalyser.ClassFinder {
         val loader = ctx.pluginClassLoader ?: TabooLib::class.java.classLoader
-        return ClassAnalyser.ClassFinder { name -> Class.forName(name, false, loader) }
+        return ClassAnalyser.ClassFinder.of(loader)
     }
 
     private fun injectByIndex(ctx: PluginContext) {
