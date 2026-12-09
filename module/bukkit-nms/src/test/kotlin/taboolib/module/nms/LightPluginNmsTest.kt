@@ -162,6 +162,8 @@ class LightPluginNmsTest {
                 "Expected real v1 nmsProxy execution, got events=$events"
             )
 
+            assertTrue("ANNOTATED:V1:REMAPPED-OK:true" in events, events.toString())
+
             // Windows 原地覆盖 JAR 为 v2（同名类 com.test.lightnms.DemoNmsImpl，改返回值）并原地热重载
             events.clear()
             compileLightNmsProxyJar(tempDir.resolve("v2").toFile(), proxyJar, "V2", "2.0.0")
@@ -178,6 +180,7 @@ class LightPluginNmsTest {
                 "Expected real v2 nmsProxy execution after hot reload, got events=$events"
             )
 
+            assertTrue("ANNOTATED:V2:REMAPPED-OK:true" in events, events.toString())
             assertTrue(container.unload("nms-feature").success)
         } finally {
             hostSession.lifeCycle(LifeCycle.DISABLE)
@@ -258,6 +261,13 @@ class LightPluginNmsTest {
                     }
                 }
             """.trimIndent(),
+            "com/test/lightnms/Annotated.java" to """
+                package com.test.lightnms;
+                @taboolib.module.nms.NMSProxy public class Annotated {
+                    static class Inner { String read() { return net.minecraft.test.SpigotFake.spigotRead(); } }
+                    String evaluate() { return "ANNOTATED:$tag:" + new Inner().read() + ":" + (getClass().getClassLoader() == DemoNmsEntry.class.getClassLoader()); }
+                }
+            """.trimIndent(),
             "com/test/lightnms/DemoNmsEntry.java" to """
                 package com.test.lightnms;
                 import taboolib.common.LifeCycle;
@@ -269,6 +279,7 @@ class LightPluginNmsTest {
                     public static void onEnable() {
                         DemoNms proxy = MinecraftServerUtilKt.nmsProxy(DemoNms.class, "{name}Impl", new Object[0]);
                         LightPluginNmsTest.getEvents().add(proxy.evaluate());
+                        LightPluginNmsTest.getEvents().add(new Annotated().evaluate());
                     }
                 }
             """.trimIndent(),
@@ -296,10 +307,16 @@ class LightPluginNmsTest {
         JarOutputStream(FileOutputStream(outJar)).use { jos ->
             clsDir.walkTopDown().filter { it.isFile }.forEach { f ->
                 val rel = f.relativeTo(clsDir).invariantSeparatorsPath
-                jos.putNextEntry(JarEntry(rel))
+                val entry = if (rel == "com/test/lightnms/Annotated.class" || rel == "com/test/lightnms/Annotated\$Inner.class") {
+                    "META-INF/taboolib/nms-proxy/${rel.removeSuffix(".class")}.bin"
+                } else rel
+                jos.putNextEntry(JarEntry(entry))
                 jos.write(f.readBytes())
                 jos.closeEntry()
             }
+            jos.putNextEntry(JarEntry("META-INF/taboolib/nms-proxy/index"))
+            jos.write("com.test.lightnms.Annotated\ncom.test.lightnms.Annotated\$Inner\n".toByteArray())
+            jos.closeEntry()
             val yml = "name: nms-feature\nversion: $version\nmain: com.test.lightnms.boot.BukkitPlugin\n"
             jos.putNextEntry(JarEntry("plugin.yml"))
             jos.write(yml.toByteArray(StandardCharsets.UTF_8))
