@@ -26,32 +26,34 @@ enum class DurationType {
 
 object SyncDispatcher : CoroutineDispatcher() {
 
-    override fun dispatch(context: CoroutineContext, block: Runnable) {
-        val ctx = TabooLib.activeContextOrNull()
-        if (ctx != null) {
-            submit(executor = { ScopedContext.runWith(ctx) { block.run() } }, ctx = ctx)
-        } else {
-            submit { block.run() }
-        }
-    }
+    private val dispatcher = ContextDispatcher(null, false)
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) = dispatcher.dispatch(context, block)
 }
 
 object AsyncDispatcher : CoroutineDispatcher() {
 
-    override fun dispatch(context: CoroutineContext, block: Runnable) {
-        val ctx = TabooLib.activeContextOrNull()
-        if (ctx != null) {
-            submit(async = true, executor = { ScopedContext.runWith(ctx) { block.run() } }, ctx = ctx)
-        } else {
-            submit(async = true) { block.run() }
-        }
-    }
+    private val dispatcher = ContextDispatcher(null, true)
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) = dispatcher.dispatch(context, block)
+}
+
+private val jobOwners = ConcurrentHashMap<Job, PluginContext>()
+
+private fun ownerOf(context: CoroutineContext): PluginContext? {
+    val job = context[Job] ?: return TabooLib.activeContextOrNull()
+    jobOwners[job]?.let { return it }
+    val ctx = TabooLib.activeContextOrNull() ?: return null
+    jobOwners.putIfAbsent(job, ctx)?.let { return it }
+    job.invokeOnCompletion { jobOwners.remove(job, ctx) }
+    Chain.trackJob(ctx, job)
+    return ctx
 }
 
 private class ContextDispatcher(private val ownerCtx: PluginContext?, private val async: Boolean) : CoroutineDispatcher() {
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
-        val ctx = ownerCtx ?: TabooLib.activeContextOrNull()
+        val ctx = ownerCtx ?: ownerOf(context)
         if (ctx != null) {
             if (ctx.isClosed) {
                 context.cancel(CancellationException("PluginContext '${ctx.pluginId}' is closed"))
@@ -143,7 +145,7 @@ open class Chain<R> @JvmOverloads constructor(
         return future
     }
 
-    private companion object {
+    internal companion object {
 
         private val ACTIVE_JOBS_KEY = ContextKey.of<MutableSet<Job>>("Chain.activeJobs")
 
