@@ -137,7 +137,7 @@ class SharedBukkitPlatformTest {
     companion object {
         private val nextTaskId = AtomicInteger(1)
         private val scheduledTasks = CopyOnWriteArrayList<ScheduledTaskRecord>()
-        private val registeredPlugins = CopyOnWriteArrayList<Plugin>()
+        internal val registeredPlugins = CopyOnWriteArrayList<Plugin>()
         private val onScheduleHook = AtomicReference<((Plugin) -> Unit)?>(null)
         private val onRegisterEventHook = AtomicReference<((Plugin) -> Unit)?>(null)
         private val onCommandPutHook = AtomicReference<((String, Command) -> Unit)?>(null)
@@ -243,6 +243,7 @@ class SharedBukkitPlatformTest {
                     }
                     "recalculatePermissionDefaults" -> null
                     "getDefaultPermSubscriptions" -> emptySet<Any>()
+                    "getPermissionSubscriptions" -> emptySet<org.bukkit.permissions.Permissible>()
                     "getPlugins" -> registeredPlugins.toTypedArray()
                     "getPlugin" -> registeredPlugins.firstOrNull { it.name == args[0] }
                     else -> null

@@ -466,6 +466,78 @@ class LightPluginTest {
     }
 
     @Test
+    fun testDeclaredDependencyEventsSurviveReloadWithoutSharingResources() {
+        val hostJar = buildEmptyMarkerJar(tempDir.resolve("EventHost.jar").toFile(), "com/test/eventhost/Anchor")
+        val dir = tempDir.resolve("events").toFile().apply { mkdirs() }
+        val provider = compileJar(
+            tempDir.resolve("source").toFile(), File(dir, "source.jar"),
+            mapOf("example/source/Change.java" to """
+                package example.source;
+                public final class Change extends taboolib.common.event.InternalEvent {
+                    public static final class Nested extends taboolib.common.event.InternalEvent {}
+                }
+            """.trimIndent()),
+            mapOf("plugin.yml" to "name: source\nversion: 1.0\nmain: example.source.boot.BukkitPlugin\n")
+        )
+        compileJar(
+            tempDir.resolve("consumer").toFile(), File(dir, "consumer.jar"),
+            mapOf("example/consumer/Observer.java" to """
+                package example.consumer;
+                import taboolib.common.platform.event.*;
+                import taboolib.platform.LightPluginTest;
+                public final class Observer {
+                    @SubscribeEvent public static void direct(example.source.Change event) {
+                        LightPluginTest.getEvents().add("direct");
+                    }
+                    @SubscribeEvent(bind="example.source.Change${'$'}Nested") public static void optional(OptionalEvent event) {
+                        LightPluginTest.getEvents().add("optional");
+                    }
+                }
+            """.trimIndent()),
+            mapOf("plugin.yml" to "name: consumer\nversion: 1.0\nmain: example.consumer.boot.BukkitPlugin\ndepend: [source]\n"),
+            extraClasspath = listOf(provider)
+        )
+        buildEmptyMarkerJar(File(dir, "sibling.jar"), "example/sibling/Anchor",
+            mapOf("plugin.yml" to "name: sibling\nversion: 1.0\nmain: example.sibling.boot.BukkitPlugin\n"))
+        val data = tempDir.resolve("data").toFile().apply { mkdirs() }
+        ChildFirstCL(arrayOf(hostJar.toURI().toURL()), javaClass.classLoader).use { loader ->
+            // 空插件列表会跳过 Bukkit 资源快筛，测试宿主也要使用真实的 URLClassLoader。
+            val plugin = createMockPlugin("EventHost", data, loader)
+            val host = BukkitRuntime.createAndAttach(plugin, "EventHost", "1.0", data, hostJar, loader, "com.test.eventhost")
+            SharedBukkitPlatformTest.registeredPlugins.add(plugin)
+            try {
+                host.lifeCycle(LifeCycle.CONST); host.lifeCycle(LifeCycle.INIT); host.lifeCycle(LifeCycle.LOAD); host.lifeCycle(LifeCycle.ENABLE); host.lifeCycle(LifeCycle.ACTIVE)
+                val container = LightPluginContainer.of(host.context, dir)
+                assertEquals(3, container.loadAll().count { it.success })
+                val old = checkDependencyEvents(container)
+                assertTrue(container.reload("source").success)
+                checkDependencyEvents(container)
+                forceGcUntilCollected(old)
+                assertNull(old.get(), "Unloaded event classes must not keep the provider alive")
+            } finally {
+                SharedBukkitPlatformTest.registeredPlugins.remove(plugin)
+                host.lifeCycle(LifeCycle.DISABLE)
+            }
+        }
+    }
+
+    private fun checkDependencyEvents(container: LightPluginContainer): WeakReference<ClassLoader> {
+        val provider = container.get("source")!!.classLoader
+        val consumer = container.get("consumer")!!.classLoader
+        val sibling = BukkitListener(container.get("sibling")!!.context)
+        events.clear()
+        for (name in listOf("example.source.Change", "example.source.Change\$Nested")) {
+            assertFalse(sibling.canResolveEventClass(name))
+            assertNull(consumer.getResource(name.replace('.', '/') + ".class"))
+            val type = provider.loadClass(name)
+            assertSame(type, consumer.loadClass(name))
+            (type.getConstructor().newInstance() as taboolib.common.event.InternalEvent).call()
+        }
+        assertEquals(listOf("direct", "optional"), events.toList())
+        return WeakReference(provider)
+    }
+
+    @Test
     fun testTransitiveModuleDependenciesRealCrossPluginApiAndCascadeHotReloadZeroLeak() {
         events.clear()
         val hostJar = buildEmptyMarkerJar(tempDir.resolve("DepHost.jar").toFile(), "com/test/dephost/Anchor")
@@ -960,12 +1032,12 @@ class LightPluginTest {
         return jarFile
     }
 
-    private fun createMockPlugin(name: String, dataFolder: File): Plugin {
+    private fun createMockPlugin(name: String, dataFolder: File, loader: ClassLoader = Plugin::class.java.classLoader): Plugin {
         val yaml = "name: $name\nversion: 1.0.0\nmain: com.test.mock.$name\n"
         val desc = PluginDescriptionFile(ByteArrayInputStream(yaml.toByteArray(StandardCharsets.UTF_8)))
         val logger = Logger.getLogger("MockLightHost-$name")
         return Proxy.newProxyInstance(
-            Plugin::class.java.classLoader,
+            loader,
             arrayOf(Plugin::class.java)
         ) { proxy, method, args ->
             when (method.name) {

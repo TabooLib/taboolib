@@ -7,6 +7,7 @@ import org.bukkit.event.Listener
 import org.bukkit.plugin.EventExecutor
 import org.bukkit.plugin.Plugin
 import taboolib.common.TabooLib
+import taboolib.common.light.LightPluginClassLoader
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.ProxyListener
 import taboolib.common.platform.service.PlatformListener
@@ -96,6 +97,9 @@ class BukkitListener(private val context: PluginContext) : PlatformListener, Aut
         // 仅在基于 JAR 的 URLClassLoader（真实 Bukkit/Paper 插件或轻插件）上启用资源快筛，自定义内存测试加载器直接回退 Class.forName
         if (ctxLoader !is URLClassLoader) return true
         val res = className.replace('.', '/') + ".class"
+        if (ctxLoader is LightPluginClassLoader) {
+            return ctxLoader.canResolveClassResource(res) || BukkitListener::class.java.classLoader.getResource(res) != null
+        }
         if (ctxLoader.getResource(res) != null) return true
         if (BukkitListener::class.java.classLoader.getResource(res) != null) return true
         val plugins = runCatching { Bukkit.getPluginManager().plugins }.getOrNull() ?: return true

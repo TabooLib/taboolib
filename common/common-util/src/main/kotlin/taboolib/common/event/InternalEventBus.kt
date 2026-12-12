@@ -53,7 +53,7 @@ interface InternalEventBus {
             val registeredListeners = ConcurrentHashMap<Class<*>, MutableMap<Int, MutableList<RegisteredListener>>>()
 
             override fun isListening(cls: Class<*>): Boolean {
-                return registeredListeners.containsKey(cls) && registeredListeners[cls]!!.any { it.value.isNotEmpty() }
+                return registeredListeners[cls]?.values?.any { it.isNotEmpty() } == true
             }
 
             override fun <T : InternalEvent> call(event: T) {
@@ -71,7 +71,11 @@ interface InternalEventBus {
             override fun <T : InternalEvent> listen(cls: Class<T>, priority: Int, ignoreCancelled: Boolean, listener: (event: T) -> Unit): InternalListener {
                 val owner = ScopedContext.currentOrNull()
                 val registeredListener = RegisteredListener(cls, priority, ignoreCancelled, owner, listener as (Any) -> Unit)
-                registeredListeners.getOrPut(cls) { ConcurrentSkipListMap() }.getOrPut(priority) { CopyOnWriteArrayList() }.add(registeredListener)
+                registeredListeners.compute(cls) { _, current ->
+                    val priorities = current ?: ConcurrentSkipListMap()
+                    priorities.getOrPut(priority) { CopyOnWriteArrayList() }.add(registeredListener)
+                    priorities
+                }
                 owner?.addCloseable(AutoCloseable { registeredListener.cancel() })
                 return registeredListener
             }
@@ -86,7 +90,14 @@ interface InternalEventBus {
             ) : InternalListener {
 
                 override fun cancel() {
-                    registeredListeners[cls]?.get(priority)?.remove(this)
+                    // 与注册按事件类型互斥，最后一个监听器注销时释放事件类及其插件加载器。
+                    registeredListeners.computeIfPresent(cls) { _, priorities ->
+                        val listeners = priorities[priority]
+                        if (listeners != null && listeners.remove(this) && listeners.isEmpty()) {
+                            priorities.remove(priority)
+                        }
+                        priorities.takeUnless { it.isEmpty() }
+                    }
                 }
 
                 fun invoke(event: Any) {

@@ -332,6 +332,30 @@ class LightPluginContainerTest {
     }
 
     @Test
+    fun `class resource checks follow the dependency diamond without defining classes or sharing resources`() {
+        val api = writeJar(File(tempDir, "api.jar"), mapOf("example/Event.class" to "invalid bytecode", "private.yml" to "private"))
+        val empty = writeJar(File(tempDir, "empty.jar"))
+        val native = compileIsolatedClass("example.external", "NativeEvent")
+        val parent = URLClassLoader(emptyArray(), javaClass.classLoader)
+        val root = LightPluginClassLoader("api", api, parent, nativeDependencyLoaders = listOf(native))
+        val left = LightPluginClassLoader("left", empty, parent, listOf(root))
+        val right = LightPluginClassLoader("right", empty, parent, listOf(root))
+        val consumer = LightPluginClassLoader("consumer", empty, parent, listOf(left, right))
+        try {
+            assertTrue(consumer.canResolveClassResource("example/Event.class"))
+            assertNull(consumer.getResource("example/Event.class"))
+            assertFalse(consumer.canResolveClassResource("private.yml"))
+            assertNull(consumer.getResource("private.yml"))
+            assertThrows(ClassFormatError::class.java) { consumer.loadClass("example.Event") }
+            assertFalse(consumer.canResolveClassResource("example/Missing.class"))
+            assertTrue(root.canResolveClassResource("example/external/NativeEvent.class"))
+            assertFalse(consumer.canResolveClassResource("example/external/NativeEvent.class"))
+        } finally {
+            listOf(consumer, right, left, root, parent, native).forEach { it.close() }
+        }
+    }
+
+    @Test
     fun `native plugin dependencies delegate classloading only to declared dependents`() {
         val vaultLoader = compileIsolatedClass("com.external.vault", "VaultApi")
         try {

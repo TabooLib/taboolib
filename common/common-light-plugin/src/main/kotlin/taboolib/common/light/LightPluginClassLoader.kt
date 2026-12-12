@@ -5,7 +5,6 @@ import java.net.URL
 import java.net.URLClassLoader
 import java.util.Collections
 import java.util.Enumeration
-import java.util.IdentityHashMap
 import java.util.LinkedHashMap
 
 /**
@@ -26,23 +25,41 @@ class LightPluginClassLoader @JvmOverloads constructor(
     val pluginId: String,
     stagedJar: File,
     parent: ClassLoader,
-    private val dependencyLoaders: List<LightPluginClassLoader> = emptyList(),
+    dependencyLoaders: List<LightPluginClassLoader> = emptyList(),
     private val nativeDependencyLoaders: List<ClassLoader> = emptyList(),
 ) : URLClassLoader(arrayOf(stagedJar.toURI().toURL()), parent) {
+
+    // 前置插件已按拓扑顺序构造。保留原深度优先顺序，菱形依赖只访问一次。
+    private val searchOrder: List<LightPluginClassLoader> = when (dependencyLoaders.size) {
+        0 -> emptyList()
+        1 -> dependencyLoaders.first().let { listOf(it) + it.searchOrder }
+        else -> buildSet {
+            for (dep in dependencyLoaders) {
+                if (add(dep)) addAll(dep.searchOrder)
+            }
+        }.toList()
+    }
+
+    /** 仅预检类资源，不加载类或公开前置插件的普通资源。非 URL 加载器可能动态定义类，交由实际解析确认。 */
+    fun canResolveClassResource(path: String): Boolean {
+        if (!path.endsWith(".class")) return false
+        if (findResource(path) != null) return true
+        for (dep in searchOrder) {
+            if (dep.findResource(path) != null) return true
+        }
+        if (parent !is URLClassLoader || parent.getResource(path) != null) return true
+        for (loader in nativeDependencyLoaders) {
+            if (loader !is URLClassLoader || loader.getResource(path) != null) return true
+        }
+        return false
+    }
 
     override fun findClass(name: String): Class<*> {
         return try {
             super.findClass(name)
         } catch (notInSelf: ClassNotFoundException) {
-            if (dependencyLoaders.isNotEmpty()) {
-                val visited = Collections.newSetFromMap(IdentityHashMap<LightPluginClassLoader, Boolean>())
-                visited.add(this)
-                for (dep in dependencyLoaders) {
-                    val found = dep.findInDependencyGraph(name, visited)
-                    if (found != null) {
-                        return found
-                    }
-                }
+            for (dep in searchOrder) {
+                dep.findLocalClass(name)?.let { return it }
             }
             for (nativeLoader in nativeDependencyLoaders) {
                 try {
@@ -57,21 +74,12 @@ class LightPluginClassLoader @JvmOverloads constructor(
     /**
      * 仅在上游依赖轻插件 DAG 内按类查找（不重复回溯公共 parent），避免菱形依赖重复搜索。
      */
-    private fun findInDependencyGraph(name: String, visited: MutableSet<LightPluginClassLoader>): Class<*>? {
-        if (!visited.add(this)) {
-            return null
-        }
+    private fun findLocalClass(name: String): Class<*>? {
         synchronized(getClassLoadingLock(name)) {
             findLoadedClass(name)?.let { return it }
             try {
                 return super.findClass(name)
             } catch (_: ClassNotFoundException) {
-            }
-        }
-        for (dep in dependencyLoaders) {
-            val found = dep.findInDependencyGraph(name, visited)
-            if (found != null) {
-                return found
             }
         }
         return null
