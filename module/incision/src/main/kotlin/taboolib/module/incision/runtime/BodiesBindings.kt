@@ -16,6 +16,14 @@ object BodiesBindings {
 
     private val lock = Any()
 
+    /**
+     * 绑定版本号。任何绑定变化都会递增；[TheatreDispatcher] 的 body 缓存记录写入时的版本，
+     * 版本不一致即视为未命中，避免“查找开始于绑定更新前、写回于失效后”的竞态把旧结果（尤其是负缓存）留住。
+     */
+    @Volatile
+    var version: Long = 0L
+        private set
+
     /** loader → (owner internal name → (signature → bodies binary name)) */
     private val byLoader = java.util.WeakHashMap<ClassLoader, HashMap<String, Map<String, String>>>()
     private val nullLoader = HashMap<String, Map<String, String>>()
@@ -34,6 +42,7 @@ object BodiesBindings {
         synchronized(lock) {
             val owners = ownersOf(loader)
             previous = if (bindings.isEmpty()) owners.remove(owner) else owners.put(owner, HashMap(bindings))
+            if (previous != bindings) version++
         }
         val affected = HashSet<String>()
         previous?.keys?.let(affected::addAll)
@@ -51,6 +60,7 @@ object BodiesBindings {
         synchronized(lock) {
             nullLoader.remove(owner)?.let(removed::add)
             byLoader.values.forEach { owners -> owners.remove(owner)?.let(removed::add) }
+            if (removed.isNotEmpty()) version++
         }
         for (map in removed) {
             map.keys.forEach(TheatreDispatcher::invalidateBodyCache)
@@ -61,28 +71,30 @@ object BodiesBindings {
     }
 
     /**
-     * 查找签名对应的当前 bodies 类名。优先使用 [loader] 自身的绑定；
-     * self 可能是其他 ClassLoader 中的子类实例，因此未命中时回退到任意 loader 上的同签名绑定。
+     * 查找签名对应的当前 bodies 类名。
+     *
+     * [loader] 必须是 owner 的 defining loader（见 [TheatreDispatcher] 中按类层次解析的逻辑）。
+     * 不回退到其他 loader 的同名绑定：热重载后旧 loader 的伴生类链接的是旧 owner 类，误用会在 CHECKCAST 处失败。
+     * 只有织入时拿不到 loader 的绑定（记在 null 下）作为通用回退。
      */
     fun lookup(loader: ClassLoader?, owner: String, signature: String): String? {
         synchronized(lock) {
             ownersOf0(loader)?.get(owner)?.get(signature)?.let { return it }
-            nullLoader[owner]?.get(signature)?.let { return it }
-            for (owners in byLoader.values) {
-                owners[owner]?.get(signature)?.let { return it }
-            }
-            return null
+            return nullLoader[owner]?.get(signature)
         }
     }
 
     fun removeLoader(loader: ClassLoader) {
-        synchronized(lock) { byLoader.remove(loader) }
+        synchronized(lock) {
+            if (byLoader.remove(loader) != null) version++
+        }
     }
 
     fun clear() {
         synchronized(lock) {
             byLoader.clear()
             nullLoader.clear()
+            version++
         }
     }
 

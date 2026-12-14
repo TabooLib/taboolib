@@ -25,7 +25,7 @@ import taboolib.module.incision.runtime.TheatreDispatcher
 @DisplayName("Scalpel 通配声明命中同名重载")
 class ScalpelWildcardOverloadTest {
 
-    class WildFixture {
+    open class WildFixture {
         fun measure(value: Int): Int = value * 3
         fun measure(value: String): String = "<$value>"
         fun other(): Int = 0
@@ -96,6 +96,42 @@ class ScalpelWildcardOverloadTest {
 
         TheatreDispatcher.unregister(wildcard, entry.id)
         assertEquals(null, TheatreDispatcher.dispatch("$intSig@SPLICE", self, arrayOf(7)))
+    }
+
+    @Test
+    fun `runtime wildcard alias registered after weave reaches concrete chain`() {
+        // 模拟 remap：织入时尚无条目，运行时通配别名在 installWeaver 成功后才注册。
+        weave()
+        var hits = 0
+        val entry = AdviceEntry("late-alias", AdviceKind.LEAD, wildcard, 0, { hits++; null })
+        TheatreDispatcher.registerRuntimeAlias(wildcard, listOf(entry))
+        TheatreDispatcher.dispatch("$intSig@LEAD", WildFixture(), arrayOf(1))
+        TheatreDispatcher.dispatch("$textSig@LEAD", WildFixture(), arrayOf("x"))
+        assertEquals(2, hits)
+    }
+
+    @Test
+    fun `body resolves for subclass instance defined in another loader`() {
+        TheatreDispatcher.register(
+            AdviceEntry("sub-splice", AdviceKind.SPLICE, wildcard, 0, { t -> "s:" + t.resume.proceed() })
+        )
+        weave()
+        // 子类定义在独立 loader，owner 在测试 loader；绑定记录在 owner 的 defining loader 下。
+        val subName = "taboolib/module/incision/weaver/WildSub"
+        val cw = org.objectweb.asm.ClassWriter(org.objectweb.asm.ClassWriter.COMPUTE_FRAMES)
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, subName, null, owner, null)
+        cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null).apply {
+            visitCode(); visitVarInsn(Opcodes.ALOAD, 0)
+            visitMethodInsn(Opcodes.INVOKESPECIAL, owner, "<init>", "()V", false)
+            visitInsn(Opcodes.RETURN); visitMaxs(0, 0); visitEnd()
+        }
+        cw.visitEnd()
+        val bytes = cw.toByteArray()
+        val child = object : ClassLoader(WildFixture::class.java.classLoader) {
+            fun define(): Class<*> = defineClass(subName.replace('/', '.'), bytes, 0, bytes.size)
+        }
+        val sub = child.define().getConstructor().newInstance()
+        assertEquals("s:21", TheatreDispatcher.dispatch("$intSig@SPLICE", sub, arrayOf(7)))
     }
 
     @Test

@@ -26,6 +26,12 @@ object TheatreDispatcher {
     private val chains = ConcurrentHashMap<String, AdviceChain>()
     private val wildcardEntries = ConcurrentHashMap<String, MutableList<AdviceEntry>>()
 
+    /**
+     * 存在通配描述符声明的 `owner.name` 集合，仅作 dispatch 未命中时的快速判断：
+     * 不在集合内的未命中直接返回，避免热路径加锁扫描 chains。只增不减（clear 时清空），误报只多一次物化尝试。
+     */
+    private val patternNames: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** -Dincision.predicate.strict=true 时，谓词运行期异常上抛而非吞掉。 */
     private val predicateStrict: Boolean =
         System.getProperty("incision.predicate.strict", "false").toBoolean()
@@ -38,7 +44,11 @@ object TheatreDispatcher {
     }
 
     // bodies 方法缓存：按 ClassLoader 弱键隔离 + WeakReference<Method> 避免泄漏目标 ClassLoader。
-    private class CachedBodyMethod(val methodRef: java.lang.ref.WeakReference<java.lang.reflect.Method>?)
+    private class CachedBodyMethod(
+        val methodRef: java.lang.ref.WeakReference<java.lang.reflect.Method>?,
+        /** 写入时的 [BodiesBindings.version]；不一致即视为未命中。 */
+        val bindingVersion: Long,
+    )
 
     private val bodyInvokerLock = Any()
     private val bodyInvokerCache = java.util.WeakHashMap<ClassLoader, ConcurrentHashMap<String, CachedBodyMethod>>()
@@ -65,8 +75,10 @@ object TheatreDispatcher {
      */
     fun resolveBodyInvoker(baseSig: String, targetLoader: ClassLoader?): java.lang.reflect.Method? {
         val cache = bodyCacheFor(targetLoader)
+        // 先读版本再查找：若查找期间绑定变化，写回的条目版本落后，下次读取自动失效。
+        val version = BodiesBindings.version
         val cached = cache[baseSig]
-        if (cached != null) {
+        if (cached != null && cached.bindingVersion == version) {
             val ref = cached.methodRef ?: return null
             ref.get()?.let { return it }
         }
@@ -89,7 +101,7 @@ object TheatreDispatcher {
             Forensics.debug("resolveBodyInvoker 未命中: $baseSig loader=${targetLoader?.javaClass?.name} — ${t.message}")
             null
         }
-        cache[baseSig] = CachedBodyMethod(resolved?.let { java.lang.ref.WeakReference(it) })
+        cache[baseSig] = CachedBodyMethod(resolved?.let { java.lang.ref.WeakReference(it) }, version)
         return resolved
     }
 
@@ -104,6 +116,24 @@ object TheatreDispatcher {
         }
         if (!BridgeClassLoader.INSTANCE.hasBodies(bodiesClassName)) return null
         return BridgeClassLoader.INSTANCE.loadClass(bodiesClassName)
+    }
+
+    /**
+     * 解析宿主 owner 的 defining loader。self 可能是其他 ClassLoader 中定义的子类实例，
+     * 伴生类绑定记录在 owner 的 defining loader 下，必须沿类层次找到 owner 本身。
+     */
+    private fun ownerLoaderOf(self: Any?, baseSig: String): ClassLoader? {
+        val cls = self?.javaClass ?: return null
+        val dot = baseSig.indexOf('.')
+        if (dot > 0) {
+            val ownerBinary = baseSig.substring(0, dot).replace('/', '.')
+            var c: Class<*>? = cls
+            while (c != null) {
+                if (c.name == ownerBinary) return c.classLoader
+                c = c.superclass
+            }
+        }
+        return cls.classLoader
     }
 
     private data class ParsedSig(val ownerInternal: String, val methodName: String, val desc: String)
@@ -141,6 +171,7 @@ object TheatreDispatcher {
             val desc = entry.target.descriptor
             if (desc.contains('*')) {
                 val ownerName = "${entry.target.owner}.${entry.target.name}"
+                patternNames.add(ownerName)
                 val wildcards = wildcardEntries.computeIfAbsent(ownerName) { java.util.concurrent.CopyOnWriteArrayList() }
                 wildcards.removeIf { it.id == entry.id }
                 wildcards.add(entry)
@@ -181,12 +212,21 @@ object TheatreDispatcher {
             entries.forEach(chain::add)
             // 通配运行时别名同步到已存在的具体重载链（由 weaver 物化）。
             if (DescriptorCodec.isPattern(runtimeTarget.descriptor)) {
+                patternNames.add("${runtimeTarget.owner}.${runtimeTarget.name}")
                 for (concrete in chains.values) {
                     if (concrete === chain || !isConcreteOverloadOf(concrete.target, runtimeTarget)) continue
                     entries.forEach(concrete::add)
                 }
             }
         }
+    }
+
+    /** dispatch 未命中时的懒物化；仅当该 `owner.name` 存在通配声明时才进入加锁路径。 */
+    private fun materializeOnMiss(baseSig: String): AdviceChain? {
+        val paren = baseSig.indexOf('(')
+        if (paren < 0 || baseSig.substring(0, paren) !in patternNames) return null
+        val parsed = parseOwnerAndMethod(baseSig) ?: return null
+        return materializeConcreteChain(MethodCoordinate(parsed.ownerInternal, parsed.methodName, parsed.desc))
     }
 
     private fun isConcreteOverloadOf(concrete: MethodCoordinate, pattern: MethodCoordinate): Boolean =
@@ -201,16 +241,19 @@ object TheatreDispatcher {
      * 使 proceed() 能按完整描述符找到对应的原方法体。此处把所有匹配的通配链条目汇入具体链，
      * 并登记 Bridge 路由。由 weaver 在织入时调用；dispatch 未命中时也会懒调用一次。
      *
-     * @return 物化后的链；不存在任何匹配的 advice 时返回 null
+     * @param createIfAbsent weaver 织入时为 true：即使暂无匹配条目也建立具体链与 Bridge 路由。
+     *   remap 场景下通配的运行时别名在织入**之后**才由 [registerRuntimeAlias] 注册，届时会汇入已存在的具体链；
+     *   若此处不预建，字节码中的具体签名只能依赖 Bridge 的兜底广播。空链在任意注销 / 按 loader 清理时回收。
+     * @return 物化后的链；不存在任何匹配的 advice 且未要求创建时返回 null
      */
-    internal fun materializeConcreteChain(concrete: MethodCoordinate): AdviceChain? {
+    internal fun materializeConcreteChain(concrete: MethodCoordinate, createIfAbsent: Boolean = false): AdviceChain? {
         if (DescriptorCodec.isPattern(concrete.descriptor)) return chains[concrete.signature]
         synchronized(registryLock) {
             val patternEntries = chains.values
                 .filter { DescriptorCodec.isPattern(it.target.descriptor) && isConcreteOverloadOf(concrete, it.target) }
                 .flatMap { it.list() }
             val existing = chains[concrete.signature]
-            if (patternEntries.isEmpty()) return existing
+            if (patternEntries.isEmpty() && !createIfAbsent) return existing
             val chain = existing ?: AdviceChain(concrete).also { chains[concrete.signature] = it }
             patternEntries.forEach(chain::add)
             CanonicalBridge.registerTarget(TheatreDispatcher::class.java, concrete.signature)
@@ -302,9 +345,7 @@ object TheatreDispatcher {
         val baseSig = parsedSig.baseSig
         val adviceId = parsedSig.adviceId
         val phase = parsedSig.phase
-        val chain = chains[baseSig] ?: parseOwnerAndMethod(baseSig)?.let {
-            materializeConcreteChain(MethodCoordinate(it.ownerInternal, it.methodName, it.desc))
-        }
+        val chain = chains[baseSig] ?: materializeOnMiss(baseSig)
         if (chain == null) {
             if (adviceId != null) Forensics.warn("Site dispatch 未找到宿主 chain: target=$baseSig advice=$adviceId")
             return originalInvoker?.invoke(args)
@@ -327,7 +368,7 @@ object TheatreDispatcher {
             if (phase == "SPLICE") {
                 // 确保 BridgeClassLoader 能解析目标类：用 self 的 CL 注册为 delegate
                 self?.javaClass?.classLoader?.let { BridgeClassLoader.INSTANCE.registerDelegate(it) }
-                val bodyMethod = resolveBodyInvoker(baseSig, self?.javaClass?.classLoader)
+                val bodyMethod = resolveBodyInvoker(baseSig, ownerLoaderOf(self, baseSig))
                 if (bodyMethod != null) {
                     { callArgs -> bodyMethod.invoke(null, self, callArgs) }
                 } else null
@@ -355,9 +396,7 @@ object TheatreDispatcher {
         val baseSig = parsedSig.baseSig
         val adviceId = parsedSig.adviceId
         val phase = parsedSig.phase
-        val chain = chains[baseSig] ?: parseOwnerAndMethod(baseSig)?.let {
-            materializeConcreteChain(MethodCoordinate(it.ownerInternal, it.methodName, it.desc))
-        } ?: return miss
+        val chain = chains[baseSig] ?: materializeOnMiss(baseSig) ?: return miss
         val entries = chain.list().filter { e ->
             if (!e.enabled) return@filter false
             if (adviceId != null) return@filter e.id == adviceId
@@ -383,6 +422,7 @@ object TheatreDispatcher {
         synchronized(registryLock) {
             chains.clear()
             wildcardEntries.clear()
+            patternNames.clear()
             predicateWarnedIds.clear()
             nullLoaderBodyInvokerCache.clear()
             synchronized(bodyInvokerLock) {

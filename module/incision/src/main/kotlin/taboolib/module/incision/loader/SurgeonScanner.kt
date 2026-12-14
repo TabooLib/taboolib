@@ -510,7 +510,7 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
         // 同名重载时必须精确选中 fun(Theatre)，不能按参数个数取第一个。
         val jmethod = cls.declaredMethods.firstOrNull {
             it.name == m.name && it.parameterCount == 1 && it.parameterTypes[0] == Theatre::class.java
-        } ?: cls.declaredMethods.singleOrNull { it.name == m.name && it.parameterCount == 1 } ?: run {
+        } ?: cls.declaredMethods.firstOrNull { !it.isBridge && it.name == m.name && it.parameterCount == 1 } ?: run {
             Forensics.warn("@Surgeon 无法定位方法 ${owner.name}#${m.name}，期望签名 fun(Theatre)")
             return { _ -> null }
         }

@@ -462,7 +462,7 @@ class Scalpel(
             // 所有重载共用一个 dispatch key，proceed() 无法区分应调用哪个原方法体。
             val concrete = MethodCoordinate(className, name, descriptor)
             if (matching.any { DescriptorCodec.isPattern(it.target.descriptor) }) {
-                TheatreDispatcher.materializeConcreteChain(concrete)
+                TheatreDispatcher.materializeConcreteChain(concrete, createIfAbsent = true)
             }
             val mergedSpec = AdviceTargetSpec(concrete, mergedKinds, matching.flatMap { it.sites })
             Forensics.debug("weave inject $className.$name$descriptor kinds=$mergedKinds static=${(access and Opcodes.ACC_STATIC) != 0}")
