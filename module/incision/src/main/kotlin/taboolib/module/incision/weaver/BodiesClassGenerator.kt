@@ -28,8 +28,12 @@ import taboolib.module.incision.diagnostic.Forensics
  * static 方法中，签名统一为：
  *
  * ```
- * static Object <name>$body(Object self, Object[] args)
+ * static Object <name>$body$<编码后的原描述符>(Object self, Object[] args)
  * ```
+ *
+ * 方法名必须包含完整原始描述符：所有 body 方法共用同一个包装描述符，若只用原方法名，
+ * 同名重载会在伴生类中占用相同的 JVM 方法坐标，defineClass 抛 `Duplicate method name`。
+ * 生成端与 [taboolib.module.incision.runtime.TheatreDispatcher] 查找端统一使用 [bodyMethodName]。
  *
  * 这样 [taboolib.module.incision.runtime] 的 `proceed()` / `proceedResult()`
  * 可以通过反射调用 bodies 方法，获取原方法逻辑的执行结果。
@@ -47,6 +51,33 @@ object BodiesClassGenerator {
     const val BODIES_SUFFIX = "\$\$IncisionBodies"
     const val BODY_METHOD_SUFFIX = "\$body"
 
+    /**
+     * 计算原方法对应的 body 方法名：`<name>$body$<escaped desc>`。
+     *
+     * 描述符中 `/` `;` `[` 不能出现在 JVM 方法名中，这里使用以 `_` 为转义前缀的可逆编码
+     * （`_` 本身也被转义），保证不同描述符一一对应，不依赖截断哈希。
+     */
+    @JvmStatic
+    fun bodyMethodName(name: String, descriptor: String): String {
+        val sb = StringBuilder(name.length + descriptor.length + 16)
+        sb.append(name).append(BODY_METHOD_SUFFIX).append('$')
+        for (c in descriptor) {
+            when (c) {
+                '_' -> sb.append("_U")
+                '/' -> sb.append("_S")
+                ';' -> sb.append("_E")
+                '[' -> sb.append("_A")
+                '(' -> sb.append("_L")
+                ')' -> sb.append("_R")
+                '.' -> sb.append("_D")
+                '<' -> sb.append("_O")
+                '>' -> sb.append("_C")
+                else -> sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
     /** 统一的 body 方法描述符 */
     const val BODY_DESC = "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"
 
@@ -55,6 +86,7 @@ object BodiesClassGenerator {
      *
      * @param originalBytes 目标类的原始字节码（织入前）
      * @param ownerInternalName 目标类 JVM 内部名，如 "com/example/Foo"
+     * @param bodiesInternalName 伴生类内部名，默认 `owner$$IncisionBodies`
      * @param targetMethods 需要生成 body 的方法集合，元素为 (name, descriptor)
      * @return bodies 类字节码；若无任何方法可生成则返回 null
      */
@@ -62,6 +94,7 @@ object BodiesClassGenerator {
         originalBytes: ByteArray,
         ownerInternalName: String,
         targetMethods: Set<Pair<String, String>>,
+        bodiesInternalName: String = ownerInternalName + BODIES_SUFFIX,
     ): ByteArray? {
         if (targetMethods.isEmpty()) return null
 
@@ -74,7 +107,7 @@ object BodiesClassGenerator {
         val bodiesNode = ClassNode()
         bodiesNode.version = originalNode.version
         bodiesNode.access = ACC_PUBLIC or ACC_SYNTHETIC
-        bodiesNode.name = ownerInternalName + BODIES_SUFFIX
+        bodiesNode.name = bodiesInternalName
         bodiesNode.superName = "java/lang/Object"
 
         // 收集 private 字段 → 用于将 GETFIELD/PUTFIELD 替换为 getter/setter
@@ -132,7 +165,7 @@ object BodiesClassGenerator {
 
         val body = MethodNode(
             ACC_PUBLIC or ACC_STATIC,
-            original.name + BODY_METHOD_SUFFIX,
+            bodyMethodName(original.name, original.desc),
             BODY_DESC,
             null,
             original.exceptions?.toTypedArray()

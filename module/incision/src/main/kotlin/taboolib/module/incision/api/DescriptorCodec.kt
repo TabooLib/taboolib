@@ -71,6 +71,31 @@ object DescriptorCodec {
         return "[".repeat(arr) + base
     }
 
+    /** 描述符是否含通配段（`(*)`、`(*)*`、`(I)*` 等）。 */
+    fun isPattern(descriptor: String): Boolean = descriptor.contains('*')
+
+    /**
+     * 判断声明描述符（可含通配）是否匹配实际 JVM 描述符。
+     *
+     * 织入、Site 织入、伴生方法体生成与 dispatcher 挂链必须共用此规则，
+     * 否则同一个通配声明会在不同阶段命中不同的重载集合。
+     * - 完全相同即匹配
+     * - 参数段 `*` 匹配任意参数；返回段 `*` 匹配任意返回值
+     * - 兼容历史写法 `(*)`（未写返回值，视为任意）
+     */
+    fun matchesPattern(pattern: String, actual: String): Boolean {
+        if (pattern == actual) return true
+        if (!isPattern(pattern)) return false
+        val pClose = pattern.indexOf(')')
+        val aClose = actual.indexOf(')')
+        if (!pattern.startsWith('(') || pClose < 0 || !actual.startsWith('(') || aClose < 0) return false
+        val pArgs = pattern.substring(1, pClose)
+        val pRet = pattern.substring(pClose + 1)
+        val argsOk = pArgs == "*" || pArgs == actual.substring(1, aClose)
+        val retOk = pRet == "*" || (pRet.isEmpty() && pArgs == "*") || pRet == actual.substring(aClose + 1)
+        return argsOk && retOk
+    }
+
     data class Parsed(val owner: String, val name: String, val descriptor: String) {
         fun toCoordinate() = MethodCoordinate(owner, name, descriptor)
     }

@@ -258,6 +258,7 @@ object Scalpel {
             taboolib.module.incision.weaver.BridgeClassLoader.INSTANCE.unregisterBodies(
                 taboolib.module.incision.weaver.BridgeClassLoader.bodiesClassName(owner)
             )
+            taboolib.module.incision.runtime.BodiesBindings.unbindOwner(owner)
             return backend.isClassLoaded(owner) == false || backend.retransform(owner.replace('/', '.'))
         }
         val targets = buildRuntimeTargets(owner, entries)

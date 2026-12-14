@@ -72,7 +72,8 @@ object IncisionGateLocator {
                 IncisionGateApi::class.java.classLoader,
                 arrayOf(IncisionGateApi::class.java),
             ) { _, method, args ->
-                val target = instance.javaClass.methods.firstOrNull { it.name == method.name && it.parameterCount == (args?.size ?: 0) }
+                val target = instance.javaClass.methods.firstOrNull { it.name == method.name && it.parameterTypes.map(Class<*>::getName) == method.parameterTypes.map(Class<*>::getName) }
+                ?: instance.javaClass.methods.singleOrNull { it.name == method.name && it.parameterCount == (args?.size ?: 0) }
                     ?: throw RuntimeException("gate 缺少方法 ${method.name}")
                 try {
                     target.invoke(instance, *(args ?: emptyArray()))

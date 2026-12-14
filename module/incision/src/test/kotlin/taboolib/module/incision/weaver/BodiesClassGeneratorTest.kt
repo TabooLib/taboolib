@@ -14,6 +14,14 @@ import org.objectweb.asm.Opcodes.ACC_PRIVATE
 import org.objectweb.asm.Opcodes.ACC_PUBLIC
 import org.objectweb.asm.Opcodes.ACC_STATIC
 import org.objectweb.asm.Opcodes.ALOAD
+import org.objectweb.asm.Opcodes.ARETURN
+import org.objectweb.asm.Opcodes.DUP
+import org.objectweb.asm.Opcodes.IADD
+import org.objectweb.asm.Opcodes.ICONST_1
+import org.objectweb.asm.Opcodes.ICONST_3
+import org.objectweb.asm.Opcodes.ILOAD
+import org.objectweb.asm.Opcodes.IMUL
+import org.objectweb.asm.Opcodes.INVOKEVIRTUAL
 import org.objectweb.asm.Opcodes.GETFIELD
 import org.objectweb.asm.Opcodes.ICONST_0
 import org.objectweb.asm.Opcodes.INVOKESPECIAL
@@ -44,6 +52,7 @@ import org.objectweb.asm.tree.MethodInsnNode
 class BodiesClassGeneratorTest {
 
     private val ownerInternal = "taboolib/module/incision/weaver/sample/SampleTarget"
+    private val getValueBody = BodiesClassGenerator.bodyMethodName("getValue", "()I")
 
     /**
      * 构造一个用于测试的目标类字节码：
@@ -134,8 +143,8 @@ class BodiesClassGeneratorTest {
             methodNames.any { it.contains('<') || it.contains('>') },
             "生成的 bodies 方法名不得包含 '<' '>'，实际: $methodNames"
         )
-        assertTrue(methodNames.contains("getValue\$body"), "普通方法应生成 getValue\$body，实际: $methodNames")
-        assertFalse(methodNames.contains("<init>\$body"), "绝不允许生成 <init>\$body")
+        assertTrue(methodNames.contains(getValueBody), "普通方法应生成 $getValueBody，实际: $methodNames")
+        assertFalse(methodNames.any { it.startsWith("<init>") }, "绝不允许生成 <init>\$body")
     }
 
     @Test
@@ -188,7 +197,7 @@ class BodiesClassGeneratorTest {
         val bodyClass = loader.define(readNode(bodyBytes!!).name.replace('/', '.'), bodyBytes)
         val target = targetClass.getConstructor(Int::class.javaPrimitiveType).newInstance(37)
 
-        val result = bodyClass.getMethod("getValue\$body", Any::class.java, Array<Any>::class.java)
+        val result = bodyClass.getMethod(getValueBody, Any::class.java, Array<Any>::class.java)
             .invoke(null, target, emptyArray<Any?>())
 
         assertEquals(37, result)
@@ -226,13 +235,121 @@ class BodiesClassGeneratorTest {
             node.name.endsWith("\$\$IncisionBodies"),
             "bodies 类名应以 \$\$IncisionBodies 结尾，实际: ${node.name}"
         )
-        val body = node.methods.first { it.name == "getValue\$body" }
+        val body = node.methods.first { it.name == getValueBody }
         // 统一 body 描述符 (Object, Object[]) -> Object
         assertTrue(
             body.desc == "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
             "body 描述符应为统一签名，实际: ${body.desc}"
         )
         assertTrue(body.access and ACC_STATIC != 0, "body 方法应为 static")
+    }
+
+    // ===== Issue #740：同名重载必须生成互不冲突的 body 入口 =====
+
+    private val overloadOwner = "taboolib/module/incision/weaver/sample/Overloads"
+
+    /**
+     * 构造：
+     * - `public int intCalls; public int textCalls;`
+     * - `measure(I)I`：intCalls++; return value * 3
+     * - `measure(Ljava/lang/String;)Ljava/lang/String;`：textCalls++; return "<" + value + ">"
+     */
+    private fun buildOverloadBytes(): ByteArray {
+        val cw = ClassWriter(ClassWriter.COMPUTE_FRAMES or ClassWriter.COMPUTE_MAXS)
+        cw.visit(V1_8, ACC_PUBLIC, overloadOwner, null, "java/lang/Object", null)
+        cw.visitField(ACC_PUBLIC, "intCalls", "I", null, null).visitEnd()
+        cw.visitField(ACC_PUBLIC, "textCalls", "I", null, null).visitEnd()
+        cw.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null).apply {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false)
+            visitInsn(RETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitMethod(ACC_PUBLIC, "measure", "(I)I", null, null).apply {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitInsn(DUP)
+            visitFieldInsn(GETFIELD, overloadOwner, "intCalls", "I")
+            visitInsn(ICONST_1)
+            visitInsn(IADD)
+            visitFieldInsn(PUTFIELD, overloadOwner, "intCalls", "I")
+            visitVarInsn(ILOAD, 1)
+            visitInsn(ICONST_3)
+            visitInsn(IMUL)
+            visitInsn(IRETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitMethod(ACC_PUBLIC, "measure", "(Ljava/lang/String;)Ljava/lang/String;", null, null).apply {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitInsn(DUP)
+            visitFieldInsn(GETFIELD, overloadOwner, "textCalls", "I")
+            visitInsn(ICONST_1)
+            visitInsn(IADD)
+            visitFieldInsn(PUTFIELD, overloadOwner, "textCalls", "I")
+            visitLdcInsn("<")
+            visitVarInsn(ALOAD, 1)
+            visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;", false)
+            visitLdcInsn(">")
+            visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;", false)
+            visitInsn(ARETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitEnd()
+        return cw.toByteArray()
+    }
+
+    @Test
+    @DisplayName("同名重载生成两个可加载、可反射解析且互不干扰的 body 入口")
+    fun overloadsProduceDistinctLoadableBodies() {
+        val targetBytes = buildOverloadBytes()
+        val intDesc = "(I)I"
+        val textDesc = "(Ljava/lang/String;)Ljava/lang/String;"
+        val bodyBytes = BodiesClassGenerator.generate(
+            targetBytes, overloadOwner, setOf("measure" to intDesc, "measure" to textDesc)
+        )
+        assertNotNull(bodyBytes)
+        val names = readNode(bodyBytes!!).methods.map { it.name }
+        assertEquals(2, names.toSet().size, "两个重载的 body 方法名必须不同，实际: $names")
+
+        val loader = ByteClassLoader()
+        val targetClass = loader.define(overloadOwner.replace('/', '.'), targetBytes)
+        val bodyClass = assertDoesNotThrow<Class<*>> {
+            loader.define(readNode(bodyBytes).name.replace('/', '.'), bodyBytes)
+        }
+        val target = targetClass.getConstructor().newInstance()
+        val intBody = bodyClass.getMethod(
+            BodiesClassGenerator.bodyMethodName("measure", intDesc), Any::class.java, Array<Any>::class.java
+        )
+        val textBody = bodyClass.getMethod(
+            BodiesClassGenerator.bodyMethodName("measure", textDesc), Any::class.java, Array<Any>::class.java
+        )
+
+        assertEquals(21, intBody.invoke(null, target, arrayOf<Any?>(7)))
+        assertEquals(1, targetClass.getField("intCalls").getInt(target))
+        assertEquals(0, targetClass.getField("textCalls").getInt(target))
+
+        assertEquals("<replacement>", textBody.invoke(null, target, arrayOf<Any?>("replacement")))
+        assertEquals(1, targetClass.getField("intCalls").getInt(target))
+        assertEquals(1, targetClass.getField("textCalls").getInt(target))
+    }
+
+    @Test
+    @DisplayName("bodyMethodName 对不同描述符一一对应且为合法 JVM 方法名")
+    fun bodyMethodNameIsInjectiveAndLegal() {
+        val descs = listOf(
+            "(I)I", "(Ljava/lang/String;)Ljava/lang/String;", "([I)V", "([[Ljava/lang/Object;J)V",
+            "(La_b/C;)V", "(La/b_C;)V", "(La_Sb;)V", "(La/b;)V",
+        )
+        val names = descs.map { BodiesClassGenerator.bodyMethodName("m", it) }
+        assertEquals(descs.size, names.toSet().size, "编码必须可区分: $names")
+        names.forEach { n ->
+            assertFalse(n.any { it in ".;[/<>" }, "非法方法名字符: $n")
+        }
     }
 
     // ===== 工具 =====

@@ -1,5 +1,6 @@
 package taboolib.module.incision.runtime
 
+import taboolib.module.incision.api.DescriptorCodec
 import taboolib.module.incision.api.MethodCoordinate
 import taboolib.module.incision.api.Resume
 import taboolib.module.incision.api.Theatre
@@ -50,7 +51,7 @@ object TheatreDispatcher {
         }
     }
 
-    private fun invalidateBodyCache(baseSig: String) {
+    internal fun invalidateBodyCache(baseSig: String) {
         nullLoaderBodyInvokerCache.remove(baseSig)
         val maps = synchronized(bodyInvokerLock) { bodyInvokerCache.values.toList() }
         maps.forEach { it.remove(baseSig) }
@@ -74,10 +75,13 @@ object TheatreDispatcher {
             if (parsed == null) {
                 null
             } else {
-                val bodiesClassName = BridgeClassLoader.bodiesClassName(parsed.ownerInternal)
+                // 当前织入代次的伴生类由 weaver 绑定；未绑定时回退旧的无代次类名。
+                val bodiesClassName = BodiesBindings.lookup(targetLoader, parsed.ownerInternal, baseSig)
+                    ?: BridgeClassLoader.bodiesClassName(parsed.ownerInternal)
                 val bodiesClass = loadBodiesClass(bodiesClassName, targetLoader)
                 if (bodiesClass != null) {
-                    val bodyMethodName = parsed.methodName + BodiesClassGenerator.BODY_METHOD_SUFFIX
+                    // 方法名必须带完整描述符，与 BodiesClassGenerator 生成规则一致，同名重载才能区分。
+                    val bodyMethodName = BodiesClassGenerator.bodyMethodName(parsed.methodName, parsed.desc)
                     bodiesClass.getMethod(bodyMethodName, Any::class.java, Array<Any>::class.java)
                 } else null
             }
@@ -144,7 +148,11 @@ object TheatreDispatcher {
                 chains.computeIfAbsent(entry.target.signature) { AdviceChain(entry.target) }.add(entry)
                 for ((sig, chain) in chains) {
                     if (sig == entry.target.signature) continue
-                    if (chain.target.owner == entry.target.owner && chain.target.name == entry.target.name) {
+                    // 必须同时校验描述符：`m(I)*` 不能挂到 `m(Ljava/lang/String;)V` 的链上。
+                    if (chain.target.owner == entry.target.owner && chain.target.name == entry.target.name &&
+                        !DescriptorCodec.isPattern(chain.target.descriptor) &&
+                        DescriptorCodec.matchesPattern(desc, chain.target.descriptor)
+                    ) {
                         chain.add(entry)
                     }
                 }
@@ -152,7 +160,9 @@ object TheatreDispatcher {
                 val chain = chains.computeIfAbsent(entry.target.signature) { AdviceChain(entry.target) }
                 chain.add(entry)
                 val ownerName = "${entry.target.owner}.${entry.target.name}"
-                wildcardEntries[ownerName]?.forEach { w -> chain.add(w) }
+                wildcardEntries[ownerName]?.forEach { w ->
+                    if (DescriptorCodec.matchesPattern(w.target.descriptor, desc)) chain.add(w)
+                }
             }
         }
     }
@@ -169,6 +179,42 @@ object TheatreDispatcher {
             CanonicalBridge.registerTarget(TheatreDispatcher::class.java, runtimeTarget.signature)
             val chain = chains.computeIfAbsent(runtimeTarget.signature) { AdviceChain(runtimeTarget) }
             entries.forEach(chain::add)
+            // 通配运行时别名同步到已存在的具体重载链（由 weaver 物化）。
+            if (DescriptorCodec.isPattern(runtimeTarget.descriptor)) {
+                for (concrete in chains.values) {
+                    if (concrete === chain || !isConcreteOverloadOf(concrete.target, runtimeTarget)) continue
+                    entries.forEach(concrete::add)
+                }
+            }
+        }
+    }
+
+    private fun isConcreteOverloadOf(concrete: MethodCoordinate, pattern: MethodCoordinate): Boolean =
+        concrete.owner == pattern.owner && concrete.name == pattern.name &&
+            !DescriptorCodec.isPattern(concrete.descriptor) &&
+            DescriptorCodec.matchesPattern(pattern.descriptor, concrete.descriptor)
+
+    /**
+     * 为具体重载物化 advice 链。
+     *
+     * 通配声明（如 `measure(*)`）命中多个重载时，weaver 为每个重载写入**具体**签名作为 dispatch key，
+     * 使 proceed() 能按完整描述符找到对应的原方法体。此处把所有匹配的通配链条目汇入具体链，
+     * 并登记 Bridge 路由。由 weaver 在织入时调用；dispatch 未命中时也会懒调用一次。
+     *
+     * @return 物化后的链；不存在任何匹配的 advice 时返回 null
+     */
+    internal fun materializeConcreteChain(concrete: MethodCoordinate): AdviceChain? {
+        if (DescriptorCodec.isPattern(concrete.descriptor)) return chains[concrete.signature]
+        synchronized(registryLock) {
+            val patternEntries = chains.values
+                .filter { DescriptorCodec.isPattern(it.target.descriptor) && isConcreteOverloadOf(concrete, it.target) }
+                .flatMap { it.list() }
+            val existing = chains[concrete.signature]
+            if (patternEntries.isEmpty()) return existing
+            val chain = existing ?: AdviceChain(concrete).also { chains[concrete.signature] = it }
+            patternEntries.forEach(chain::add)
+            CanonicalBridge.registerTarget(TheatreDispatcher::class.java, concrete.signature)
+            return chain
         }
     }
 
@@ -229,6 +275,7 @@ object TheatreDispatcher {
             synchronized(bodyInvokerLock) {
                 bodyInvokerCache.remove(cl)
             }
+            BodiesBindings.removeLoader(cl)
             return removedCount
         }
     }
@@ -255,7 +302,9 @@ object TheatreDispatcher {
         val baseSig = parsedSig.baseSig
         val adviceId = parsedSig.adviceId
         val phase = parsedSig.phase
-        val chain = chains[baseSig]
+        val chain = chains[baseSig] ?: parseOwnerAndMethod(baseSig)?.let {
+            materializeConcreteChain(MethodCoordinate(it.ownerInternal, it.methodName, it.desc))
+        }
         if (chain == null) {
             if (adviceId != null) Forensics.warn("Site dispatch 未找到宿主 chain: target=$baseSig advice=$adviceId")
             return originalInvoker?.invoke(args)
@@ -306,7 +355,9 @@ object TheatreDispatcher {
         val baseSig = parsedSig.baseSig
         val adviceId = parsedSig.adviceId
         val phase = parsedSig.phase
-        val chain = chains[baseSig] ?: return miss
+        val chain = chains[baseSig] ?: parseOwnerAndMethod(baseSig)?.let {
+            materializeConcreteChain(MethodCoordinate(it.ownerInternal, it.methodName, it.desc))
+        } ?: return miss
         val entries = chain.list().filter { e ->
             if (!e.enabled) return@filter false
             if (adviceId != null) return@filter e.id == adviceId
@@ -337,6 +388,7 @@ object TheatreDispatcher {
             synchronized(bodyInvokerLock) {
                 bodyInvokerCache.clear()
             }
+            BodiesBindings.clear()
         }
     }
 
