@@ -78,6 +78,42 @@ object BodiesClassGenerator {
         return sb.toString()
     }
 
+    /** 生成规则版本；改变 body 生成逻辑时递增，使内容寻址的旧伴生类不被误复用。 */
+    private const val FORMAT_VERSION = 1
+
+    /**
+     * 计算单个方法 body 的内容摘要（十六进制，32 位）。
+     *
+     * 6.5 共享运行时下伴生类按内容寻址：摘要相同即生成结果相同，可在多个插件、多次安装之间复用同一个类。
+     * 输入覆盖所有影响生成结果的因素：owner、class 版本、方法访问标志 / 名称 / 描述符 / 指令流（含 Site 织入结果）
+     * 及 try-catch、owner 的 private 字段表、生成规则版本。不含栈帧（生成时按 COMPUTE_FRAMES 重算）。
+     *
+     * @return 摘要；方法不存在时返回 null
+     */
+    @JvmStatic
+    fun contentDigest(originalBytes: ByteArray, ownerInternalName: String, name: String, descriptor: String): String? {
+        val node = ClassNode()
+        ClassReader(originalBytes).accept(node, ClassReader.SKIP_FRAMES)
+        val method = node.methods.firstOrNull { it.name == name && it.desc == descriptor } ?: return null
+        val probe = ClassNode().also {
+            it.version = node.version
+            it.access = node.access
+            it.name = ownerInternalName
+            it.superName = node.superName
+            it.fields = node.fields
+                ?.filter { f -> f.access and ACC_PRIVATE != 0 }
+                ?.sortedBy { f -> f.name + f.desc }
+                ?.toMutableList()
+            it.methods = mutableListOf(method)
+        }
+        val writer = ClassWriter(0)
+        probe.accept(writer)
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.update(FORMAT_VERSION.toByte())
+        md.update(writer.toByteArray())
+        return md.digest().take(16).joinToString("") { "%02x".format(it) }
+    }
+
     /** 统一的 body 方法描述符 */
     const val BODY_DESC = "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"
 

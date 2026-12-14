@@ -17,12 +17,12 @@ class BridgeClassLoader private constructor() : ClassLoader(null) {
         }
 
         /**
-         * 按织入代次命名伴生类：`owner$$IncisionBodies$<generation>`。
-         * 同一计划得到同一名字可直接复用；计划变化（如分批安装另一个重载）得到新类，
-         * 避免依赖向目标 ClassLoader 中已定义的同名类追加方法。
+         * 按内容寻址命名单方法伴生类：`owner$$IncisionBodies$<body 摘要>`。
+         * 相同方法体得到相同名字，可在插件与安装批次之间复用；方法体变化则得到新类，
+         * 不依赖向目标 ClassLoader 中已定义的类追加方法。
          */
-        fun bodiesClassName(ownerInternalName: String, generation: String): String {
-            return bodiesClassName(ownerInternalName) + "$" + generation
+        fun bodiesClassName(ownerInternalName: String, digest: String): String {
+            return bodiesClassName(ownerInternalName) + "$" + digest
         }
     }
 

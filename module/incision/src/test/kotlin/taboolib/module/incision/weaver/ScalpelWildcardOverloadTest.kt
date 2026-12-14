@@ -134,6 +134,37 @@ class ScalpelWildcardOverloadTest {
         assertEquals("s:21", TheatreDispatcher.dispatch("$intSig@SPLICE", sub, arrayOf(7)))
     }
 
+    private fun weaveWith(vararg specs: Scalpel.AdviceTargetSpec): ByteArray {
+        val weaver = Scalpel(resolver = NoopResolver, targetsByOwner = mapOf(owner to specs.toList()))
+        Scalpel.currentTransformLoader.set(WildFixture::class.java.classLoader)
+        try {
+            return weaver.weave(bytes())
+        } finally {
+            Scalpel.currentTransformLoader.remove()
+        }
+    }
+
+    @Test
+    fun `unchanged overload body is reused across plans`() {
+        val loader = WildFixture::class.java.classLoader
+        val intSpec = Scalpel.AdviceTargetSpec(MethodCoordinate(owner, "measure", "(I)I"), setOf(AdviceKind.SPLICE))
+        val textSpec = Scalpel.AdviceTargetSpec(
+            MethodCoordinate(owner, "measure", "(Ljava/lang/String;)Ljava/lang/String;"), setOf(AdviceKind.SPLICE)
+        )
+        weaveWith(intSpec)
+        val first = BodiesBindings.lookup(loader, owner, intSig)
+        assertNotNull(first)
+        // 分批安装另一个重载：int 重载的 body 未变化，必须复用同一个伴生类（共享运行时只加载一份）
+        weaveWith(intSpec, textSpec)
+        assertEquals(first, BodiesBindings.lookup(loader, owner, intSig))
+        val text = BodiesBindings.lookup(loader, owner, textSig)
+        assertNotNull(text)
+        assertTrue(text != first, "不同重载应各自拥有伴生类")
+        // 重复安装同一计划不产生新类
+        weaveWith(intSpec, textSpec)
+        assertEquals(text, BodiesBindings.lookup(loader, owner, textSig))
+    }
+
     @Test
     fun `partial wildcard does not attach to non matching overload chain`() {
         val textCoord = MethodCoordinate(owner, "measure", "(Ljava/lang/String;)Ljava/lang/String;")
