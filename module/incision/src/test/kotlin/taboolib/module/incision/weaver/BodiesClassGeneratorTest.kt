@@ -352,6 +352,33 @@ class BodiesClassGeneratorTest {
         }
     }
 
+    @Test
+    @DisplayName("loaderTag 对不同 loader 唯一、对同一 loader 稳定")
+    fun loaderTagIsUniquePerLoader() {
+        val loaders = (0 until 2000).map { object : ClassLoader(null) {} }
+        val tags = loaders.map { BridgeClassLoader.loaderTag(it) }
+        assertEquals(loaders.size, tags.toSet().size)
+        assertEquals(tags[0], BridgeClassLoader.loaderTag(loaders[0]))
+    }
+
+    @Test
+    @DisplayName("内容摘要：方法体不变则相同，改变则不同；不受同类其他方法影响")
+    fun contentDigestTracksOnlyTargetMethod() {
+        val base = buildSampleTargetBytes()
+        val d1 = BodiesClassGenerator.contentDigest(base, ownerInternal, "getValue", "()I")
+        assertEquals(d1, BodiesClassGenerator.contentDigest(buildSampleTargetBytes(), ownerInternal, "getValue", "()I"))
+        // 修改另一个方法（staticHelper）不影响 getValue 的摘要
+        val node = readNode(base)
+        node.methods.first { it.name == "staticHelper" }.instructions.insert(org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.NOP))
+        val changedOther = ClassWriter(0).also { node.accept(it) }.toByteArray()
+        assertEquals(d1, BodiesClassGenerator.contentDigest(changedOther, ownerInternal, "getValue", "()I"))
+        // 修改目标方法则摘要变化
+        val node2 = readNode(base)
+        node2.methods.first { it.name == "getValue" }.instructions.insert(org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.NOP))
+        val changedSelf = ClassWriter(0).also { node2.accept(it) }.toByteArray()
+        assertFalse(d1 == BodiesClassGenerator.contentDigest(changedSelf, ownerInternal, "getValue", "()I"))
+    }
+
     // ===== 工具 =====
 
     private fun generate(originalBytes: ByteArray, targetMethods: Set<Pair<String, String>>): ByteArray? {

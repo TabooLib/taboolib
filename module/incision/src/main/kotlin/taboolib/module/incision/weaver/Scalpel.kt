@@ -286,57 +286,72 @@ class Scalpel(
             .map { it.target }
             .distinct()
         val bindings = LinkedHashMap<String, String>()
-        var delegatesRegistered = false
-        for (target in methods) {
-            val signature = target.signature
-            val bodiesName = try {
-                prepareBody(owner, originalBytes, target, targetLoader) { if (!delegatesRegistered) { registerDelegates(targetLoader); delegatesRegistered = true } }
-            } catch (t: Throwable) {
-                Forensics.error("Bodies 准备失败: $signature — ${t.message}", t)
-                // 保留上一代有效绑定，已安装的 proceed() 不因本次失败断链。
-                BodiesBindings.lookup(targetLoader, owner, signature)
+        if (methods.isNotEmpty()) {
+            // 整个类只解析两次（摘要用 / 生成用），不随重载数线性增长；生成节点按需惰性解析。
+            val source = BodySource(owner, originalBytes, targetLoader)
+            for (target in methods) {
+                val signature = target.signature
+                val bodiesName = try {
+                    prepareBody(source, target)
+                } catch (t: Throwable) {
+                    Forensics.error("Bodies 准备失败: $signature — ${t.message}", t)
+                    // 保留上一代有效绑定，已安装的 proceed() 不因本次失败断链。
+                    BodiesBindings.lookup(targetLoader, owner, signature)
+                }
+                if (bodiesName != null) bindings[signature] = bodiesName
             }
-            if (bodiesName != null) bindings[signature] = bodiesName
         }
         BodiesBindings.bindOwner(targetLoader, owner, bindings)
     }
 
+    /** 单次织入内共享的伴生类生成上下文。 */
+    private inner class BodySource(val owner: String, val bytes: ByteArray, val loader: ClassLoader?) {
+        val digestNode by lazy { BodiesClassGenerator.parseForDigest(bytes) }
+        val generateNode by lazy { BodiesClassGenerator.parseForGenerate(bytes) }
+        private var delegatesRegistered = false
+
+        fun onBridgeUse() {
+            if (delegatesRegistered) return
+            registerDelegates(loader)
+            delegatesRegistered = true
+        }
+
+        fun generate(target: MethodCoordinate, className: String): ByteArray? =
+            BodiesClassGenerator.generate(generateNode, owner, setOf(target.name to target.descriptor), className.replace('.', '/'))
+    }
+
     /** 准备单个方法的伴生类；返回其类名，方法不可生成 body（构造器、static 等）时返回 null。 */
-    private fun prepareBody(
-        owner: String,
-        originalBytes: ByteArray,
-        target: MethodCoordinate,
-        targetLoader: ClassLoader?,
-        onBridgeDefine: () -> Unit,
-    ): String? {
-        val digest = BodiesClassGenerator.contentDigest(originalBytes, owner, target.name, target.descriptor) ?: return null
-        // BridgeClassLoader 全局按类名索引：同一 owner 名在热重载后属于新的 defining loader，
-        // 名字中需加入 loader 身份，避免复用链接旧 owner 类的伴生类。目标 loader 内定义时 JVM 已按 loader 隔离命名空间。
-        val bridgeSuffix = targetLoader?.let { "\$" + Integer.toHexString(System.identityHashCode(it)) } ?: ""
+    private fun prepareBody(source: BodySource, target: MethodCoordinate): String? {
+        val owner = source.owner
+        val targetLoader = source.loader
+        val digest = BodiesClassGenerator.contentDigest(source.digestNode, owner, target.name, target.descriptor) ?: return null
         val targetName = BridgeClassLoader.bodiesClassName(owner, digest)
-        val bridgeName = targetName + bridgeSuffix
+        // BridgeClassLoader 全局按类名索引：同一 owner 名在热重载后属于新的 defining loader，
+        // 名字中需加入 loader 的唯一标识，避免复用链接旧 owner 类的伴生类。目标 loader 内定义时 JVM 已按 loader 隔离命名空间。
+        val bridgeName = targetLoader?.let { targetName + "\$" + BridgeClassLoader.loaderTag(it) } ?: targetName
         if (targetLoader != null && isClassDefined(targetName, targetLoader)) return targetName
         if (BridgeClassLoader.INSTANCE.hasBodies(bridgeName)) {
-            onBridgeDefine()
+            source.onBridgeUse()
             return bridgeName
         }
         // 调用方已经从 JVM 基线重建完整 active plan；这里必须保留其 Site 结果，不能再从
         // original cache 取回未织入版本，否则 Splice.proceed() 会跳过同一方法上的 Site。
-        val methods = setOf(target.name to target.descriptor)
-        if (targetLoader != null) {
-            val bytes = BodiesClassGenerator.generate(originalBytes, owner, methods, targetName.replace('.', '/')) ?: return null
+        if (targetLoader != null && JvmtiBackend.available()) {
+            val bytes = source.generate(target, targetName) ?: return null
             if (defineBodiesInTargetLoader(targetName, bytes, targetLoader)) {
                 // 开发 dump 同时保留 side-car 产物；跨 ClassLoader 的 proceed/Site 问题否则无法从
                 // 主类 after.class 判断实际执行的方法体。
-                devDumpIfEnabled(targetName, originalBytes, bytes)
+                devDumpIfEnabled(targetName, source.bytes, bytes)
                 Forensics.debug("Bodies class defined in target loader: $targetName loader=${targetLoader.javaClass.name}")
                 return targetName
             }
+            // 并发织入时另一线程可能刚好定义成功，此时复用而不是退回 Bridge 再定义一份。
+            if (isClassDefined(targetName, targetLoader)) return targetName
         }
-        val bytes = BodiesClassGenerator.generate(originalBytes, owner, methods, bridgeName.replace('.', '/')) ?: return null
-        devDumpIfEnabled(bridgeName, originalBytes, bytes)
+        val bytes = source.generate(target, bridgeName) ?: return null
+        devDumpIfEnabled(bridgeName, source.bytes, bytes)
         BridgeClassLoader.INSTANCE.defineBodies(bridgeName, bytes, targetLoader)
-        onBridgeDefine()
+        source.onBridgeUse()
         Forensics.debug("Bodies class defined: $bridgeName")
         return bridgeName
     }

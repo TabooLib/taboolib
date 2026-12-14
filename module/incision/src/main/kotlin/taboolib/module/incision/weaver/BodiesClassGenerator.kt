@@ -91,9 +91,22 @@ object BodiesClassGenerator {
      * @return 摘要；方法不存在时返回 null
      */
     @JvmStatic
-    fun contentDigest(originalBytes: ByteArray, ownerInternalName: String, name: String, descriptor: String): String? {
-        val node = ClassNode()
-        ClassReader(originalBytes).accept(node, ClassReader.SKIP_FRAMES)
+    fun contentDigest(originalBytes: ByteArray, ownerInternalName: String, name: String, descriptor: String): String? =
+        parseForDigest(originalBytes).let { contentDigest(it, ownerInternalName, name, descriptor) }
+
+    /** 解析一次供多个方法计算摘要；不展开栈帧，摘要只依赖指令与结构。 */
+    @JvmStatic
+    fun parseForDigest(originalBytes: ByteArray): ClassNode =
+        ClassNode().also { ClassReader(originalBytes).accept(it, ClassReader.SKIP_FRAMES) }
+
+    /** 解析一次供多个方法生成 body；生成过程只读取该节点，可安全复用。 */
+    @JvmStatic
+    fun parseForGenerate(originalBytes: ByteArray): ClassNode =
+        ClassNode().also { ClassReader(originalBytes).accept(it, ClassReader.EXPAND_FRAMES) }
+
+    /** 在已解析节点（[parseForDigest]）上计算单个方法的内容摘要。 */
+    @JvmStatic
+    fun contentDigest(node: ClassNode, ownerInternalName: String, name: String, descriptor: String): String? {
         val method = node.methods.firstOrNull { it.name == name && it.desc == descriptor } ?: return null
         val probe = ClassNode().also {
             it.version = node.version
@@ -133,11 +146,20 @@ object BodiesClassGenerator {
         bodiesInternalName: String = ownerInternalName + BODIES_SUFFIX,
     ): ByteArray? {
         if (targetMethods.isEmpty()) return null
+        return generate(parseForGenerate(originalBytes), ownerInternalName, targetMethods, bodiesInternalName)
+    }
 
-        // 读入原类
-        val reader = ClassReader(originalBytes)
-        val originalNode = ClassNode()
-        reader.accept(originalNode, ClassReader.EXPAND_FRAMES)
+    /**
+     * 在已解析节点（[parseForGenerate]）上生成 side-car bodies 类。
+     * 只读取 [originalNode]，同一节点可用于多次生成。
+     */
+    fun generate(
+        originalNode: ClassNode,
+        ownerInternalName: String,
+        targetMethods: Set<Pair<String, String>>,
+        bodiesInternalName: String = ownerInternalName + BODIES_SUFFIX,
+    ): ByteArray? {
+        if (targetMethods.isEmpty()) return null
 
         // 构造 bodies 类
         val bodiesNode = ClassNode()
