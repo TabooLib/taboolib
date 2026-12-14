@@ -28,6 +28,13 @@ object BodiesBindings {
     private val byLoader = java.util.WeakHashMap<ClassLoader, HashMap<String, Map<String, String>>>()
     private val nullLoader = HashMap<String, Map<String, String>>()
 
+    /**
+     * owner → 最近一次绑定所在的 defining loader（弱引用）。
+     * 静态目标 dispatch 时没有 self，无法从实例反推 owner 的 loader，只能依据最近一次织入的位置；
+     * 热重载后新 loader 的织入会覆盖旧值，旧 loader 卸载时随 [removeLoader] 清除。
+     */
+    private val latestLoader = HashMap<String, java.lang.ref.WeakReference<ClassLoader>>()
+
     private fun ownersOf(loader: ClassLoader?): HashMap<String, Map<String, String>> {
         return if (loader == null) nullLoader else byLoader.getOrPut(loader) { HashMap() }
     }
@@ -42,6 +49,10 @@ object BodiesBindings {
         synchronized(lock) {
             val owners = ownersOf(loader)
             previous = if (bindings.isEmpty()) owners.remove(owner) else owners.put(owner, HashMap(bindings))
+            if (loader != null) {
+                if (bindings.isNotEmpty()) latestLoader[owner] = java.lang.ref.WeakReference(loader)
+                else if (latestLoader[owner]?.get() === loader) latestLoader.remove(owner)
+            }
             if (previous != bindings) version++
         }
         val affected = HashSet<String>()
@@ -59,6 +70,7 @@ object BodiesBindings {
         val removed = ArrayList<Map<String, String>>()
         synchronized(lock) {
             nullLoader.remove(owner)?.let(removed::add)
+            latestLoader.remove(owner)
             byLoader.values.forEach { owners -> owners.remove(owner)?.let(removed::add) }
             if (removed.isNotEmpty()) version++
         }
@@ -84,8 +96,16 @@ object BodiesBindings {
         }
     }
 
+    /** 静态目标无 self 时使用：owner 最近一次绑定所在的 loader；无记录或已被回收时返回 null。 */
+    fun latestLoaderOf(owner: String): ClassLoader? {
+        synchronized(lock) {
+            return latestLoader[owner]?.get()
+        }
+    }
+
     fun removeLoader(loader: ClassLoader) {
         synchronized(lock) {
+            latestLoader.values.removeIf { it.get().let { l -> l == null || l === loader } }
             if (byLoader.remove(loader) != null) version++
         }
     }
@@ -94,6 +114,7 @@ object BodiesBindings {
         synchronized(lock) {
             byLoader.clear()
             nullLoader.clear()
+            latestLoader.clear()
             version++
         }
     }

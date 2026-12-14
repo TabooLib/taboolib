@@ -29,15 +29,17 @@ object GateBootstrapper {
         bound = null
         // 槽位是 JVM 共享对象。任一插件单独 disable 都不能清掉其他 lease 正在使用的 gate；
         // canonical Bridge 在最后一个 dispatcher 注销时同步断开 systemHost，二者必须一起归零。
+        // 最后一个 lease 归零时清除本插件接入的那个实例（无论是否由本插件发布），
+        // 否则后接入的插件最后卸载时，槽位会残留已卸载发布者的 gate 与其 ClassLoader。
         if (CanonicalBridge.localLeaseCount() == 0) {
-            publishedGate?.let { SharedGateSlot.clear(gate.apiVersion(), it) }
+            joinedGate?.let { SharedGateSlot.clear(gate.apiVersion(), it) }
         }
-        publishedGate = null
+        joinedGate = null
     }
 
-    /** 本插件发布到共享槽位的原始实例（未经 Proxy 包装），用于按身份清除。 */
+    /** 本插件接入的共享槽位原始实例（未经 Proxy 包装），用于按身份清除。 */
     @Volatile
-    private var publishedGate: Any? = null
+    private var joinedGate: Any? = null
 
     /**
      * 接入或创建 Gate。通过 6.5 共享根 [SharedGateSlot] 发布，不依赖 Instrumentation；
@@ -54,7 +56,7 @@ object GateBootstrapper {
                 Forensics.warn("Gate 共享槽位不可用，退回进程内单例：${t.javaClass.name}: ${t.message}")
                 created
             }
-            if (winner === created) publishedGate = created
+            joinedGate = winner
             val gate = wrapAsApi(winner, apiVersion)
             bound = gate
             return gate

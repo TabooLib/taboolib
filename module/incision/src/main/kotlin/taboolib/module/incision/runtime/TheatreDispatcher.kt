@@ -123,8 +123,10 @@ object TheatreDispatcher {
      * 伴生类绑定记录在 owner 的 defining loader 下，必须沿类层次找到 owner 本身。
      */
     private fun ownerLoaderOf(self: Any?, baseSig: String): ClassLoader? {
-        val cls = self?.javaClass ?: return null
         val dot = baseSig.indexOf('.')
+        // 静态目标没有 self：退回 owner 最近一次织入时绑定的 loader。
+        val cls = self?.javaClass
+            ?: return if (dot > 0) BodiesBindings.latestLoaderOf(baseSig.substring(0, dot)) else null
         if (dot > 0) {
             val ownerBinary = baseSig.substring(0, dot).replace('/', '.')
             var c: Class<*>? = cls

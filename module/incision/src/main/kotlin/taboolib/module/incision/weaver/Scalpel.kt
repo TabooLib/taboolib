@@ -18,6 +18,7 @@ import taboolib.module.incision.remap.NameResolver
 import taboolib.module.incision.remap.RemapRouter
 import taboolib.module.incision.runtime.AdviceKind
 import taboolib.module.incision.runtime.BodiesBindings
+import taboolib.module.incision.runtime.CanonicalBridge
 import taboolib.module.incision.runtime.TheatreDispatcher
 import taboolib.module.incision.weaver.site.SiteSpec
 import java.io.File
@@ -316,11 +317,15 @@ class Scalpel(
             delegatesRegistered = true
         }
 
+        private val privateInvokeSupported by lazy { CanonicalBridge.supportsAccessInvoke() }
+
         fun generate(target: MethodCoordinate, className: String): ByteArray? =
-            BodiesClassGenerator.generate(generateNode, owner, setOf(target.name to target.descriptor), className.replace('.', '/'))
+            BodiesClassGenerator.generate(
+                generateNode, owner, setOf(target.name to target.descriptor), className.replace('.', '/'), privateInvokeSupported
+            )
     }
 
-    /** 准备单个方法的伴生类；返回其类名，方法不可生成 body（构造器、static 等）时返回 null。 */
+    /** 准备单个方法的伴生类；返回其类名，方法不可生成 body（构造器、含 super 调用等）时返回 null。 */
     private fun prepareBody(source: BodySource, target: MethodCoordinate): String? {
         val owner = source.owner
         val targetLoader = source.loader

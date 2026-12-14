@@ -78,8 +78,11 @@ object BodiesClassGenerator {
         return sb.toString()
     }
 
-    /** 生成规则版本；改变 body 生成逻辑时递增，使内容寻址的旧伴生类不被误复用。 */
-    private const val FORMAT_VERSION = 1
+    /**
+     * 生成规则版本；改变 body 生成逻辑时递增，使内容寻址的旧伴生类不被误复用。
+     * 2：支持 static 目标与本类 private 方法调用（经 canonical Bridge 反射转发）。
+     */
+    private const val FORMAT_VERSION = 2
 
     /**
      * 计算单个方法 body 的内容摘要（十六进制，32 位）。
@@ -137,6 +140,8 @@ object BodiesClassGenerator {
      * @param ownerInternalName 目标类 JVM 内部名，如 "com/example/Foo"
      * @param bodiesInternalName 伴生类内部名，默认 `owner$$IncisionBodies`
      * @param targetMethods 需要生成 body 的方法集合，元素为 (name, descriptor)
+     * @param privateInvokeSupported canonical Bridge 是否提供 [ACCESS_INVOKE]；旧版本 Bridge 先注入时为 false，
+     *        含本类 private 方法调用的 body 跳过生成，避免运行期 NoSuchMethodError
      * @return bodies 类字节码；若无任何方法可生成则返回 null
      */
     fun generate(
@@ -144,9 +149,10 @@ object BodiesClassGenerator {
         ownerInternalName: String,
         targetMethods: Set<Pair<String, String>>,
         bodiesInternalName: String = ownerInternalName + BODIES_SUFFIX,
+        privateInvokeSupported: Boolean = true,
     ): ByteArray? {
         if (targetMethods.isEmpty()) return null
-        return generate(parseForGenerate(originalBytes), ownerInternalName, targetMethods, bodiesInternalName)
+        return generate(parseForGenerate(originalBytes), ownerInternalName, targetMethods, bodiesInternalName, privateInvokeSupported)
     }
 
     /**
@@ -158,6 +164,7 @@ object BodiesClassGenerator {
         ownerInternalName: String,
         targetMethods: Set<Pair<String, String>>,
         bodiesInternalName: String = ownerInternalName + BODIES_SUFFIX,
+        privateInvokeSupported: Boolean = true,
     ): ByteArray? {
         if (targetMethods.isEmpty()) return null
 
@@ -173,6 +180,13 @@ object BodiesClassGenerator {
             ?.filter { it.access and ACC_PRIVATE != 0 }
             ?.associate { it.name to it.desc }
             ?: emptyMap()
+        // 本类 private 方法：side-car 不是宿主 nestmate，任何 opcode 直接调用都会 IllegalAccessError / VerifyError，
+        // 改写为 canonical Bridge 反射调用。
+        val privateMethods = originalNode.methods
+            .filter { it.access and ACC_PRIVATE != 0 && it.name != "<init>" && it.name != "<clinit>" }
+            .map { it.name + it.desc }
+            .toSet()
+        val access = OwnerAccess(ownerInternalName, privateFields, privateMethods, privateInvokeSupported)
 
         var generated = 0
         for (method in originalNode.methods) {
@@ -181,7 +195,7 @@ object BodiesClassGenerator {
             if (method.access and ACC_ABSTRACT != 0) continue
             if (method.access and ACC_NATIVE != 0) continue
 
-            val bodyMethod = generateBodyMethod(method, ownerInternalName, privateFields)
+            val bodyMethod = generateBodyMethod(method, access)
             if (bodyMethod != null) {
                 bodiesNode.methods.add(bodyMethod)
                 generated++
@@ -202,8 +216,21 @@ object BodiesClassGenerator {
 
     // ─────────────────────────────────────────────────────────────────
 
-    private fun generateBodyMethod(original: MethodNode, ownerInternal: String, privateFields: Map<String, String>): MethodNode? {
-        if (original.access and ACC_STATIC != 0) return null
+    /** 生成 body 时需要改写的宿主私有成员。 */
+    private class OwnerAccess(
+        val ownerInternal: String,
+        val privateFields: Map<String, String>,
+        /** `name + desc` */
+        val privateMethods: Set<String>,
+        val privateInvokeSupported: Boolean,
+    ) {
+        fun isPrivateMethodCall(insn: MethodInsnNode): Boolean =
+            insn.owner == ownerInternal && (insn.name + insn.desc) in privateMethods
+    }
+
+    private fun generateBodyMethod(original: MethodNode, access: OwnerAccess): MethodNode? {
+        val ownerInternal = access.ownerInternal
+        val isStatic = original.access and ACC_STATIC != 0
 
         // 跳过构造函数 / 静态初始化块：
         // 1. JVM 方法名规范禁止普通方法名包含 '<' '>'，"<init>$body" / "<clinit>$body" 属非法方法名，
@@ -229,25 +256,26 @@ object BodiesClassGenerator {
             original.exceptions?.toTypedArray()
         )
 
-        // 预检：side-car 不是目标类的子类，任何非构造 INVOKESPECIAL（private/super/default）
-        // 都可能违反 verifier 的“current class assignable”约束，必须拒绝生成而不是留到调用时报 VerifyError。
-        if (hasUnsupportedInvokeSpecial(original)) {
-            Forensics.debug(
-                "BodiesClassGenerator: 跳过 ${ownerInternal}.${original.name}${original.desc} " +
-                    "(包含 INVOKESPECIAL 到自身方法，static 上下文不合法)"
-            )
+        // 预检：side-car 不是目标类的子类。本类 private 方法调用可改写为 Bridge 反射；其余非构造 INVOKESPECIAL
+        // （super.xxx() / 接口 default 的 super 调用）无法用反射还原非虚分派语义，必须拒绝生成而不是留到调用时报 VerifyError。
+        unsupportedInvokeReason(original, access)?.let { reason ->
+            Forensics.debug("BodiesClassGenerator: 跳过 ${ownerInternal}.${original.name}${original.desc} ($reason)")
             return null
         }
 
         val insns = body.instructions
 
         // Prologue: (Object self, Object[] args) → _self + 拆箱后的参数
-        // slot 0 = self, slot 1 = args, slot 2 = _self(owner), slot 3.. = unboxed args
-        insns.add(VarInsnNode(ALOAD, 0))
-        insns.add(TypeInsnNode(CHECKCAST, ownerInternal))
-        insns.add(VarInsnNode(ASTORE, 2))
-
-        var nextSlot = 3
+        // 实例方法：slot 0 = self, slot 1 = args, slot 2 = _self(owner), slot 3.. = unboxed args
+        // 静态方法：slot 0 = self(恒为 null), slot 1 = args, slot 2.. = unboxed args
+        // 两种情况下原方法 local n 都映射到 n + 2。
+        var nextSlot = 2
+        if (!isStatic) {
+            insns.add(VarInsnNode(ALOAD, 0))
+            insns.add(TypeInsnNode(CHECKCAST, ownerInternal))
+            insns.add(VarInsnNode(ASTORE, 2))
+            nextSlot = 3
+        }
         for ((i, argType) in argTypes.withIndex()) {
             insns.add(VarInsnNode(ALOAD, 1))
             insns.add(pushInt(i))
@@ -263,7 +291,9 @@ object BodiesClassGenerator {
             if (insn is LabelNode) labelMap[insn] = LabelNode()
         }
 
-        cloneInstructionsInto(insns, original, returnType, labelMap, ownerInternal, privateFields)
+        // private 方法改写需要暂存实参的临时 slot：位于所有映射后的原 local 之后。
+        val scratchBase = original.maxLocals + 2
+        cloneInstructionsInto(insns, original, returnType, labelMap, access, scratchBase)
 
         // try-catch 表映射
         for (tcb in original.tryCatchBlocks) {
@@ -280,11 +310,16 @@ object BodiesClassGenerator {
         return body
     }
 
-    private fun hasUnsupportedInvokeSpecial(original: MethodNode): Boolean {
+    private fun unsupportedInvokeReason(original: MethodNode, access: OwnerAccess): String? {
         for (insn in original.instructions) {
-            if (insn is MethodInsnNode && insn.opcode == INVOKESPECIAL && insn.name != "<init>") return true
+            if (insn !is MethodInsnNode) continue
+            if (access.isPrivateMethodCall(insn)) {
+                if (!access.privateInvokeSupported) return "调用本类 private 方法，但当前 canonical Bridge 不支持 $ACCESS_INVOKE"
+                continue
+            }
+            if (insn.opcode == INVOKESPECIAL && insn.name != "<init>") return "包含 super/default 的 INVOKESPECIAL，side-car 无法还原非虚分派"
         }
-        return false
+        return null
     }
 
     /**
@@ -293,6 +328,11 @@ object BodiesClassGenerator {
      * native image 在 JVM 中只能由一个 loader 绑定，后续插件会得到 UnsatisfiedLinkError。
      */
     private const val ACCESS_BRIDGE = "io/izzel/incision/bridge/IncisionBridge"
+
+    /** canonical Bridge 上转发本类 private 方法调用的入口名。 */
+    const val ACCESS_INVOKE = "accessInvoke"
+    private const val ACCESS_INVOKE_DESC =
+        "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"
 
     /**
      * 克隆原方法指令流到 [out]，做 slot 偏移、return 替换、private 字段访问替换。
@@ -303,17 +343,25 @@ object BodiesClassGenerator {
      * - RETURN（void）：ACONST_NULL + ARETURN
      * - ARETURN：保持
      * - GETFIELD/PUTFIELD 访问 private 字段：替换为 canonical Bridge 的反射访问入口
+     * - 调用本类 private 方法：替换为 canonical Bridge 的 [ACCESS_INVOKE]
      */
     private fun cloneInstructionsInto(
         out: InsnList,
         original: MethodNode,
         returnType: Type,
         labelMap: HashMap<LabelNode, LabelNode>,
-        ownerInternal: String,
-        privateFields: Map<String, String>,
+        access: OwnerAccess,
+        scratchBase: Int,
     ) {
+        val ownerInternal = access.ownerInternal
+        val privateFields = access.privateFields
         for (insn in original.instructions) {
             val cloned: AbstractInsnNode = insn.clone(labelMap)
+
+            if (cloned is MethodInsnNode && access.isPrivateMethodCall(cloned)) {
+                emitPrivateInvoke(out, cloned, ownerInternal, scratchBase)
+                continue
+            }
 
             when (cloned) {
                 is VarInsnNode -> cloned.`var` += 2
@@ -414,6 +462,40 @@ object BodiesClassGenerator {
 
             out.add(cloned)
         }
+    }
+
+    /**
+     * 把 `[receiver,] a1..an → ret` 改写为
+     * `IncisionBridge.accessInvoke(receiver|null, Owner.class, name, desc, new Object[]{a1..an})` 并按返回类型拆箱。
+     * 实参先逆序存入临时 slot 再装箱入数组；Bridge 透传原方法抛出的异常，保持异常语义不变。
+     */
+    private fun emitPrivateInvoke(out: InsnList, call: MethodInsnNode, ownerInternal: String, scratchBase: Int) {
+        val argTypes = Type.getArgumentTypes(call.desc)
+        val slots = IntArray(argTypes.size)
+        var next = scratchBase
+        for (i in argTypes.indices) {
+            slots[i] = next
+            next += argTypes[i].size
+        }
+        for (i in argTypes.indices.reversed()) {
+            out.add(VarInsnNode(argTypes[i].getOpcode(ISTORE), slots[i]))
+        }
+        if (call.opcode == INVOKESTATIC) out.add(InsnNode(ACONST_NULL))
+        out.add(LdcInsnNode(Type.getObjectType(ownerInternal)))
+        out.add(LdcInsnNode(call.name))
+        out.add(LdcInsnNode(call.desc))
+        out.add(pushInt(argTypes.size))
+        out.add(TypeInsnNode(ANEWARRAY, "java/lang/Object"))
+        for (i in argTypes.indices) {
+            out.add(InsnNode(DUP))
+            out.add(pushInt(i))
+            out.add(VarInsnNode(argTypes[i].getOpcode(ILOAD), slots[i]))
+            emitBox(out, argTypes[i])
+            out.add(InsnNode(AASTORE))
+        }
+        out.add(MethodInsnNode(INVOKESTATIC, ACCESS_BRIDGE, ACCESS_INVOKE, ACCESS_INVOKE_DESC, false))
+        val ret = Type.getReturnType(call.desc)
+        if (ret.sort == Type.VOID) out.add(InsnNode(POP)) else emitUnbox(out, ret)
     }
 
     // ─────────────────────────────────────────────────────────────────

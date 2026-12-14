@@ -79,6 +79,10 @@ public class LoaderTest {
         assertTrue(java.util.Arrays.stream(ModuleLoader.BOOTSTRAP_DEPS).anyMatch(a -> "analyser".equals(a[1])));
         assertTrue(java.util.Arrays.stream(ModuleLoader.BOOTSTRAP_DEPS).anyMatch(a -> "asm".equals(a[1])));
         assertTrue(java.util.Arrays.stream(ModuleLoader.BOOTSTRAP_DEPS).anyMatch(a -> "asm-commons".equals(a[1])));
+        // asm-commons 依赖 tree API，incision 织入直接使用 ClassNode；缺少 asm-tree 会在运行期 NoClassDefFoundError。
+        for (String artifact : new String[]{"asm-tree", "asm-analysis", "asm-util"}) {
+            assertTrue(java.util.Arrays.stream(ModuleLoader.BOOTSTRAP_DEPS).anyMatch(a -> artifact.equals(a[1])), artifact);
+        }
 
         assertEquals("taboolib/deps/kotlin/", ModuleLoader.DEPS_RELOCATION_MAP.get("kotlin/"));
         assertEquals("taboolib/deps/kotlinx/coroutines/", ModuleLoader.DEPS_RELOCATION_MAP.get("kotlinx/coroutines/"));

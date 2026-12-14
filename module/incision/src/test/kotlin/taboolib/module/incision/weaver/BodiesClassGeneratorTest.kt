@@ -10,6 +10,7 @@ import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Type
 import org.objectweb.asm.Opcodes.ACC_PRIVATE
 import org.objectweb.asm.Opcodes.ACC_PUBLIC
 import org.objectweb.asm.Opcodes.ACC_STATIC
@@ -206,13 +207,103 @@ class BodiesClassGeneratorTest {
     // ===== 行为基线：静态方法目标被忽略、空目标返回 null =====
 
     @Test
-    @DisplayName("静态方法作为目标被忽略（static 方法无 self，不生成 body）")
-    fun staticMethodTargetIsIgnored() {
-        val bytes = generate(
-            buildSampleTargetBytes(),
-            targetMethods = setOf("staticHelper" to "()I")
+    @DisplayName("静态方法生成 body：无 self、参数从 slot 2 起映射，可实际执行")
+    fun staticMethodTargetGeneratesExecutableBody() {
+        val targetBytes = buildSampleTargetBytes()
+        val bytes = generate(targetBytes, targetMethods = setOf("staticHelper" to "()I"))
+        assertNotNull(bytes, "静态方法应生成 body，proceed() 才能调用原逻辑")
+        val loader = ByteClassLoader()
+        loader.define(ownerInternal.replace('/', '.'), targetBytes)
+        val bodyClass = loader.define(readNode(bytes!!).name.replace('/', '.'), bytes)
+        val body = bodyClass.getMethod(BodiesClassGenerator.bodyMethodName("staticHelper", "()I"), Any::class.java, Array<Any>::class.java)
+        assertEquals(0, body.invoke(null, null, emptyArray<Any?>()))
+    }
+
+    // ===== 宿主 private 方法调用 / super 调用 =====
+
+    class PrivateCallFixture(private var base: Int) {
+        var calls = 0
+        private fun bump(step: Int): Int { calls += step; return calls }
+        private fun label(prefix: String, n: Long, flag: Boolean): String = "$prefix:$n:$flag:$base"
+        private fun fail(): Nothing = throw java.io.IOException("checked-$base")
+        fun measure(s: String): Int { bump(2); return base + s.length }
+        fun describe(n: Long): String = label("d", n * 2, n > 0)
+        fun explode(): Int { if (base > 0) fail(); return 0 }
+        companion object {
+            @JvmStatic private fun twice(x: Int) = x * 2
+            @JvmStatic fun staticCalc(x: Int, y: Long): Long = twice(x) + y
+        }
+    }
+
+    private fun fixtureBytes(cls: Class<*>): ByteArray =
+        cls.getResourceAsStream("/" + cls.name.replace('.', '/') + ".class")!!.use { it.readBytes() }
+
+    private fun bodyOf(cls: Class<*>, name: String, desc: String): java.lang.reflect.Method {
+        val owner = cls.name.replace('.', '/')
+        val bytes = BodiesClassGenerator.generate(fixtureBytes(cls), owner, setOf(name to desc), owner + "\$\$IncisionBodies\$" + name)
+        assertNotNull(bytes, "$name$desc 应生成 body")
+        // 伴生类定义在宿主所在 loader 的子 loader 中，可解析宿主类型但不是 nestmate，与运行期一致。
+        val bodyClass = ByteClassLoader().define(readNode(bytes!!).name.replace('/', '.'), bytes)
+        return bodyClass.getMethod(BodiesClassGenerator.bodyMethodName(name, desc), Any::class.java, Array<Any>::class.java)
+    }
+
+    @Test
+    @DisplayName("调用宿主 private 方法的 body 经 Bridge 反射转发，可实际执行且副作用正确")
+    fun privateMethodCallIsForwardedThroughBridge() {
+        val fx = PrivateCallFixture(100)
+        val measure = bodyOf(PrivateCallFixture::class.java, "measure", "(Ljava/lang/String;)I")
+        assertEquals(103, measure.invoke(null, fx, arrayOf<Any?>("abc")))
+        assertEquals(2, fx.calls, "private bump(int) 的副作用必须生效")
+
+        val describe = bodyOf(PrivateCallFixture::class.java, "describe", "(J)Ljava/lang/String;")
+        assertEquals("d:10:true:100", describe.invoke(null, fx, arrayOf<Any?>(5L)), "long/boolean/引用混合参数")
+
+        val bytes = BodiesClassGenerator.generate(
+            fixtureBytes(PrivateCallFixture::class.java), Type.getInternalName(PrivateCallFixture::class.java),
+            setOf("measure" to "(Ljava/lang/String;)I"),
+        )!!
+        val calls = readNode(bytes).methods.flatMap { it.instructions.toArray().toList() }.filterIsInstance<MethodInsnNode>()
+        assertTrue(calls.any { it.owner == "io/izzel/incision/bridge/IncisionBridge" && it.name == BodiesClassGenerator.ACCESS_INVOKE })
+        assertFalse(calls.any { it.opcode == INVOKESPECIAL && it.name == "bump" }, "不得保留对 private 方法的直接 INVOKESPECIAL")
+    }
+
+    @Test
+    @DisplayName("private 方法抛出的受检异常原样透传，不被包装")
+    fun privateMethodExceptionIsPropagatedUnwrapped() {
+        val explode = bodyOf(PrivateCallFixture::class.java, "explode", "()I")
+        val thrown = runCatching { explode.invoke(null, PrivateCallFixture(7), emptyArray<Any?>()) }.exceptionOrNull()
+        val cause = (thrown as? java.lang.reflect.InvocationTargetException)?.targetException
+        assertTrue(cause is java.io.IOException, "应透传原始 IOException，实际: $cause")
+        assertEquals("checked-7", cause!!.message)
+    }
+
+    @Test
+    @DisplayName("静态方法调用 private static 方法可执行")
+    fun staticBodyCallingPrivateStatic() {
+        val body = bodyOf(PrivateCallFixture::class.java, "staticCalc", "(IJ)J")
+        assertEquals(2L * 4 + 5, body.invoke(null, null, arrayOf<Any?>(4, 5L)))
+    }
+
+    @Test
+    @DisplayName("旧版 Bridge 不支持 accessInvoke 时，含 private 调用的 body 跳过生成")
+    fun privateCallSkippedWhenBridgeLacksAccessInvoke() {
+        val bytes = BodiesClassGenerator.generate(
+            fixtureBytes(PrivateCallFixture::class.java), Type.getInternalName(PrivateCallFixture::class.java),
+            setOf("measure" to "(Ljava/lang/String;)I"), privateInvokeSupported = false,
         )
-        assertNull(bytes, "静态方法不应生成 body")
+        assertNull(bytes)
+    }
+
+    open class SuperBase { open fun value(): Int = 1 }
+    class SuperChild : SuperBase() { override fun value(): Int = super.value() + 1 }
+
+    @Test
+    @DisplayName("super 调用无法在 side-car 中还原，仍跳过生成")
+    fun superCallStillSkipped() {
+        val bytes = BodiesClassGenerator.generate(
+            fixtureBytes(SuperChild::class.java), Type.getInternalName(SuperChild::class.java), setOf("value" to "()I"),
+        )
+        assertNull(bytes)
     }
 
     @Test
