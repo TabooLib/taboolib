@@ -2,8 +2,6 @@ package taboolib.module.incision.dsl
 
 import taboolib.module.incision.api.Suture
 import taboolib.module.incision.api.Theatre
-import taboolib.module.incision.runtime.SurgeryRegistry
-import taboolib.module.incision.runtime.TheatreDispatcher
 
 /**
  * `scalpel.scoped { }` 返回的作用域句柄。调用 [run] 进入作用域，块结束自动 heal。
@@ -57,10 +55,8 @@ class ThreadLocalSuture internal constructor(
         val holder = try { cls?.getDeclaredField("INSTANCE")?.apply { isAccessible = true }?.get(null) } catch (_: Throwable) { null }
             ?: error("threadLocal 调用点不是 object")
         val (targets, entries) = builder.materialize(id, holder)
-        for (e in entries) TheatreDispatcher.register(e)
-        Scalpel.installWeaver(entries)
         suture = SutureImpl(id, targets, holder::class, entries)
-        SurgeryRegistry.register(id, suture)
+        Scalpel.arm(suture, entries)
     }
 
     /** 当前线程是否处于激活状态。 */

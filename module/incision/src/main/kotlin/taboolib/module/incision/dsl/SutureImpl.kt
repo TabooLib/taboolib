@@ -33,9 +33,9 @@ internal class SutureImpl(
         // 先重算字节码再移除 handler；若物理回滚失败，保留当前 suture，避免留下必然 dispatch 失败的半卸载状态。
         if (!Scalpel.removeWeaver(entries)) return false
         for (e in entries) {
-            TheatreDispatcher.unregister(e.target, e.id)
+            TheatreDispatcher.unregister(e)
         }
-        SurgeryRegistry.unregister(id)
+        SurgeryRegistry.unregister(id, this)
         state = Suture.State.HEALED
         return true
     }

@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - 一个方法 `test(Lcom/.../EvalContext;)Z`，方法体里所有中间表达式以 `Object` 形式驻留栈顶；
  *   最终 `INVOKESTATIC PredOps.truthy(Object)Z` 转为 boolean 返回。
  * - 类型算子、比较、成员访问、下标全部下发到 [PredOps]，保持字节码体积小、栈类型简单。
- * - 类型字面量（`is/ic/ip/it/as` 后的 `T`）走 `PredOps.resolveType(name, cl)`，cl 取自当前线程 contextClassLoader；
+ * - 类型字面量（`is/ic/ip/it/as` 后的 `T`）优先经生成谓词的加载器解析，再由 PredOps 回退到线程上下文；
  *   若无法解析视为永假分支（asCast 返回 null，类型检查返回 false）。
  *
  * 上下文（[AdviceCtx]）来自调用方，用于：
@@ -416,9 +416,10 @@ object PredCompiler {
 
         private fun emitResolveType(typeName: String) {
             mv.visitLdcInsn(typeName)
-            // 把当前线程 contextClassLoader 传入
-            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", false)
-            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Thread", "getContextClassLoader", "()Ljava/lang/ClassLoader;", false)
+            // 生成类的 parent 是注册插件。服务端线程的 TCCL 可能看不到插件类或解析出另一个同名类。
+            mv.visitVarInsn(Opcodes.ALOAD, 0)
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Object", "getClass", "()Ljava/lang/Class;", false)
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Class", "getClassLoader", "()Ljava/lang/ClassLoader;", false)
             invokeOps("resolveType", "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/Class;")
         }
 

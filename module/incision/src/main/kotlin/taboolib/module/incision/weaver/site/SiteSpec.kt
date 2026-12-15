@@ -67,7 +67,15 @@ data class SiteSpec(
     val adviceId: String = "",
     val hostMethodDescriptor: String = "",
     val hostIsStatic: Boolean = false,
-)
+) {
+    // 不扩展 data class 构造器、copy 或 componentN 的 JVM 描述符。
+    internal var selection: SiteSelection? = null
+        private set
+
+    internal fun select(value: SiteSelection?): SiteSpec = apply { selection = value }
+
+    internal fun inheritSelection(from: SiteSpec): SiteSpec = select(from.selection)
+}
 
 /**
  * Site 三段坐标共用的匹配入口。放在 IR 层可确保 streaming 与 recording 两条织入路径

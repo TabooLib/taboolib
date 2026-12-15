@@ -37,44 +37,80 @@ data class AdviceEntry(
     /** TRAIL 是否在异常出口 (ATHROW) 触发；默认 true。对非 TRAIL 无效。 */
     val onThrow: Boolean = true,
     @Volatile var enabled: Boolean = true,
-)
+) {
+    // 不加入 data class 主构造，保留旧插件的构造器、copy 和 componentN 描述符。
+    internal var ordering: AdviceOrdering.Constraints? = null
+    internal var sharesInvocation: Boolean = false
+    internal fun sameOwner(other: AdviceEntry): Boolean = id == other.id && pluginName == other.pluginName &&
+        (classLoader === other.classLoader || classLoader?.get()?.let { it === other.classLoader?.get() } == true)
+}
 
 /**
  * 单个目标方法的 advice 链 — 按优先级降序，同优先级按注册顺序。
  */
 class AdviceChain(val target: MethodCoordinate) {
 
-    @Volatile
-    private var entries: List<AdviceEntry> = emptyList()
+    private class Snapshot(entries: List<AdviceEntry>) {
+        val all = java.util.Collections.unmodifiableList(AdviceOrdering.sort(entries))
+        val byId = all.groupBy { it.id }
+        val lead = all.filter { it.kind == AdviceKind.LEAD }
+        val trail = all.filter { it.kind == AdviceKind.TRAIL }
+        val throwing = trail.filter { it.onThrow }
+        val bypass = all.filter { it.kind == AdviceKind.BYPASS }
+        val splice = all.filter { it.kind == AdviceKind.SPLICE || it.kind == AdviceKind.EXCISE ||
+            (it.kind == AdviceKind.BYPASS && it.siteSpec == null) }
+    }
+
+    @Volatile private var snapshot = Snapshot(emptyList())
+        set(value) {
+            field = value
+            CanonicalBridge.invalidatePlans()
+        }
+
+    internal fun select(id: String?, phase: String?, bypass: Boolean = false, includeDisabled: Boolean = false): List<AdviceEntry> {
+        val view = snapshot
+        val chosen = when {
+            id != null -> view.byId[id].orEmpty()
+            phase == "LEAD" -> view.lead
+            phase == "TRAIL" -> view.trail
+            phase == "TRAIL_THROW" -> view.throwing
+            phase == "SPLICE" -> view.splice
+            bypass -> view.bypass
+            else -> view.all
+        }
+        return if (includeDisabled || chosen.all { it.enabled }) chosen else chosen.filter { it.enabled }
+    }
 
     @Synchronized
     fun add(entry: AdviceEntry) {
         // 聚合计划重装会再次同步逻辑/运行时别名；同一 id 必须替换而不是重复执行。
-        val current = entries
+        val current = snapshot.all
+        if (current.any { it === entry }) return
         val updated = ArrayList<AdviceEntry>(current.size + 1)
         for (e in current) {
-            if (e.id != entry.id) updated.add(e)
+            if (!e.sameOwner(entry)) updated.add(e)
         }
         updated.add(entry)
-        updated.sortByDescending { it.priority }
-        entries = java.util.Collections.unmodifiableList(updated)
+        snapshot = Snapshot(updated)
     }
 
     @Synchronized
-    fun remove(id: String): Boolean {
-        val current = entries
-        if (current.none { it.id == id }) return false
-        val updated = ArrayList<AdviceEntry>(current.size)
-        for (e in current) {
-            if (e.id != id) updated.add(e)
-        }
-        entries = if (updated.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(updated)
+    fun remove(id: String): Boolean = removeMatching { it.id == id }
+
+    @Synchronized
+    internal fun removeExact(entry: AdviceEntry): Boolean = removeMatching { it === entry }
+
+    private inline fun removeMatching(matches: (AdviceEntry) -> Boolean): Boolean {
+        val current = snapshot.all
+        val updated = current.filterNot(matches)
+        if (updated.size == current.size) return false
+        snapshot = Snapshot(updated)
         return true
     }
 
     @Synchronized
     fun removeByClassLoader(cl: ClassLoader): Int {
-        val current = entries
+        val current = snapshot.all
         var n = 0
         val kept = ArrayList<AdviceEntry>(current.size)
         for (e in current) {
@@ -85,12 +121,12 @@ class AdviceChain(val target: MethodCoordinate) {
             }
         }
         if (n > 0) {
-            entries = if (kept.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(kept)
+            snapshot = Snapshot(kept)
         }
         return n
     }
 
-    fun list(): List<AdviceEntry> = entries
+    fun list(): List<AdviceEntry> = snapshot.all
 
-    fun isEmpty(): Boolean = entries.isEmpty()
+    fun isEmpty(): Boolean = snapshot.all.isEmpty()
 }

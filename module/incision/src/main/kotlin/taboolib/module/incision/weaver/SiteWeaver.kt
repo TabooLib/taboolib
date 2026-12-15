@@ -23,6 +23,11 @@ import taboolib.module.incision.annotation.Trim
 import taboolib.module.incision.api.Anchor
 import taboolib.module.incision.api.Shift
 import taboolib.module.incision.runtime.AdviceKind
+import taboolib.module.incision.operation.OperationEmitter
+import taboolib.module.incision.weaver.site.LocalFrames
+import taboolib.module.incision.weaver.site.LocalSlot
+import taboolib.module.incision.weaver.site.literal
+import taboolib.module.incision.weaver.site.sliceRange
 import taboolib.module.incision.weaver.site.SiteSpec
 import taboolib.module.incision.weaver.site.matchesPattern
 import taboolib.module.incision.weaver.site.emitter.DispatcherEmitter
@@ -215,7 +220,7 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
     }
 
     private fun shouldStream(): Boolean =
-        PlannerDispatcher.canStream(sites, hasOpcodeSeq) && !hasNonZeroOffset && !hasHead
+        PlannerDispatcher.canStream(sites, hasOpcodeSeq) && !hasNonZeroOffset && !hasHead && sites.none { it.selection != null }
 
     private fun wrapMethodStreaming(api: Int, delegate: MethodVisitor, access: Int, descriptor: String): MethodVisitor =
         SiteVisitor(api, delegate, sites, access, descriptor)
@@ -480,7 +485,13 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
          * plan 落在邻居节点上，彼此不相冲。
          */
         private fun runTreePipeline() {
-            val plainSites = sites.filter { it.pattern !is SitePattern.OpcodeSeq }
+            val nodes = instructions.toArray()
+            val slices = sites.filter { it.selection?.bounds != null }.associateWith { it.sliceRange(nodes) }
+            // 让旧 matcher 对限定 Site 返回所有候选，在区间内重新应用原始 ordinal。
+            val originals = java.util.IdentityHashMap<SiteSpec, SiteSpec>()
+            val plainSites = sites.filter { it.pattern !is SitePattern.OpcodeSeq && it.selection?.constant == null }.map { site ->
+                if (site !in slices) site else site.copy(ordinal = -1).also { originals[it] = site }
+            }
             val opcodeSeqSites = sites.filter { it.pattern is SitePattern.OpcodeSeq }
             val invokeMatcher = InvokeMatcher(plainSites)
             val fieldGetMatcher = FieldMatcher(plainSites, Anchor.FIELD_GET)
@@ -495,14 +506,34 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
             val opcodeSeqMatcher = OpcodeSeqMatcher(opcodeSeqEntries)
             val planner = PlannerDispatcher()
 
-            data class NodePlan(val anchor: AbstractInsnNode, val plan: EmissionPlan)
+            data class NodePlan(val anchor: AbstractInsnNode, var plan: EmissionPlan)
             val plans = ArrayList<NodePlan>()
+            // insert(anchor, ...) 在同一条常量之后会倒序插入，因此倒序规划以维持执行顺序。
+            for (site in sites.asReversed()) {
+                val value = site.selection?.constant ?: continue
+                var ordinal = 0
+                for (index in slices[site] ?: nodes.indices) {
+                    if (nodes[index].literal() != value) continue
+                    if (site.ordinal < 0 || ordinal == site.ordinal) plans += NodePlan(nodes[index], planner.plan(MatchEvent(site)))
+                    ordinal++
+                }
+            }
 
-            val nodes = instructions.toArray()
-            for (anchor in nodes) {
+            val counters = HashMap<SiteSpec, Int>()
+            fun add(index: Int, event: MatchEvent) {
+                val site = originals[event.siteSpec]
+                if (site != null) {
+                    if (index !in slices.getValue(site)) return
+                    val ordinal = counters[site] ?: 0
+                    counters[site] = ordinal + 1
+                    if (site.ordinal >= 0 && site.ordinal != ordinal) return
+                }
+                plans += NodePlan(nodes[index], planner.plan(if (site == null) event else event.copy(siteSpec = site)))
+            }
+            for ((index, anchor) in nodes.withIndex()) {
                 when (anchor) {
                     is MethodInsnNode -> for (ev in invokeMatcher.match(anchor.owner, anchor.name, anchor.desc))
-                        plans += NodePlan(anchor, planner.plan(ev))
+                        add(index, ev)
                     is FieldInsnNode -> {
                         val m = when (anchor.opcode) {
                             Opcodes.GETFIELD, Opcodes.GETSTATIC -> fieldGetMatcher
@@ -510,12 +541,12 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
                             else -> null
                         }
                         if (m != null) for (ev in m.match(anchor.owner, anchor.name, anchor.desc))
-                            plans += NodePlan(anchor, planner.plan(ev))
+                            add(index, ev)
                     }
                     is TypeInsnNode -> if (anchor.opcode == Opcodes.NEW) for (ev in newMatcher.match(anchor.desc))
-                        plans += NodePlan(anchor, planner.plan(ev))
+                        add(index, ev)
                     is InsnNode -> for (ev in terminalMatcher.matchInsn(anchor.opcode))
-                        plans += NodePlan(anchor, planner.plan(ev))
+                        add(index, ev)
                     else -> Unit
                 }
             }
@@ -555,8 +586,38 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
             //   3) BYPASS → insertBefore(anchor) + remove(anchor) —— 兄弟节点不受影响，最终顺序：
             //      ..., before-graft, bypass-emission, anchor-after-graft/trim, ...
             // 同 anchor 内 BYPASS 仅取首个（applySites 流式路径已是该语义）。
+            for ((name, members) in sites.filter { it.selection?.group != null }.groupBy { it.selection!!.group!!.value }) {
+                val limits = members.first().selection!!.group!!
+                require(name.isNotBlank() && limits.min >= 0 && (limits.max == -1 || limits.max >= limits.min) &&
+                    members.all { it.selection!!.group == limits }) { "Invalid @MatchGroup $name" }
+                val count = members.sumOf { matchCounts[it] ?: 0 }
+                require(count >= limits.min && (limits.max == -1 || count <= limits.max)) {
+                    "@MatchGroup $name actual=$count expected=${limits.min}..${limits.max}"
+                }
+            }
+            val captures = plans.filter { !it.plan.site.selection?.locals.isNullOrEmpty() }
+            if (captures.isNotEmpty()) {
+                val frames = LocalFrames(this, captures.first().plan.site.target.owner)
+                for (entry in captures) {
+                    val resolved = frames.resolve(entry.plan.site, entry.anchor)
+                    entry.plan = entry.plan.copy(event = entry.plan.event.copy(siteSpec = resolved))
+                }
+            }
+            val groups = plans.asSequence().filter { it.plan.site.kind == AdviceKind.BYPASS }
+                .groupBy({ it.anchor }, { it.plan.site })
+                .filterValues { it.size > 1 && it.any(OperationEmitter::matches) }
+            for (group in groups.values) {
+                require(group.all(OperationEmitter::matches)) {
+                    "Operation 与其他 BYPASS 共享同一锚点: ${group.map { it.adviceId }}"
+                }
+            }
             val sortedPlans = plans.sortedBy { if (it.plan.site.kind == AdviceKind.BYPASS) 1 else 0 }
-            for (np in sortedPlans) applyPlan(np.anchor, np.plan)
+            for (np in sortedPlans) {
+                val group = groups[np.anchor]
+                if (group != null && OperationEmitter.matches(np.plan.site)) {
+                    if (np.plan.site === group.first()) OperationEmitter.applyGroup(this, np.anchor, group)
+                } else applyPlan(np.anchor, np.plan)
+            }
             // 每个 emission 对栈的最大额外消耗：dispatch 本身 +3；TRIM RETURN wide DUP2_X2 路径 +4；
             // BYPASS ASTORE/ALOAD tmp +1。取保守上界 +8 每个 site，避免 Analyzer/ClassWriter 在用旧
             // maxStack 初始化 Frame 时 push 越界（曾观察到 Frame.push: Insufficient maximum stack size
@@ -596,8 +657,30 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
         }
 
         private fun applyPlan(anchor: AbstractInsnNode, plan: EmissionPlan) {
+            if (OperationEmitter.apply(this, anchor, plan.site)) return
             var site = plan.site
-            site = MetadataResolver.resolveDispatchContext(access, desc, site)
+            site = MetadataResolver.resolveDispatchContext(access, desc, site).inheritSelection(site)
+            val constant = site.selection?.constant
+            if (constant != null) {
+                val type = when (constant) {
+                    is Int -> org.objectweb.asm.Type.INT_TYPE
+                    is Long -> org.objectweb.asm.Type.LONG_TYPE
+                    is Double -> org.objectweb.asm.Type.DOUBLE_TYPE
+                    is Float -> org.objectweb.asm.Type.FLOAT_TYPE
+                    is String -> org.objectweb.asm.Type.getType(String::class.java)
+                    else -> error("Unknown constant type")
+                }
+                val slot = maxLocals
+                maxLocals += type.size
+                val capture = LocalSlot(slot, type, writable = true)
+                val patched = site.copy().select(site.selection!!.copy(locals = listOf(capture)))
+                val code = InsnList()
+                code.add(VarInsnNode(type.getOpcode(Opcodes.ISTORE), slot))
+                code.add(DispatcherEmitter.buildGraft(patched))
+                code.add(VarInsnNode(type.getOpcode(Opcodes.ILOAD), slot))
+                instructions.insert(anchor, code)
+                return
+            }
             site = MetadataResolver.resolveTrimReturnDesc(anchor, desc, site)
             site = MetadataResolver.resolveTrimSlot(access, desc, site)
             site = MetadataResolver.resolveBypassMeta(anchor, maxLocals, site)
@@ -736,7 +819,15 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
         }
 
         private fun skipGeneratedEntryDispatch(start: AbstractInsnNode): AbstractInsnNode? {
-            if (start !is LdcInsnNode || start.cst !is String) return null
+            if (start !is LdcInsnNode) return null
+            if (start.cst is org.objectweb.asm.Type) {
+                val sig = when (val value = (nextRealInsn(start.next) as? LdcInsnNode)?.cst) {
+                    is Int -> taboolib.module.incision.runtime.CanonicalBridge.routeSignature(value) ?: return null
+                    is String -> value
+                    else -> return null
+                }
+                if (!sig.endsWith("@LEAD") && !sig.endsWith("@SPLICE")) return null
+            } else if (start.cst !is String) return null
             var cursor: AbstractInsnNode? = start
             var scannedReal = 0
             var dispatchCall: MethodInsnNode? = null
@@ -744,7 +835,7 @@ class SiteWeaver(private val sites: List<SiteSpec>) {
                 if (cursor.opcode >= 0) scannedReal++
                 if (cursor is MethodInsnNode &&
                     cursor.owner == "io/izzel/incision/bridge/IncisionBridge" &&
-                    cursor.name == "dispatch"
+                    (cursor.name == "dispatch" || cursor.name == "dispatchOutcome")
                 ) {
                     dispatchCall = cursor
                     break

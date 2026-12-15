@@ -28,8 +28,9 @@ object JvmtiBackend : Backend {
 
     @Volatile private var loaded = false
     @Volatile private var available = false
-    @Volatile private var localNativeOwner = false
+    @Volatile private var localNativeOwner: DetachedNativeOwner? = null
     @Volatile private var sharedBound = false
+    private val backendProperty = String(charArrayOf('t', 'a', 'b', 'o', 'o', 'l', 'i', 'b')) + ".incision.backend"
 
     override val name: String = "JVMTI"
 
@@ -41,11 +42,46 @@ object JvmtiBackend : Backend {
 
     /** Bridge 注入完成后加入 JVM 级 native lease；后加载插件不得再次调用 System.load。 */
     fun bindCanonicalBridge() {
-        sharedBound = true
-        available = CanonicalBridge.registerNativeBackend(JvmtiBackend::class.java, localNativeOwner)
-        loaded = true
-        if (available && !localNativeOwner) {
-            Forensics.info("JvmtiBackend: 复用 JVM canonical native owner")
+        bindCanonicalBridge(Class.forName("io.izzel.incision.bridge.IncisionBridge", true, javaClass.classLoader))
+    }
+
+    /** CanonicalBridge.bind 完成后调用；同一 JVM 的多个发布者按 Bridge 的类锁仲裁。 */
+    @Synchronized
+    fun bindCanonicalBridge(bridge: Class<*>) {
+        if (sharedBound) return
+        if (System.getProperty(backendProperty).equals("instrumentation", ignoreCase = true)) {
+            loaded = true
+            available = false
+            return
+        }
+        synchronized(bridge) {
+            val backend = JvmtiBackend::class.java
+            if (CanonicalBridge.registerNativeBackend(backend, false)) {
+                // Another publisher won while we were defining the bootstrap Bridge.
+                localNativeOwner?.close()
+                localNativeOwner = null
+                available = true
+            } else {
+                try {
+                    if (!loaded) tryLoad()
+                    val host = localNativeOwner ?: return
+                    host.bind(bridge)
+                    // The original Bridge protocol separates owner lifetime from delegate lifetime.
+                    // Drop the temporary no-op delegate immediately, keeping only the image owner.
+                    check(CanonicalBridge.registerNativeBackend(host.type, true)) { "Native owner rejected" }
+                    CanonicalBridge.unregisterNativeBackend(host.type)
+                    localNativeOwner = null
+                } finally {
+                    if (localNativeOwner != null || !available) {
+                        CanonicalBridge.unregisterNativeBackend(backend)
+                        localNativeOwner?.close()
+                        localNativeOwner = null
+                        available = false
+                    }
+                }
+            }
+            loaded = true
+            sharedBound = available
         }
     }
 
@@ -125,28 +161,16 @@ object JvmtiBackend : Backend {
     }
 
     // ----------------------------------------------------------------
-    //  Native methods — registered dynamically via JNI_OnLoad
+    //  Public legacy JVM descriptors. JNI_OnLoad now targets the isolated Java host.
     // ----------------------------------------------------------------
 
-    @JvmStatic private external fun nInit(backendClass: Class<*>): Boolean
-    @JvmStatic private external fun nRetransform(target: Class<*>): Boolean
-    @JvmStatic private external fun nRetransformByName(internalName: String): Int
-    @JvmStatic private external fun nLoadedClassCount(internalName: String): Int
-    @JvmStatic private external fun nAvailable(): Boolean
-    @JvmStatic external fun nDispose()
-    @JvmStatic external fun nDefineClass(loader: ClassLoader?, name: String, bytes: ByteArray): Class<*>?
-
-    @JvmStatic private external fun nCacheOriginal(internalName: String, bytes: ByteArray): Boolean
-    @JvmStatic private external fun nGetCachedOriginal(internalName: String): ByteArray?
-    @JvmStatic private external fun nExtractClassBytes(target: Class<*>): ByteArray?
-    @JvmStatic private external fun nPurgeCache(internalName: String)
-
-    // 通用字段/方法访问器 — JNI 层绕过 Java 访问控制
-    @JvmStatic external fun nFieldGet(obj: Any, ownerClass: Class<*>, fieldName: String, fieldDesc: String): Any?
-    @JvmStatic external fun nFieldSet(obj: Any, ownerClass: Class<*>, fieldName: String, fieldDesc: String, value: Any?)
-    @JvmStatic external fun nStaticFieldGet(ownerClass: Class<*>, fieldName: String, fieldDesc: String): Any?
-    @JvmStatic external fun nStaticFieldSet(ownerClass: Class<*>, fieldName: String, fieldDesc: String, value: Any?)
-    @JvmStatic external fun nInvokeMethod(obj: Any?, ownerClass: Class<*>, methodName: String, methodDesc: String, args: Array<Any?>?): Any?
+    @JvmStatic fun nDispose() = dispose()
+    @JvmStatic fun nDefineClass(loader: ClassLoader?, name: String, bytes: ByteArray): Class<*>? = defineClassInClassLoader(loader, name, bytes)
+    @JvmStatic fun nFieldGet(obj: Any, ownerClass: Class<*>, fieldName: String, fieldDesc: String) = fieldGet(obj, ownerClass, fieldName, fieldDesc)
+    @JvmStatic fun nFieldSet(obj: Any, ownerClass: Class<*>, fieldName: String, fieldDesc: String, value: Any?) = fieldSet(obj, ownerClass, fieldName, fieldDesc, value)
+    @JvmStatic fun nStaticFieldGet(ownerClass: Class<*>, fieldName: String, fieldDesc: String) = staticFieldGet(ownerClass, fieldName, fieldDesc)
+    @JvmStatic fun nStaticFieldSet(ownerClass: Class<*>, fieldName: String, fieldDesc: String, value: Any?) = staticFieldSet(ownerClass, fieldName, fieldDesc, value)
+    @JvmStatic fun nInvokeMethod(obj: Any?, ownerClass: Class<*>, methodName: String, methodDesc: String, args: Array<Any?>?) = invokeMethod(obj, ownerClass, methodName, methodDesc, args)
 
     private fun nativeLoadedClassCount(internalName: String): Int =
         (nativeInvoke("loadedClassCount", internalName) as? Number)?.toInt() ?: 0
@@ -154,31 +178,18 @@ object JvmtiBackend : Backend {
     private fun nativeRetransformByName(internalName: String): Int =
         (nativeInvoke("retransformByName", internalName) as? Number)?.toInt() ?: -1
 
-    @Suppress("UNCHECKED_CAST")
     private fun nativeInvoke(operation: String, vararg args: Any?): Any? =
         if (sharedBound) CanonicalBridge.invokeNative(operation, *args)
-        else sharedNativeInvoke(operation, args.copyOf() as Array<Any?>)
+        else localNativeOwner?.invoke(operation, args)
 
     /**
      * canonical Bridge 通过这个固定反射入口调用唯一 native owner。
      * switch 明确限制可调用协议，避免把任意反射能力暴露给其他插件 ClassLoader。
      */
     @JvmStatic
-    fun sharedNativeInvoke(operation: String, args: Array<Any?>): Any? = when (operation) {
-        "loadedClassCount" -> nLoadedClassCount(args[0] as String)
-        "retransformByName" -> nRetransformByName(args[0] as String)
-        "defineClass" -> nDefineClass(args[0] as ClassLoader?, args[1] as String, args[2] as ByteArray)
-        "cacheOriginal" -> nCacheOriginal(args[0] as String, args[1] as ByteArray)
-        "getCachedOriginal" -> nGetCachedOriginal(args[0] as String)
-        "extractClassBytes" -> nExtractClassBytes(args[0] as Class<*>)
-        "purgeCache" -> nPurgeCache(args[0] as String)
-        "fieldGet" -> nFieldGet(args[0]!!, args[1] as Class<*>, args[2] as String, args[3] as String)
-        "fieldSet" -> nFieldSet(args[0]!!, args[1] as Class<*>, args[2] as String, args[3] as String, args[4])
-        "staticFieldGet" -> nStaticFieldGet(args[0] as Class<*>, args[1] as String, args[2] as String)
-        "staticFieldSet" -> nStaticFieldSet(args[0] as Class<*>, args[1] as String, args[2] as String, args[3])
-        "invokeMethod" -> nInvokeMethod(args[0], args[1] as Class<*>, args[2] as String, args[3] as String, args[4] as Array<Any?>?)
-        "dispose" -> nDispose()
-        else -> throw IllegalArgumentException("Unsupported shared native operation: $operation")
+    fun sharedNativeInvoke(operation: String, args: Array<Any?>): Any? {
+        if (operation == "dispose") { dispose(); return null }
+        return nativeInvoke(operation, *args)
     }
 
     fun defineClassInClassLoader(loader: ClassLoader?, name: String, bytes: ByteArray): Class<*>? {
@@ -205,14 +216,15 @@ object JvmtiBackend : Backend {
     @Synchronized
     fun dispose() {
         transformers.clear()
-        if (!available) return
         if (sharedBound) {
             CanonicalBridge.unregisterNativeBackend(JvmtiBackend::class.java)
         } else {
-            runCatching { nDispose() }.onFailure { Forensics.warn("JvmtiBackend.dispose 失败: ${it.message}") }
+            runCatching { localNativeOwner?.close() }.onFailure { Forensics.warn("JvmtiBackend.dispose 失败: ${it.message}") }
         }
+        localNativeOwner = null
         available = false
         sharedBound = false
+        loaded = false
     }
 
     fun cacheOriginal(owner: String, bytes: ByteArray): Boolean {
@@ -319,17 +331,13 @@ object JvmtiBackend : Backend {
     @Synchronized
     fun tryLoad(): Boolean {
         if (loaded) return available
+        if (System.getProperty(backendProperty).equals("instrumentation", ignoreCase = true)) return false
         loaded = true
-        val lib = extractNativeLib() ?: return false
         return try {
-            // Set system property BEFORE System.load so JNI_OnLoad can
-            // find the (possibly relocated) class and RegisterNatives.
-            System.setProperty("incision.jvmti.class", JvmtiBackend::class.java.name)
-            System.load(lib.absolutePath)
-            available = nInit(JvmtiBackend::class.java)
-            localNativeOwner = available
-            if (available) Forensics.info("JvmtiBackend: JVMTI native loaded from $lib")
-            else Forensics.warn("JvmtiBackend: nInit returned false")
+            val lib = extractNativeLib() ?: return false
+            localNativeOwner = DetachedNativeOwner.create(lib)
+            available = true
+            Forensics.info("JvmtiBackend: JVMTI native loaded from $lib")
             available
         } catch (t: Throwable) {
             Forensics.warn("JvmtiBackend: failed to load native lib — ${t.message}")
@@ -346,21 +354,14 @@ object JvmtiBackend : Backend {
             Forensics.warn("JvmtiBackend: resource not found: $resource")
             return null
         }
-        val bytes = stream.use { it.readBytes() }
-        val hash = bytes.fold(0L) { acc, b -> acc * 31 + b.toLong() }.toString(16).takeLast(8)
-        val dir = File(System.getProperty("java.io.tmpdir"), "incision-native").also { it.mkdirs() }
-        val target = File(dir, "${prefix}incision-jvmti-$hash.$ext")
-        if (target.exists()) {
-            return target
+        // nDispose disables the old image's event hook. A fresh lifecycle must not
+        // reuse that image, even if its previous ClassLoader is awaiting GC.
+        return stream.use { input ->
+            File.createTempFile("${prefix}incision-jvmti-", ".$ext").apply {
+                deleteOnExit()
+                outputStream().use { input.copyTo(it) }
+            }
         }
-        try {
-            target.outputStream().use { output -> output.write(bytes) }
-        } catch (e: Throwable) {
-            Forensics.warn("JvmtiBackend: extract failed — ${e.message}")
-            if (target.exists()) return target
-            return null
-        }
-        return target
     }
 
     private fun platformTriple(): Triple<String, String, String>? = when {

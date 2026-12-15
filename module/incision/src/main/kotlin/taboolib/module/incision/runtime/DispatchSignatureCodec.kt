@@ -17,6 +17,7 @@ object DispatchSignatureCodec {
 
     private const val advicePrefix = "b64:"
     private val phaseSuffixes = setOf("LEAD", "TRAIL", "SPLICE", "TRAIL_THROW")
+    private val parsed = java.util.concurrent.ConcurrentHashMap<String, Parsed>()
 
     data class Parsed(
         val baseSig: String,
@@ -30,6 +31,14 @@ object DispatchSignatureCodec {
     }
 
     fun parse(targetSig: String): Parsed {
+        parsed[targetSig]?.let { return it }
+        val result = decode(targetSig)
+        if (parsed.size >= 8192) parsed.clear()
+        parsed[targetSig] = result
+        return result
+    }
+
+    private fun decode(targetSig: String): Parsed {
         val (sigWithoutPhase, phase) = splitPhase(targetSig)
         val hashIdx = sigWithoutPhase.indexOf('#')
         if (hashIdx < 0) return Parsed(sigWithoutPhase, null, phase)

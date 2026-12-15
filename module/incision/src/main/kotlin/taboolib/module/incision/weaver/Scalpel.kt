@@ -47,7 +47,10 @@ class Scalpel(
         val target: MethodCoordinate,
         val kinds: Set<AdviceKind>,
         val sites: List<SiteSpec> = emptyList(),
-    )
+    ) {
+        // 保留旧构造器、copy 与 componentN 的 JVM ABI。
+        internal var sharesInvocation: Boolean = false
+    }
 
     fun weave(originalBytes: ByteArray): ByteArray {
         return try {
@@ -397,7 +400,7 @@ class Scalpel(
      * whole-method advice 的三个物理入口阶段。
      * SPLICE 同时承载 SPLICE/EXCISE 以及无 Site 的 GRAFT/BYPASS/TRIM，它们必须共用一个入口。
      */
-    private enum class EntryPhase { LEAD, TRAIL, SPLICE }
+    private enum class EntryPhase { LEAD, TRAIL, SPLICE, SHARE }
 
     /**
      * 扫描前序 transformer 已写入的入口。
@@ -421,10 +424,15 @@ class Scalpel(
                 if (matched.isEmpty()) emptyList() else listOf("${node.name}.${method.name}${method.desc}")).toSet()
             if (signatures.isEmpty()) continue
             for (instruction in method.instructions) {
+                if (instruction is MethodInsnNode && instruction.owner == BRIDGE_OWNER && instruction.name == "enterShare" &&
+                    findEmittedSignature(instruction) in signatures) {
+                    result.computeIfAbsent(MethodKey(method.name, method.desc)) { mutableSetOf() }.add(EntryPhase.SHARE)
+                    continue
+                }
                 if (instruction !is MethodInsnNode ||
                     instruction.opcode != Opcodes.INVOKESTATIC ||
                     instruction.owner != BRIDGE_OWNER ||
-                    (instruction.name != "dispatch" && instruction.name != "dispatchBypass")
+                    (instruction.name != "dispatch" && instruction.name != "dispatchBypass" && instruction.name != "dispatchOutcome")
                 ) continue
                 val emittedSignature = findEmittedSignature(instruction) ?: continue
                 val phase = signatures.firstNotNullOfOrNull { entryPhaseOf(it, emittedSignature) } ?: continue
@@ -442,6 +450,10 @@ class Scalpel(
             if (cursor.opcode >= 0) scannedRealInstructions++
             if (cursor is MethodInsnNode && cursor.owner == BRIDGE_OWNER) return null
             if (cursor is LdcInsnNode && cursor.cst is String) return cursor.cst as String
+            if (cursor is LdcInsnNode && cursor.cst is Int && call.desc.startsWith("(Ljava/lang/Class;I") &&
+                (cursor.previous as? LdcInsnNode)?.cst is org.objectweb.asm.Type) {
+                return CanonicalBridge.routeSignature(cursor.cst as Int)
+            }
             cursor = cursor.previous
         }
         return null
@@ -489,6 +501,7 @@ class Scalpel(
                 TheatreDispatcher.materializeConcreteChain(concrete, createIfAbsent = true)
             }
             val mergedSpec = AdviceTargetSpec(concrete, mergedKinds, matching.flatMap { it.sites })
+            mergedSpec.sharesInvocation = matching.any { it.sharesInvocation }
             Forensics.debug("weave inject $className.$name$descriptor kinds=$mergedKinds static=${(access and Opcodes.ACC_STATIC) != 0}")
             return AdviceInjector(
                 api,
@@ -527,8 +540,15 @@ class Scalpel(
         private val returnType: org.objectweb.asm.Type = org.objectweb.asm.Type.getReturnType(methodDesc)
         private val kindsWithSite = spec.sites.map { it.kind }.toSet()
         private val entryKinds = spec.kinds - kindsWithSite
+        private val shareStart = if (spec.sharesInvocation && EntryPhase.SHARE !in existingEntryPhases) newLabel() else null
 
         override fun onMethodEnter() {
+            if (shareStart != null) {
+                check(taboolib.module.incision.runtime.ShareRuntime.supported()) { "@Share requires a share-v1 Bridge: $targetSig" }
+                visitLdcInsn(targetSig)
+                visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE_OWNER, "enterShare", "(Ljava/lang/String;)V", false)
+                mark(shareStart)
+            }
             if (AdviceKind.LEAD in entryKinds && EntryPhase.LEAD !in existingEntryPhases) {
                 emitDispatcherCall("@LEAD")
                 pop()
@@ -543,20 +563,38 @@ class Scalpel(
                     || it == AdviceKind.BYPASS || it == AdviceKind.GRAFT || it == AdviceKind.TRIM
             }
             if (hasSplicePhase && EntryPhase.SPLICE !in existingEntryPhases) {
-                emitDispatcherCall("@SPLICE")
-                emitReturnIfNonNull()
+                val outcome = CanonicalBridge.supportsOutcome()
+                emitDispatcherCall("@SPLICE", outcome)
+                emitReturnIfNonNull(outcome)
             }
         }
 
         override fun onMethodExit(opcode: Int) {
-            if (AdviceKind.TRAIL !in entryKinds || EntryPhase.TRAIL in existingEntryPhases) return
-            if (opcode == ATHROW) {
-                emitThrowTrailCall()
-            } else {
-                emitDispatcherCall("@TRAIL")
-                pop()
+            if (AdviceKind.TRAIL in entryKinds && EntryPhase.TRAIL !in existingEntryPhases) {
+                if (opcode == ATHROW) {
+                    emitThrowTrailCall()
+                } else {
+                    emitDispatcherCall("@TRAIL")
+                    pop()
+                }
             }
+            // ATHROW 可能被宿主内部 catch 捕获，只有真正离开方法才弹出帧。
+            if (shareStart != null && opcode != ATHROW) emitShareExit()
         }
+
+        override fun visitMaxs(maxStack: Int, maxLocals: Int) {
+            if (shareStart != null) {
+                val end = newLabel()
+                mark(end)
+                // 末尾追加的兜底 handler 不抢占宿主原有的 try/catch。直接写下游，避免递归触发 onMethodExit。
+                mv.visitTryCatchBlock(shareStart, end, end, null)
+                emitShareExit()
+                mv.visitInsn(Opcodes.ATHROW)
+            }
+            super.visitMaxs(maxStack, maxLocals)
+        }
+
+        private fun emitShareExit() = mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE_OWNER, "exitShare", "()V", false)
 
         /**
          * 异常出口（ATHROW）的 TRAIL 调度：
@@ -568,7 +606,8 @@ class Scalpel(
             val thrLocal = newLocal(org.objectweb.asm.Type.getType("Ljava/lang/Throwable;"))
             visitVarInsn(Opcodes.ASTORE, thrLocal)
             visitLdcInsn(org.objectweb.asm.Type.getObjectType(ownerName))
-            visitLdcInsn("$targetSig@TRAIL_THROW")
+            val id = CanonicalBridge.routeId("$targetSig@TRAIL_THROW")
+            visitLdcInsn(id ?: "$targetSig@TRAIL_THROW")
             if ((methodAccess and Opcodes.ACC_STATIC) != 0) {
                 visitInsn(Opcodes.ACONST_NULL)
             } else {
@@ -584,7 +623,7 @@ class Scalpel(
                 Opcodes.INVOKESTATIC,
                 "io/izzel/incision/bridge/IncisionBridge",
                 "dispatch",
-                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                dispatchDescriptor(id) + "Ljava/lang/Object;",
                 false,
             )
             visitInsn(Opcodes.POP)
@@ -594,11 +633,15 @@ class Scalpel(
         /**
          * stack: (Object) — 若 != null，按 returnType 拆箱并 return；否则 pop 继续原方法体
          */
-        private fun emitReturnIfNonNull() {
+        private fun emitReturnIfNonNull(outcome: Boolean) {
             val skipLabel = newLabel()
             // dup; ifnull skip
             visitInsn(Opcodes.DUP)
             visitJumpInsn(Opcodes.IFNULL, skipLabel)
+            if (outcome) {
+                visitInsn(Opcodes.ICONST_0)
+                visitInsn(Opcodes.AALOAD)
+            }
             // 非 null，按返回类型拆箱并 return
             when (returnType.sort) {
                 org.objectweb.asm.Type.VOID -> {
@@ -645,24 +688,29 @@ class Scalpel(
             visitInsn(retOp)
         }
 
-        private fun emitDispatcherCall(phaseSuffix: String = "") {
+        private fun dispatchDescriptor(id: Int?) = "(Ljava/lang/Class;" +
+            (if (id == null) "Ljava/lang/String;" else "I") + "Ljava/lang/Object;[Ljava/lang/Object;)"
+
+        private fun emitDispatcherCall(phaseSuffix: String = "", outcome: Boolean = false) {
             // 宿主 Class 常量由 JVM 以 defining ClassLoader 解析，是 Bridge 跨插件路由的稳定 token。
             visitLdcInsn(org.objectweb.asm.Type.getObjectType(ownerName))
-            visitLdcInsn("$targetSig$phaseSuffix")
+            val id = CanonicalBridge.routeId("$targetSig$phaseSuffix")
+            visitLdcInsn(id ?: "$targetSig$phaseSuffix")
             if ((methodAccess and Opcodes.ACC_STATIC) != 0) {
                 visitInsn(Opcodes.ACONST_NULL)
             } else {
                 loadThis()
             }
-            loadArgArray()
+            if (id != null && methodDesc.startsWith("()")) visitInsn(Opcodes.ACONST_NULL) else loadArgArray()
             // !! 必须使用非 taboolib.* 的包名，否则会被 taboolib-gradle-plugin
             //    的 RelocateRemapper 在每个插件打包时重定向为 <group>.taboolib.*，
             //    导致跨插件无法共享同一桥。
             visitMethodInsn(
                 Opcodes.INVOKESTATIC,
                 "io/izzel/incision/bridge/IncisionBridge",
-                "dispatch",
-                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                if (outcome) "dispatchOutcome" else "dispatch",
+                dispatchDescriptor(id) +
+                    if (outcome) "[Ljava/lang/Object;" else "Ljava/lang/Object;",
                 false,
             )
         }

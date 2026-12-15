@@ -85,7 +85,9 @@ object IncisionBootstrap {
         if (kernelRegistered.compareAndSet(false, true)) {
             KernelHooks.registerKernelHandler(kernelHandler)
         }
-        AutoHealHandler.bindPluginContext(TabooLib.activeContextOrNull())
+        val context = TabooLib.activeContextOrNull()
+        AutoHealHandler.bindPluginContext(context)
+        context?.pluginClassLoader?.let { CanonicalBridge.setPluginLease(it, true) }
         Forensics.info("Incision ENABLE: gate / 诊断收尾开始")
         // 1. 接入 / 创建 IncisionGate（幂等）
         try {
@@ -119,9 +121,13 @@ object IncisionBootstrap {
             val pluginCl = ctx.pluginClassLoader
             if (pluginCl != null) {
                 Forensics.info("Incision DISABLE: 卸载插件 ${ctx.pluginId} 的全部 advice")
-                AutoHealHandler.healByClassLoader(pluginCl)
-                GateBootstrapper.current()?.let { runCatching { it.healByClassLoader(pluginCl) } }
-                taboolib.module.incision.weaver.BridgeClassLoader.INSTANCE.unregisterDelegate(pluginCl)
+                try {
+                    AutoHealHandler.healByClassLoader(pluginCl)
+                } finally {
+                    CanonicalBridge.setPluginLease(pluginCl, false)
+                    GateBootstrapper.current()?.let { runCatching { it.healByClassLoader(pluginCl) } }
+                    taboolib.module.incision.weaver.BridgeClassLoader.INSTANCE.unregisterDelegate(pluginCl)
+                }
             }
             return
         }
@@ -254,7 +260,7 @@ object IncisionBootstrap {
         try {
             // 后续 target 注册、host 绑定与卸载必须复用同一个类句柄，不能再直接链接插件内同名 Bridge。
             CanonicalBridge.bind(bridgeClass)
-            JvmtiBackend.bindCanonicalBridge()
+            JvmtiBackend.bindCanonicalBridge(bridgeClass)
             CanonicalBridge.registerDispatcher(TheatreDispatcher::class.java)
             Forensics.info("IncisionBridge dispatcher 已注册 (CL=${bridgeClass.classLoader ?: "bootstrap"})")
         } catch (t: Throwable) {

@@ -62,7 +62,13 @@ class ScalpelWildcardOverloadTest {
         val node = ClassNode(Opcodes.ASM9)
         ClassReader(weave()).accept(node, 0)
         fun ldcs(desc: String) = node.methods.single { it.name == "measure" && it.desc == desc }
-            .instructions.filterIsInstance<LdcInsnNode>().mapNotNull { it.cst as? String }
+            .instructions.filterIsInstance<LdcInsnNode>().mapNotNull {
+                when (val key = it.cst) {
+                    is String -> key
+                    is Int -> taboolib.module.incision.runtime.CanonicalBridge.routeSignature(key)
+                    else -> null
+                }
+            }
         assertTrue("$intSig@SPLICE" in ldcs("(I)I"), "int 重载应写入具体签名: ${ldcs("(I)I")}")
         assertTrue("$textSig@SPLICE" in ldcs("(Ljava/lang/String;)Ljava/lang/String;"))
         val otherLdcs = node.methods.single { it.name == "other" }.instructions.filterIsInstance<LdcInsnNode>()

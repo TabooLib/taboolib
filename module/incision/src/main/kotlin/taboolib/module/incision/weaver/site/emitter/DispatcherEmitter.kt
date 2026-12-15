@@ -13,6 +13,7 @@ import org.objectweb.asm.tree.TypeInsnNode
 import org.objectweb.asm.tree.VarInsnNode
 import taboolib.module.incision.annotation.Trim
 import taboolib.module.incision.runtime.DispatchSignatureCodec
+import taboolib.module.incision.runtime.CanonicalBridge
 import taboolib.module.incision.weaver.site.SiteSpec
 
 /**
@@ -52,32 +53,49 @@ object DispatcherEmitter {
      * 产物序列：`LDC ownerClass · LDC sig · self · args[] · INVOKESTATIC dispatch`。
      * Class 常量携带宿主 defining ClassLoader，避免 Bridge 依赖 TCCL 或最后注册的 dispatcher。
      */
-    fun buildDispatch(site: SiteSpec): InsnList {
+    fun buildDispatch(site: SiteSpec): InsnList = dispatchCall(site, "dispatch")
+
+    private fun dispatchCall(site: SiteSpec, name: String): InsnList {
         val list = InsnList()
+        val signature = sigOf(site)
+        val id = CanonicalBridge.routeId(signature)
         list.add(LdcInsnNode(Type.getObjectType(site.target.owner)))
-        list.add(LdcInsnNode(sigOf(site)))
+        list.add(LdcInsnNode(id ?: signature))
         emitSelfLoad(list, site)
         emitArgsArray(list, site)
-        list.add(MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "dispatch", DISPATCH_DESC, false))
+        val desc = if (id == null) DISPATCH_DESC else DISPATCH_DESC.replace("Ljava/lang/String;", "I")
+        list.add(MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, name, desc, false))
         return list
     }
 
     /** GRAFT：发 dispatcher 并丢弃返回值。 */
     fun buildGraft(site: SiteSpec): InsnList {
         val list = buildDispatch(site)
+        val locals = site.selection?.locals.orEmpty()
+        if (locals.any { it.writable }) {
+            // 只有成功完成的 handler 返回 Object[]。未命中、关闭、失败均保留原槽。
+            val done = LabelNode()
+            list.add(InsnNode(Opcodes.DUP))
+            list.add(TypeInsnNode(Opcodes.INSTANCEOF, "[Ljava/lang/Object;"))
+            list.add(JumpInsnNode(Opcodes.IFEQ, done))
+            list.add(TypeInsnNode(Opcodes.CHECKCAST, "[Ljava/lang/Object;"))
+            for ((i, local) in locals.withIndex()) {
+                if (!local.writable) continue
+                list.add(InsnNode(Opcodes.DUP))
+                pushInt(list, i)
+                list.add(InsnNode(Opcodes.AALOAD))
+                if (local.type.sort == Type.OBJECT || local.type.sort == Type.ARRAY) {
+                    list.add(TypeInsnNode(Opcodes.CHECKCAST, local.type.internalName))
+                } else addUnbox(list, local.type.descriptor)
+                list.add(VarInsnNode(local.type.getOpcode(Opcodes.ISTORE), local.slot))
+            }
+            list.add(done)
+        }
         list.add(InsnNode(Opcodes.POP))
         return list
     }
 
-    fun buildBypassDispatch(site: SiteSpec): InsnList {
-        val list = InsnList()
-        list.add(LdcInsnNode(Type.getObjectType(site.target.owner)))
-        list.add(LdcInsnNode(sigOf(site)))
-        emitSelfLoad(list, site)
-        emitArgsArray(list, site)
-        list.add(MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "dispatchBypass", DISPATCH_DESC, false))
-        return list
-    }
+    fun buildBypassDispatch(site: SiteSpec): InsnList = dispatchCall(site, "dispatchBypass")
 
     /**
      * BYPASS：用 dispatcher 调用替代原指令。
@@ -279,7 +297,8 @@ object DispatcherEmitter {
             return
         }
         val args = Type.getArgumentTypes(hostDesc)
-        pushInt(list, args.size)
+        val locals = site.selection?.locals.orEmpty()
+        pushInt(list, args.size + locals.size)
         list.add(TypeInsnNode(Opcodes.ANEWARRAY, "java/lang/Object"))
         var slot = if (site.hostIsStatic) 0 else 1
         for ((index, type) in args.withIndex()) {
@@ -289,6 +308,13 @@ object DispatcherEmitter {
             boxIfNeeded(list, type)
             list.add(InsnNode(Opcodes.AASTORE))
             slot += type.size
+        }
+        for ((index, local) in locals.withIndex()) {
+            list.add(InsnNode(Opcodes.DUP))
+            pushInt(list, args.size + index)
+            list.add(loadVarInsn(local.type, local.slot))
+            boxIfNeeded(list, local.type)
+            list.add(InsnNode(Opcodes.AASTORE))
         }
     }
 

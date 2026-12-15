@@ -56,30 +56,18 @@ object GateBootstrapper {
                 Forensics.warn("Gate 共享槽位不可用，退回进程内单例：${t.javaClass.name}: ${t.message}")
                 created
             }
-            joinedGate = winner
-            val gate = wrapAsApi(winner, apiVersion)
-            bound = gate
-            return gate
+            return join(winner)
         }
     }
 
-    /** 把跨 ClassLoader 的对象包成 IncisionGateApi（通过 java.lang.reflect.Proxy） */
-    private fun wrapAsApi(instance: Any, apiVersion: Int): IncisionGateApi {
-        if (instance is IncisionGateApi) return instance
-        val proxy = java.lang.reflect.Proxy.newProxyInstance(
-            IncisionGateApi::class.java.classLoader,
-            arrayOf(IncisionGateApi::class.java),
-        ) { _, method, args ->
-            val target = instance.javaClass.methods.firstOrNull { it.name == method.name && it.parameterTypes.map(Class<*>::getName) == method.parameterTypes.map(Class<*>::getName) }
-                ?: instance.javaClass.methods.firstOrNull { !it.isBridge && it.name == method.name && it.parameterCount == (args?.size ?: 0) }
-                ?: throw RuntimeException("跨 ClassLoader gate 无方法 ${method.name}")
-            try {
-                target.invoke(instance, *(args ?: emptyArray()))
-            } catch (e: java.lang.reflect.InvocationTargetException) {
-                throw e.cause ?: e
-            }
-        }
-        return proxy as IncisionGateApi
+    /** 发现已有实例也必须记录绑定，否则 release 无法清理当前插件。 */
+    @Synchronized
+    internal fun join(instance: Any): IncisionGateApi {
+        bound?.let { return it }
+        val gate = GateAdapter.wrap(instance)
+        joinedGate = instance
+        bound = gate
+        return gate
     }
 
 }
