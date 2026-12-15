@@ -197,44 +197,7 @@ object PacketSender {
             getHandleMethod.isAccessible = true
 
             val entityPlayer = getHandleMethod.invoke(player)
-            val entityPlayerClass = entityPlayer.javaClass
-
-            val fieldNames = if (MinecraftVersion.isUniversal) {
-                listOf("connection", "b", "c", "playerConnection")
-            } else {
-                listOf("playerConnection", "b", "c", "connection")
-            }
-
-            for (fieldName in fieldNames) {
-                try {
-                    val field = entityPlayerClass.getDeclaredField(fieldName)
-                    field.isAccessible = true
-                    val connection = field.get(entityPlayer)
-                    if (connection != null) {
-                        // 缓存找到的字段
-                        return connection
-                    }
-                } catch (_: NoSuchFieldException) {
-                    continue
-                } catch (_: IllegalAccessException) {
-                    continue
-                }
-            }
-
-            for (field in entityPlayerClass.declaredFields) {
-                val fieldType = field.type.simpleName
-                if (fieldType.contains("Connection") || fieldType.contains("PlayerConnection")) {
-                    try {
-                        field.isAccessible = true
-                        val connection = field.get(entityPlayer)
-                        if (connection != null) {
-                            return connection
-                        }
-                    } catch (_: Exception) {
-                        continue
-                    }
-                }
-            }
+            findHybridPlayerConnection(entityPlayer, MinecraftVersion.isUniversal)?.let { return it }
         } catch (e: Exception) {
             e.printStackTrace()
         }
