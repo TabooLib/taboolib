@@ -218,10 +218,16 @@ private fun scanSingleCoreModuleJar(
     return if (found.isEmpty()) emptyMap() else found
 }
 
+/** 在交给 ASM 前报告具体的损坏条目，避免只得到 ClassReader 数组越界。 */
+internal fun JarFile.openClassEntry(entry: java.util.jar.JarEntry): java.io.InputStream {
+    check(entry.size != 0L) { "Empty class entry: $name!/${entry.name}" }
+    return getInputStream(entry)
+}
+
 private fun JarFile.readIndexedClass(entry: ClassIndex.Entry, loader: ClassLoader, finder: ClassAnalyser.ClassFinder): ReflexClass? {
     val jarEntry = getJarEntry(entry.jarEntryPath()) ?: return null
     val lc = LazyClass.of(entry.className) { Class.forName(entry.className, false, loader) }
-    return getInputStream(jarEntry).use { input ->
+    return openClassEntry(jarEntry).use { input ->
         ReflexClass(ClassAnalyser.analyseByASM(lc, input, finder), AnalyseMode.ASM_ONLY)
     }
 }

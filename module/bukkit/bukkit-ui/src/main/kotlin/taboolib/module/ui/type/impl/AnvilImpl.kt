@@ -32,9 +32,12 @@ open class AnvilImpl(title: String) : ChestImpl(title), Anvil, AnvilCallback {
 
     override fun build(): Inventory {
         var inventory = Bukkit.createInventory(holderCallback(this), InventoryType.ANVIL, title)
+        lastInventory = inventory
+        inventoryCreateCallback?.invoke(inventory)
         if (virtualized) {
             inventory = inventory.virtualize(virtualizedStorageContents)
         }
+        lastInventory = inventory
         if (slots.isNotEmpty()) {
             val line = slots[0]
             var cel = 0

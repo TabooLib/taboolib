@@ -12,8 +12,10 @@ open class HopperImpl(title: String) : ChestImpl(title), Hopper {
 
     override fun build(): Inventory {
         var inventory = Bukkit.createInventory(holderCallback(this), InventoryType.HOPPER, title)
+        lastInventory = inventory
+        inventoryCreateCallback?.invoke(inventory)
         if (virtualized) {
-            inventory = inventory.virtualize()
+            inventory = inventory.virtualize(virtualizedStorageContents)
         }
         lastInventory = inventory
         if (slots.isNotEmpty()) {

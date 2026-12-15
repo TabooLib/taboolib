@@ -22,7 +22,7 @@ class VirtualInventory(val bukkitInventory: Inventory, storageContents: List<Ite
     var remoteInventory: RemoteInventory? = null
 
     /** 玩家背包内容 */
-    var storageContents: List<ItemStack>? = storageContents
+    var storageContents: List<ItemStack>? = null
         private set(value) {
             // 如果不满 36 则补齐
             field = if (value != null && value.size < 36) {
@@ -33,6 +33,7 @@ class VirtualInventory(val bukkitInventory: Inventory, storageContents: List<Ite
         }
 
     init {
+        this.storageContents = storageContents
         // 重复包装检查
         if (bukkitInventory is VirtualInventory) {
             error(

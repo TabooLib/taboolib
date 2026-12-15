@@ -190,18 +190,15 @@ class InventoryHandlerImpl : InventoryHandler() {
                     NMS16PacketPlayOutWindowItems(id, nmsWindowItems)
                 }
                 // 1.17, 1.18, 1.19, 1.20, 1.21, 26.1
-                // 1.21.8 之前: public PacketPlayOutWindowItems(int var0, int var1, NonNullList<ItemStack> var2, ItemStack var3)
-                // 1.21.8 起: 构造器第三个参数从 NonNullList 改为 List
+                // 1.21.5 起，构造器第三个参数从 NonNullList 改为 List。
                 in MinecraftVersion.V1_17..Int.MAX_VALUE -> {
                     val nmsItems = windowItems.map { Craft19ItemStack.asNMSCopy(it) }
                     val nmsCursorItem = Craft19ItemStack.asNMSCopy(cursorItem)
                     val nmsWindowItems = NMSNonNullList.create<NMSItemStack>()
                     nmsWindowItems.addAll(nmsItems)
-                    if (MinecraftVersion.versionId >= 12108) {
-                        // 1.21.8+: 使用 List 参数的构造器
+                    if (MinecraftVersion.versionId >= 12105) {
                         ClientboundContainerSetContentPacket(id, incrementStateId(), nmsWindowItems, nmsCursorItem)
                     } else {
-                        // 1.17~1.21.5: 使用 NonNullList 参数的构造器
                         NMSPacketPlayOutWindowItems(id, incrementStateId(), nmsWindowItems, nmsCursorItem)
                     }
                 }
