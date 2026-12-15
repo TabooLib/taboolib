@@ -5,11 +5,15 @@ import taboolib.module.incision.api.MethodCoordinate
 import taboolib.module.incision.api.Resume
 import taboolib.module.incision.api.Theatre
 import taboolib.module.incision.diagnostic.Forensics
+import taboolib.module.incision.diagnostic.IncisionDiagnostics
 import taboolib.module.incision.diagnostic.Trauma
 import taboolib.module.incision.pred.EvalContextImpl
 import taboolib.module.incision.weaver.BodiesClassGenerator
 import taboolib.module.incision.weaver.BridgeClassLoader
 import java.util.concurrent.ConcurrentHashMap
+import java.lang.reflect.Method
+import java.lang.reflect.InvocationTargetException
+import java.util.function.Function
 
 /**
  * 手术现场调度器 — 接收织入字节码的回调，按 advice 链顺序触发 handler。
@@ -175,7 +179,7 @@ object TheatreDispatcher {
                 val ownerName = "${entry.target.owner}.${entry.target.name}"
                 patternNames.add(ownerName)
                 val wildcards = wildcardEntries.computeIfAbsent(ownerName) { java.util.concurrent.CopyOnWriteArrayList() }
-                wildcards.removeIf { it.id == entry.id }
+                wildcards.removeIf { it.sameOwner(entry) }
                 wildcards.add(entry)
                 // 也在 chains 中创建通配签名对应的 chain，保证 weaver 用通配签名 LDC 时能命中
                 chains.computeIfAbsent(entry.target.signature) { AdviceChain(entry.target) }.add(entry)
@@ -263,12 +267,16 @@ object TheatreDispatcher {
         }
     }
 
-    fun unregister(target: MethodCoordinate, id: String): Boolean {
+    fun unregister(target: MethodCoordinate, id: String): Boolean = unregister(target, id, null)
+
+    internal fun unregister(entry: AdviceEntry): Boolean = unregister(entry.target, entry.id, entry)
+
+    private fun unregister(target: MethodCoordinate, id: String, expected: AdviceEntry?): Boolean {
         synchronized(registryLock) {
             var removed = false
             // 一个 entry 可能同时存在于声明坐标和 remap 后运行时坐标；按 id 清理全部投影。
             for ((signature, chain) in chains.entries.toList()) {
-                removed = chain.remove(id) || removed
+                removed = (if (expected == null) chain.remove(id) else chain.removeExact(expected)) || removed
                 if (chain.isEmpty() && chains.remove(signature, chain)) {
                     CanonicalBridge.unregisterTarget(TheatreDispatcher::class.java.classLoader, signature)
                     invalidateBodyCache(signature)
@@ -276,7 +284,7 @@ object TheatreDispatcher {
             }
             val ownerName = "${target.owner}.${target.name}"
             wildcardEntries[ownerName]?.let { entries ->
-                removed = entries.removeIf { it.id == id } || removed
+                removed = entries.removeIf { if (expected == null) it.id == id else it === expected } || removed
                 if (entries.isEmpty()) wildcardEntries.remove(ownerName, entries)
             }
             predicateWarnedIds.remove(id)
@@ -289,6 +297,9 @@ object TheatreDispatcher {
      * 按插件 ClassLoader 清理所有残留 advice（含直接注册、运行时别名与通配条目），并同步回收空链、桥路由与 bodies 缓存。
      */
     fun unregisterByClassLoader(cl: ClassLoader): Int {
+        IncisionDiagnostics.watchUnload(cl)
+        ShareRuntime.release(cl)
+        RuntimeProtocol.release(cl)
         synchronized(registryLock) {
             val removedIds = HashSet<String>()
             var removedCount = 0
@@ -353,13 +364,7 @@ object TheatreDispatcher {
             return originalInvoker?.invoke(args)
         }
         val isThrowPhase = phase == "TRAIL_THROW"
-        val entries = chain.list().filter { e ->
-            if (!e.enabled) return@filter false
-            if (adviceId != null) return@filter e.id == adviceId
-            if (phase == null) return@filter true
-            if (isThrowPhase) return@filter e.kind == AdviceKind.TRAIL && e.onThrow
-            matchesPhase(e, phase)
-        }
+        val entries = chain.select(adviceId, phase)
         if (entries.isEmpty()) {
             if (adviceId != null) Forensics.warn("Site dispatch 未找到 advice: target=$baseSig advice=$adviceId")
             return originalInvoker?.invoke(args)
@@ -384,8 +389,131 @@ object TheatreDispatcher {
             emptyArray<Any?>() to thr
         } else args to null
         val ctx = TheatreImpl(target, self, ctxArgs, entries, effectiveInvoker)
+        if (phase == "LEAD" && entries.size == 1 && !IncisionDiagnostics.enabled) {
+            val entry = entries[0]
+            if (entry.predicate == null && entry.compiledPredicate == null && !entry.sharesInvocation) return ctx.singleLead(entry)
+        }
         if (pendingThrow != null) ctx.setPendingThrowable(pendingThrow)
         return ctx.runChain()
+    }
+
+    @JvmStatic fun dispatchFlat(signature: String, self: Any?, args: Array<Any?>): Any? = dispatch(signature, self, args)
+
+    /** 协议 V1：只导出 JDK 值和同步函数；不把本插件的 Kotlin 接口传给其他加载器。 */
+    @JvmStatic
+    fun exportV1(signature: String, owner: Class<*>?, self: Any?, args: Array<Any?>): Array<Any?>? {
+        val parsed = DispatchSignatureCodec.parse(signature)
+        val chain = chains[parsed.baseSig] ?: materializeOnMiss(parsed.baseSig) ?: return null
+        val selected = chain.select(parsed.adviceId, parsed.phase, includeDisabled = true)
+        val rows = selected.map { entry ->
+            val call = Function<Array<Any?>, Any?> { request ->
+                @Suppress("UNCHECKED_CAST")
+                val control = request[1] as Function<Array<Any?>, Any?>
+                if (request[0] == true && (!entry.enabled || taboolib.module.incision.reflex.IncisionReflex.isCurrentlySuppressed())) return@Function false
+                @Suppress("UNCHECKED_CAST")
+                val ctx = RemoteTheatre(chain.target, request[3], request[4] as Array<Any?>, control, request[5] as? Throwable)
+                if (request[0] == true) {
+                    val predicate = entry.compiledPredicate
+                    val match = if (predicate == null) true else try {
+                        predicate.test(EvalContextImpl(ctx, chain.target, { control.apply(arrayOf("result")) }))
+                    } catch (e: Throwable) {
+                        if (predicateStrict) throw Trauma.Predicate.RuntimeFailure(entry.predicateSource ?: "<unknown>", entry.id, e)
+                        warnOnce(entry.id) { Forensics.warn("[predicate] ${entry.id}: ${e.message}") }
+                        false
+                    }
+                    match && (entry.predicate?.invoke(ctx) ?: true)
+                } else {
+                    @Suppress("UNCHECKED_CAST")
+                    val result = if (entry.sharesInvocation) ShareRuntime.withFrame(
+                        control.apply(arrayOf("share")) as MutableMap<Any, Any>, entry.classLoader?.get()
+                    ) { entry.handler(ctx) } else entry.handler(ctx)
+                    if (result === Unit && entry.sourceKind != "operation") request[2] else result
+                }
+            }
+            arrayOf(entry.id, entry.kind.name, entry.priority, entry.pluginName, entry.explicitResumeRequired,
+                entry.sourceKind, entry.ordering?.before, entry.ordering?.after, call)
+        }
+        return arrayOf(rows, bodyFor(owner, self, parsed), Function<Array<Any?>, Method?> { input ->
+            bodyFor(input[0] as? Class<*>, input[1], parsed)
+        })
+    }
+
+    private fun bodyFor(owner: Class<*>?, self: Any?, parsed: DispatchSignatureCodec.Parsed): Method? {
+        if (parsed.phase != "SPLICE") return null
+        val loader = if (owner != null) owner.classLoader else ownerLoaderOf(self, parsed.baseSig)
+        loader?.let { BridgeClassLoader.INSTANCE.registerDelegate(it) }
+        return resolveBodyInvoker(parsed.baseSig, loader)
+    }
+
+    private class Combined(val entries: List<AdviceEntry>, val bodies: List<Function<Array<Any?>, Method?>>)
+
+    /** 单核直接使用已编译快照；仅多个独立运行时才跨加载器汇入同一 Theatre。 */
+    @JvmStatic
+    @Suppress("UNCHECKED_CAST")
+    fun coordinateV1(routes: List<Method>, owner: Class<*>?, signature: String, self: Any?, args: Array<Any?>): Array<Any?>? {
+        val parsed = DispatchSignatureCodec.parse(signature)
+        val local = chains[parsed.baseSig] ?: materializeOnMiss(parsed.baseSig)
+        val suppressed = taboolib.module.incision.reflex.IncisionReflex.isCurrentlySuppressed()
+        val entries = if (suppressed) emptyList() else local?.select(parsed.adviceId, parsed.phase, includeDisabled = routes.size > 1).orEmpty()
+        var body = if (suppressed) null else bodyFor(owner, self, parsed)
+        val selected = if (routes.size <= 1) entries else {
+            val epoch = if (suppressed) null else CanonicalBridge.epoch()
+            val cached = if (epoch == null) null else CanonicalBridge.lookupPlan(signature) as? Combined
+            val plan = cached ?: run {
+            val resolvers = mutableListOf<Function<Array<Any?>, Method?>>()
+            val combined = ArrayList(entries)
+            val target = local?.target ?: parseOwnerAndMethod(parsed.baseSig)?.let {
+                MethodCoordinate(it.ownerInternal, it.methodName, it.desc)
+            } ?: return null
+            for (route in routes.drop(1)) {
+                val exported = try {
+                    route.declaringClass.getMethod("exportV1", String::class.java, Class::class.java, Any::class.java, Array<Any?>::class.java)
+                        .invoke(null, signature, owner, self, args) as? Array<*> ?: continue
+                } catch (e: InvocationTargetException) { throw e.targetException }
+                (exported.getOrNull(2) as? Function<Array<Any?>, Method?>)?.let(resolvers::add)
+                if (body == null) body = exported[1] as? Method
+                for (row in exported[0] as List<Array<*>>) {
+                    val call = row[8] as Function<Array<Any?>, Any?>
+                    fun invoke(ctx: Theatre, test: Boolean): Any? {
+                        val control = Function<Array<Any?>, Any?> { request ->
+                            when (request[0]) {
+                                "next" -> ctx.resume.proceed()
+                                "args" -> ctx.resume.proceed(*(request[1] as Array<Any?>))
+                                "result" -> (ctx as TheatreImpl).currentValue()
+                                "share" -> (ctx as TheatreImpl).shareFrame()
+                                "supply" -> ctx.resume.proceedResult(request[1])
+                                "skip" -> ctx.resume.skip(request[1])
+                                "proceeded" -> ctx.resume.proceeded
+                                else -> error("Unsupported continuation")
+                            }
+                        }
+                        return call.apply(arrayOf(test, control, Unit, ctx.self, ctx.args, ctx.throwable))
+                    }
+                    val entry = AdviceEntry(row[0] as String, AdviceKind.valueOf(row[1] as String), target, row[2] as Int,
+                        handler = { invoke(it, false) }, predicate = { invoke(it, true) as Boolean }, pluginName = row[3] as String,
+                        explicitResumeRequired = row[4] as Boolean, sourceKind = row[5] as String)
+                    AdviceOrdering.declare(entry, (row[6] as? Set<String>).orEmpty(), (row[7] as? Set<String>).orEmpty())
+                    combined.add(entry)
+                }
+            }
+            Combined(AdviceOrdering.sort(combined), resolvers).also { compiled ->
+                if (epoch != null && resolvers.size == routes.size - 1) CanonicalBridge.rememberPlan(signature, epoch, compiled)
+            }
+            }
+            if (body == null && parsed.phase == "SPLICE") body = plan.bodies.firstNotNullOfOrNull { it.apply(arrayOf(owner, self)) }
+            if (plan.entries.all { it.enabled }) plan.entries else plan.entries.filter { it.enabled }
+        }
+        if (selected.isEmpty()) return null
+        val original = body
+        val invoke: ((Array<Any?>) -> Any?)? = if (original == null) null else { actual ->
+            try { original.invoke(null, self, actual) } catch (e: InvocationTargetException) { throw e.targetException }
+        }
+        val throwing = parsed.phase == "TRAIL_THROW"
+        val ctx = TheatreImpl(local?.target ?: selected.first().target, self, if (throwing) emptyArray() else args, selected, invoke)
+        if (throwing) (args.firstOrNull() as? Throwable)?.let(ctx::setPendingThrowable)
+        val result = ctx.runChain()
+        // 无可用伴生方法体且无人接管时，继续执行宿主原指令。
+        return if (result == null && original == null && !ctx.hasExplicitResult()) null else arrayOf(result)
     }
 
     @JvmStatic
@@ -399,28 +527,16 @@ object TheatreDispatcher {
         val adviceId = parsedSig.adviceId
         val phase = parsedSig.phase
         val chain = chains[baseSig] ?: materializeOnMiss(baseSig) ?: return miss
-        val entries = chain.list().filter { e ->
-            if (!e.enabled) return@filter false
-            if (adviceId != null) return@filter e.id == adviceId
-            if (phase == null) return@filter e.kind == AdviceKind.BYPASS
-            matchesPhase(e, phase)
-        }
+        val entries = chain.select(adviceId, phase, bypass = true)
         if (entries.isEmpty()) return miss
         val ctx = TheatreImpl(chain.target, self, args, entries, null)
         val result = ctx.runChain()
         return if (ctx.wasIntercepted()) result else miss
     }
 
-    private fun matchesPhase(entry: AdviceEntry, phase: String): Boolean = when (phase) {
-        "LEAD" -> entry.kind == AdviceKind.LEAD
-        "TRAIL" -> entry.kind == AdviceKind.TRAIL
-        "SPLICE" -> entry.kind == AdviceKind.SPLICE ||
-            entry.kind == AdviceKind.EXCISE ||
-            (entry.kind == AdviceKind.BYPASS && entry.siteSpec == null)
-        else -> true
-    }
-
     fun clear() {
+        CanonicalBridge.invalidatePlans()
+        ShareRuntime.clear()
         synchronized(registryLock) {
             chains.clear()
             wildcardEntries.clear()
@@ -459,7 +575,24 @@ object TheatreDispatcher {
 
         override val proceeded: Boolean get() = hasProceeded
 
+        private var frame: MutableMap<Any, Any>? = null
+        internal fun shareFrame() = frame ?: ShareRuntime.frame(target.signature).also { frame = it }
+
+        private fun invokeHandler(cur: AdviceEntry): Any? = if (cur.sharesInvocation) {
+            ShareRuntime.withFrame(shareFrame(), cur.classLoader?.get()) { cur.handler(this) }
+        } else cur.handler(this)
+
+        fun singleLead(entry: AdviceEntry): Any? {
+            idx = 1
+            return runNode(entry)
+        }
+
         fun runChain(): Any? {
+            if (!IncisionDiagnostics.enabled) return runUntraced()
+            return IncisionDiagnostics.invocation(target.signature) { runUntraced() }
+        }
+
+        private fun runUntraced(): Any? {
             // 注意：不要走 proceedInternal —— 它会预置 explicitControlUsed/hasProceeded=true，
             // 导致 handleSpliceLike 无法识别"用户在 handler 内是否调用过 proceed()"，
             // 进而对所有 @Splice 抛出 ResumeMissing。runChain 只负责进入链，不算用户显式放行。
@@ -505,6 +638,7 @@ object TheatreDispatcher {
         }
 
         override fun skip(returnValue: Any?): Any? {
+            if (IncisionDiagnostics.enabled) IncisionDiagnostics.mark("skip")
             controlCount++
             skipResult = returnValue
             skipped = true
@@ -512,6 +646,7 @@ object TheatreDispatcher {
         }
 
         private fun proceedInternal(callArgs: Array<out Any?>, useExistingResult: Boolean): Any? {
+            if (IncisionDiagnostics.enabled) IncisionDiagnostics.mark("proceed")
             if (skipped) return skipResult
             applyArgs(callArgs)
             controlCount++
@@ -531,6 +666,10 @@ object TheatreDispatcher {
             if (cur.predicate != null && !cur.predicate.invoke(this)) {
                 return continueChain(useExistingResult)
             }
+            return if (IncisionDiagnostics.enabled) IncisionDiagnostics.node(cur) { runNode(cur) } else runNode(cur)
+        }
+
+        private fun runNode(cur: AdviceEntry): Any? {
             return try {
                 when (cur.kind) {
                     AdviceKind.LEAD -> handleLead(cur)
@@ -545,7 +684,7 @@ object TheatreDispatcher {
         }
 
         private fun handleLead(cur: AdviceEntry): Any? {
-            cur.handler(this)
+            invokeHandler(cur)
             if (skipped) return skipResult
             return continueChain(useExistingResult = resultAvailable)
         }
@@ -557,7 +696,7 @@ object TheatreDispatcher {
                 currentResult = downstream
                 resultAvailable = true
             }
-            cur.handler(this)
+            invokeHandler(cur)
             return if (skipped) skipResult else currentResolvedResult()
         }
 
@@ -566,8 +705,13 @@ object TheatreDispatcher {
             val idxBefore = idx
             val resultAvailableBefore = resultAvailable
             val currentResultBefore = currentResult
-            val result = cur.handler(this)
+            val result = invokeHandler(cur)
             if (skipped) return skipResult
+            if (cur.kind == AdviceKind.SPLICE && cur.sourceKind == "operation") {
+                currentResult = result
+                resultAvailable = true
+                return result
+            }
             if (controlCount != controlBefore || idx != idxBefore) {
                 if (result != null && result !== Unit) {
                     currentResult = result
@@ -591,6 +735,7 @@ object TheatreDispatcher {
             if (useExistingResult && resultAvailable && currentResult !== UNSET) {
                 return currentResolvedResult()
             }
+            if (originalInvoker != null && IncisionDiagnostics.enabled) IncisionDiagnostics.mark("original")
             val invoked = originalInvoker?.invoke(this.args)
             currentResult = invoked
             resultAvailable = true
@@ -600,6 +745,10 @@ object TheatreDispatcher {
         private fun currentResolvedResult(): Any? = if (resultAvailable && currentResult !== UNSET) currentResult else null
 
         internal fun wasIntercepted(): Boolean = skipped || controlCount > 0
+
+        internal fun currentValue(): Any? = currentResolvedResult()
+
+        internal fun hasExplicitResult(): Boolean = skipped || (resultAvailable && entries.any { it.sourceKind == "operation" })
 
         private fun applyArgs(callArgs: Array<out Any?>) {
             val limit = minOf(callArgs.size, args.size)

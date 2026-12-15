@@ -20,7 +20,7 @@ object IncisionGateLocator {
         val existing = findExistingGate(apiVersion)
         if (existing != null) {
             Forensics.info("Gate located: apiVersion=$apiVersion reused=${existing.javaClass.name}")
-            return existing
+            return GateBootstrapper.join(existing)
         }
         val created = GateBootstrapper.bootstrap(apiVersion)
         Forensics.info("Gate created: apiVersion=${created.apiVersion()}")
@@ -33,23 +33,28 @@ object IncisionGateLocator {
         val out = mutableListOf<IncisionGateApi>()
         for (v in 1..MAX_SUPPORTED_VERSION) {
             val delegate = getDelegateFromHolder(sys, v) ?: continue
-            out += wrap(delegate, v) ?: continue
+            out += try {
+                GateAdapter.wrap(delegate)
+            } catch (t: Throwable) {
+                Forensics.error("wrap gate v$v 失败", t)
+                continue
+            }
         }
         return out
     }
 
-    private fun findExistingGate(apiVersion: Int): IncisionGateApi? {
+    private fun findExistingGate(apiVersion: Int): Any? {
         val sys = ClassLoader.getSystemClassLoader()
         // 优先查相同 API 版本
         val delegate = getDelegateFromHolder(sys, apiVersion)
-        if (delegate != null) return wrap(delegate, apiVersion)
+        if (delegate != null) return delegate
 
         // 再查更高版本（向前兼容）
         for (v in (apiVersion + 1)..MAX_SUPPORTED_VERSION) {
             val higher = getDelegateFromHolder(sys, v)
             if (higher != null) {
                 Forensics.warn("Gate apiVersion=$v 已存在；本插件 api=$apiVersion 接入兼容子集")
-                return wrap(higher, v)
+                return higher
             }
         }
         return null
@@ -58,27 +63,6 @@ object IncisionGateLocator {
     /** 从 6.5 共享槽位取 gate（兼容旧版本插件的系统 CL holder 类）。 */
     @Suppress("UNUSED_PARAMETER")
     private fun getDelegateFromHolder(sys: ClassLoader, apiVersion: Int): Any? = SharedGateSlot.get(apiVersion)
-
-    private fun wrap(instance: Any, apiVersion: Int): IncisionGateApi? {
-        if (instance is IncisionGateApi) return instance
-        return try {
-            java.lang.reflect.Proxy.newProxyInstance(
-                IncisionGateApi::class.java.classLoader,
-                arrayOf(IncisionGateApi::class.java),
-            ) { _, method, args ->
-                val target = instance.javaClass.methods.firstOrNull { it.name == method.name && it.parameterTypes.map(Class<*>::getName) == method.parameterTypes.map(Class<*>::getName) }
-                ?: instance.javaClass.methods.firstOrNull { !it.isBridge && it.name == method.name && it.parameterCount == (args?.size ?: 0) }
-                    ?: throw RuntimeException("gate 缺少方法 ${method.name}")
-                try {
-                    target.invoke(instance, *(args ?: emptyArray()))
-                } catch (e: java.lang.reflect.InvocationTargetException) {
-                    throw e.cause ?: e
-                }
-            } as IncisionGateApi
-        } catch (t: Throwable) {
-            Forensics.error("wrap gate 失败", t); null
-        }
-    }
 
     private const val MAX_SUPPORTED_VERSION = 9
 }

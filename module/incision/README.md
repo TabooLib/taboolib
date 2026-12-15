@@ -1,6 +1,10 @@
 # Incision
 
-Incision 是 TabooLib 的运行时织入模块，目标不是做一个通用 AOP/Mixin 框架，而是给 Bukkit/Paper/NMS 场景提供一套可控、可诊断、可回滚的手术式织入能力。
+Incision 是 TabooLib 的 JVM 运行时织入模块。核心的注册、调度、ASM 织入和加载器测试不要求运行 Minecraft；Bukkit/Paper/NMS 适配与插件生命周期需要相应宿主。
+
+**6.5 共享运行时**：[兼容设计](SHARED-RUNTIME-DESIGN.md) · [开发与分级验证](SHARED-RUNTIME-PLAN.md) · [旧二进制快测](compatibility/README.md) · [Operation DSL](OPERATION-DSL.md) · [Slice 与 Local](SLICE-LOCAL.md)。已有注解无需更名或迁移。
+
+**开发工具**：[独立 JVM Runner](standalone/README.md) · [共享调用帧和对象状态](SHARE-ATTACHMENT.md) · [诊断、追踪与字节码对比](DIAGNOSTICS.md) · [完整验证报告](RUNTIME-MATRIX-REPORT.md)。
 
 它同时支持两套入口：
 

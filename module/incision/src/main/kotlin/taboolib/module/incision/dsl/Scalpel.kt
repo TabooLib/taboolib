@@ -8,6 +8,8 @@ import taboolib.module.incision.loader.Backend
 import taboolib.module.incision.loader.InstrumentationBackend
 import taboolib.module.incision.loader.JvmtiBackend
 import taboolib.module.incision.runtime.AdviceEntry
+import taboolib.module.incision.runtime.SharedWeavePlan
+import taboolib.module.incision.runtime.RuntimeProtocol
 import taboolib.module.incision.runtime.SurgeryRegistry
 import taboolib.module.incision.runtime.TheatreDispatcher
 import taboolib.module.incision.remap.RemapRouter
@@ -154,12 +156,74 @@ object Scalpel {
             throw Trauma.Declaration.InvalidHolder(caller.name, "transient 调用点必须在 object 中")
         }
         val (targets, entries) = builder.materialize(id, holder!!)
-        for (e in entries) TheatreDispatcher.register(e)
-        installWeaver(entries)
         val kclass = caller.kotlin
         val suture = SutureImpl(id, targets, kclass, entries)
-        SurgeryRegistry.register(id, suture)
+        arm(suture, entries)
         return suture
+    }
+
+    /** 显式严格批次：拒绝不可用后端、重复声明及冲突，失败时按 owner 逆序补偿。 */
+    fun transaction(block: ScalpelBuilder.() -> Unit): Suture {
+        val caller = verifyCallerIsSurgeryDesk("transaction")
+        val id = "${caller.name}#batch-${TransientCounter.next()}"
+        val holder = caller.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        val (targets, entries) = ScalpelBuilder().apply(block).materialize(id, holder)
+        val suture = SutureImpl(id, targets, caller.kotlin, entries)
+        arm(suture, entries, strict = true)
+        return suture
+    }
+
+    @Synchronized
+    internal fun arm(suture: Suture, entries: List<AdviceEntry>, strict: Boolean = false) {
+        val checked = RuntimeProtocol.check(entries) || strict
+        if (checked) {
+            require(entries.isNotEmpty()) { "Empty Incision transaction" }
+            entries.groupBy { it.target }.forEach { (target, group) ->
+                val previous = TheatreDispatcher.findChain(target)?.list().orEmpty()
+                require(group.none { entry -> previous.any { it.sameOwner(entry) } }) { "Duplicate registration: $target" }
+                val candidate = previous + group
+                taboolib.module.incision.diagnostic.ConflictAnalyzer.validate(candidate,
+                    strict || group.any { RuntimeProtocol.mode(it.classLoader?.get()) == RuntimeProtocol.Mode.STRICT })
+                taboolib.module.incision.runtime.AdviceOrdering.sort(candidate)
+            }
+        }
+        SurgeryRegistry.register(suture.id, suture)
+        try {
+            entries.forEach(TheatreDispatcher::register)
+            if (checked) installChecked(entries, resolveBackend()) else installWeaver(entries)
+        } catch (failure: Throwable) {
+            entries.forEach(TheatreDispatcher::unregister)
+            SurgeryRegistry.unregister(suture.id, suture)
+            throw failure
+        }
+    }
+
+    @Synchronized
+    internal fun installChecked(entries: List<AdviceEntry>, backend: Backend) {
+        check(backend.available()) { "Unavailable backend: ${backend.name}" }
+        val batches = entries.groupBy { RemapRouter.resolveOwner(it.target.owner) }
+        val snapshots = linkedMapOf<String, LinkedHashMap<String, AdviceEntry>>()
+        try {
+            for ((owner, group) in batches) {
+                val old = LinkedHashMap(activeEntries[owner].orEmpty())
+                val candidate = LinkedHashMap(old)
+                group.forEach { require(candidate.put(it.id, it) == null) { "Duplicate id: ${it.id}" } }
+                val logicalOnly = activeTokens.containsKey(owner) && sameStructure(old.values, candidate.values)
+                snapshots[owner] = old
+                activeEntries[owner] = candidate
+                if (logicalOnly) syncRuntimeAliases(owner, group)
+                else check(reinstallOwner(owner, candidate.values.toList(), backend)) { "Install failed: $owner" }
+            }
+        } catch (failure: Throwable) {
+            // 同步别名也会向运行时 chain 发布节点；按对象清理，不删除同名旧注册。
+            entries.forEach(TheatreDispatcher::unregister)
+            for ((owner, old) in snapshots.entries.reversed()) {
+                activeEntries[owner] = old
+                runCatching { check(reinstallOwner(owner, old.values.toList(), backend)) { "Rollback failed: $owner" } }
+                    .exceptionOrNull()?.let(failure::addSuppressed)
+            }
+            throw failure
+        }
     }
 
     /**
@@ -172,7 +236,7 @@ object Scalpel {
      * 每个运行时 owner 的当前有效声明，键必须是 AdviceEntry.id。
      * 只保存折叠后的 AdviceTargetSpec 无法在 heal 时辨认应删除哪条 advice，会把旧织入永久留在类里。
      */
-    private val activeEntries = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, AdviceEntry>>()
+    private val activeEntries = java.util.concurrent.ConcurrentHashMap<String, LinkedHashMap<String, AdviceEntry>>()
     private val activeTokens = java.util.concurrent.ConcurrentHashMap<String, Backend.BackendToken>()
 
     @Synchronized
@@ -187,27 +251,32 @@ object Scalpel {
             // NMS remap：把用户写的 net/minecraft/server/MinecraftServer
             // 转换为运行时实际类名 net/minecraft/server/v1_12_R1/MinecraftServer
             val resolvedOwner = RemapRouter.resolveOwner(owner)
-            val ownerEntries = activeEntries.computeIfAbsent(resolvedOwner) { java.util.concurrent.ConcurrentHashMap() }
-            val previousEntries = HashMap(ownerEntries)
+            val ownerEntries = activeEntries.computeIfAbsent(resolvedOwner) { linkedMapOf() }
+            val previousEntries = LinkedHashMap(ownerEntries)
             group.forEach { ownerEntries[it.id] = it }
+            if (activeTokens.containsKey(resolvedOwner) && sameStructure(previousEntries.values, ownerEntries.values)) {
+                syncRuntimeAliases(resolvedOwner, group)
+                continue
+            }
             activeTokens.remove(resolvedOwner)?.remove()
             val targets = buildRuntimeTargets(resolvedOwner, ownerEntries.values.toList())
-            val weaver = ScalpelWeaver(
-                targetsByOwner = mapOf(resolvedOwner to targets),
-                useJvmtiBaseline = backend === JvmtiBackend,
-            )
-            val installation = backend.install(resolvedOwner) { bytes -> weaver.weave(bytes) }
+            val installation = try {
+                SharedWeavePlan.install(resolvedOwner, targets, ownerEntries.values.toList(), backend)
+            } catch (failure: Exception) {
+                Backend.Installation(Backend.InstallStatus.FAILED_ROLLED_BACK, reason = failure.toString())
+            }
             val token = installation.token
             if (installation.status !in setOf(Backend.InstallStatus.INSTALLED, Backend.InstallStatus.PENDING_LOAD) || token == null) {
                 ownerEntries.clear()
                 ownerEntries.putAll(previousEntries)
+                // 旧声明允许无物理后端时通过 Pipeline 或显式 dispatcher 调用。
+                if (installation.status != Backend.InstallStatus.UNAVAILABLE) {
+                    group.forEach(TheatreDispatcher::unregister)
+                    previousEntries.values.forEach(TheatreDispatcher::register)
+                }
                 if (previousEntries.isNotEmpty()) {
                     val previousTargets = buildRuntimeTargets(resolvedOwner, previousEntries.values.toList())
-                    val previousWeaver = ScalpelWeaver(
-                        targetsByOwner = mapOf(resolvedOwner to previousTargets),
-                        useJvmtiBaseline = backend === JvmtiBackend,
-                    )
-                    val restored = backend.install(resolvedOwner) { bytes -> previousWeaver.weave(bytes) }
+                    val restored = SharedWeavePlan.install(resolvedOwner, previousTargets, previousEntries.values.toList(), backend)
                     restored.token?.takeIf {
                         restored.status == Backend.InstallStatus.INSTALLED || restored.status == Backend.InstallStatus.PENDING_LOAD
                     }?.let { activeTokens[resolvedOwner] = it }
@@ -234,11 +303,15 @@ object Scalpel {
         val grouped = entries.groupBy { RemapRouter.resolveOwner(it.target.owner) }
         for ((owner, removing) in grouped) {
             val ownerEntries = activeEntries[owner] ?: continue
-            snapshots[owner] = HashMap(ownerEntries)
-            removing.forEach { ownerEntries.remove(it.id) }
-            if (!reinstallOwner(owner, ownerEntries.values.toList(), backend)) {
+            val previous = LinkedHashMap(ownerEntries)
+            snapshots[owner] = previous
+            removing.forEach { if (ownerEntries[it.id] === it) ownerEntries.remove(it.id) }
+            if (sameStructure(previous.values, ownerEntries.values)) continue
+            if (!runCatching { reinstallOwner(owner, ownerEntries.values.toList(), backend) }.getOrElse {
+                    Forensics.warn("Failed to replace $owner: ${it.message}"); false
+                }) {
                 snapshots.forEach { (rollbackOwner, snapshot) ->
-                    val rollbackEntries = activeEntries.computeIfAbsent(rollbackOwner) { java.util.concurrent.ConcurrentHashMap() }
+                    val rollbackEntries = activeEntries.computeIfAbsent(rollbackOwner) { linkedMapOf() }
                     rollbackEntries.clear()
                     rollbackEntries.putAll(snapshot)
                     reinstallOwner(rollbackOwner, snapshot.values.toList(), backend)
@@ -248,6 +321,13 @@ object Scalpel {
             }
         }
         return true
+    }
+
+    /** 位点仍包含物理入口 ID 与捕获信息，保守重织；纯方法注册只比较目标和入口类型。 */
+    internal fun sameStructure(before: Collection<AdviceEntry>, after: Collection<AdviceEntry>): Boolean {
+        if (before.isEmpty() || after.isEmpty() || before.any { it.siteSpec != null } || after.any { it.siteSpec != null }) return false
+        return before.mapTo(hashSetOf()) { Triple(it.target, it.kind, it.sharesInvocation) } ==
+            after.mapTo(hashSetOf()) { Triple(it.target, it.kind, it.sharesInvocation) }
     }
 
     /** 单 owner 重装；空计划必须主动 retransform，才能把最后一层织入恢复为 JVM 基线。 */
@@ -262,11 +342,7 @@ object Scalpel {
             return backend.isClassLoaded(owner) == false || backend.retransform(owner.replace('/', '.'))
         }
         val targets = buildRuntimeTargets(owner, entries)
-        val weaver = ScalpelWeaver(
-            targetsByOwner = mapOf(owner to targets),
-            useJvmtiBaseline = backend === JvmtiBackend,
-        )
-        val installation = backend.install(owner) { bytes -> weaver.weave(bytes) }
+        val installation = SharedWeavePlan.install(owner, targets, entries, backend)
         val token = installation.token ?: return false
         if (installation.status !in setOf(Backend.InstallStatus.INSTALLED, Backend.InstallStatus.PENDING_LOAD)) return false
         activeTokens[owner] = token
@@ -281,9 +357,9 @@ object Scalpel {
             ScalpelWeaver.AdviceTargetSpec(
                 target = runtimeTarget,
                 kinds = targetEntries.map { it.kind }.toSet(),
-                sites = targetEntries.mapNotNull { it.siteSpec }.map { site ->
+                sites = taboolib.module.incision.runtime.AdviceOrdering.sort(targetEntries).mapNotNull { it.siteSpec }.map { site ->
                     val logicalOwner = site.ownerPattern
-                    if (logicalOwner.isBlank()) {
+                    val resolved = if (logicalOwner.isBlank()) {
                         site.copy(target = runtimeTarget, descPattern = RemapRouter.resolveDescriptor(site.descPattern))
                     } else if (site.matchMode == taboolib.module.incision.annotation.MatchMode.GLOB) {
                         // owner/name 含通配符时无法查询成员映射表，只递归转换 descriptor 中的确定类型。
@@ -303,8 +379,9 @@ object Scalpel {
                             descPattern = siteDesc,
                         )
                     }
+                    resolved.inheritSelection(site)
                 },
-            )
+            ).also { spec -> spec.sharesInvocation = targetEntries.any { it.sharesInvocation } }
         }
     }
 
@@ -325,7 +402,7 @@ object Scalpel {
     /**
      * 插件卸载边界：移除全部 transformer 与累计计划，避免下一 ClassLoader 再次叠加旧织入。
      */
-    fun shutdown() {
+    fun shutdown() = synchronized(this) {
         val backend = resolveBackend()
         activeTokens.forEach { (owner, token) ->
             runCatching { token.remove() }
@@ -396,10 +473,10 @@ class ScalpelProvider internal constructor(
         val builder = ScalpelBuilder().apply(block)
         val (targets, entries) = builder.materialize(id, thisRef)
         val suture = SutureImpl(id, targets, clazz.kotlin, entries)
-        SurgeryRegistry.register(id, suture)
         if (!deferred && eagerArm) {
-            for (e in entries) TheatreDispatcher.register(e)
-            Scalpel.installWeaver(entries)
+            Scalpel.arm(suture, entries)
+        } else {
+            SurgeryRegistry.register(id, suture)
         }
         Forensics.debug("declared id=$id deferred=$deferred targets=${targets.size}")
         return ReadOnlyProperty { _, _ -> suture }

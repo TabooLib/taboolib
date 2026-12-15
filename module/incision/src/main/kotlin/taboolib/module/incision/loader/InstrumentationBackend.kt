@@ -26,6 +26,7 @@ object InstrumentationBackend : Backend {
 
     @Volatile
     private var resolveFailed = false
+    private var installed: ClassFileTransformer? = null
 
     private val transformers = ConcurrentHashMap<String, CopyOnWriteArrayList<(ByteArray) -> ByteArray?>>()
 
@@ -44,8 +45,12 @@ object InstrumentationBackend : Backend {
                 resolveFailed = true
                 return null
             }
+            if (!resolved.isRetransformClassesSupported) {
+                resolveFailed = true
+                return null
+            }
+            installed = register(resolved)
             inst = resolved
-            register(resolved)
             return resolved
         }
     }
@@ -69,8 +74,8 @@ object InstrumentationBackend : Backend {
         }
     }
 
-    private fun register(i: Instrumentation) {
-        i.addTransformer(object : ClassFileTransformer {
+    private fun register(i: Instrumentation): ClassFileTransformer {
+        val transformer = object : ClassFileTransformer {
             override fun transform(
                 loader: ClassLoader?, className: String?,
                 classBeingRedefined: Class<*>?, protectionDomain: ProtectionDomain?,
@@ -97,36 +102,35 @@ object InstrumentationBackend : Backend {
                 }
                 return if (bytes === classfileBuffer) null else bytes
             }
-        }, true)
+        }
+        i.addTransformer(transformer, true)
+        return transformer
     }
 
     override fun addTransformer(className: String, transformer: (ByteArray) -> ByteArray?): Backend.BackendToken {
         val key = className.replace('.', '/')
-        transformers.computeIfAbsent(key) { CopyOnWriteArrayList() }.add(transformer)
+        transformers.compute(key) { _, existing -> (existing ?: CopyOnWriteArrayList()).apply { add(transformer) } }
         return object : Backend.BackendToken {
-            override fun remove() { transformers[key]?.remove(transformer) }
+            override fun remove() {
+                transformers.computeIfPresent(key) { _, list ->
+                    list.remove(transformer)
+                    list.takeIf { it.isNotEmpty() }
+                }
+            }
         }
     }
 
     override fun retransform(className: String): Boolean {
         val i = ensure() ?: return false
-        val cls = findClass(className) ?: return false
-        if (!i.isRetransformClassesSupported || !i.isModifiableClass(cls)) {
-            Forensics.warn("retransform 不受支持: $className (supported=${i.isRetransformClassesSupported}, modifiable=${i.isModifiableClass(cls)})")
+        val binaryName = className.replace('/', '.')
+        val targets = i.allLoadedClasses.filter { it.name == binaryName }
+        if (targets.isEmpty() || targets.any { !i.isModifiableClass(it) }) {
+            Forensics.warn("retransform 目标尚未加载或不可修改: $className")
             return false
         }
-        return try { i.retransformClasses(cls); true } catch (e: Throwable) {
+        return try { i.retransformClasses(*targets.toTypedArray()); true } catch (e: Throwable) {
             Forensics.warn("retransform 失败: $className — ${e.message}"); false
         }
-    }
-
-    private fun findClass(className: String): Class<*>? {
-        // 1. context classloader
-        try { return Class.forName(className, false, Thread.currentThread().contextClassLoader) } catch (_: Throwable) {}
-        // 2. all loaded classes via Instrumentation
-        val i = inst ?: return null
-        val internalName = className.replace('.', '/')
-        return i.allLoadedClasses.firstOrNull { it.name == className || it.name.replace('.', '/') == internalName }
     }
 
     override fun isClassLoaded(className: String): Boolean {
@@ -140,5 +144,15 @@ object InstrumentationBackend : Backend {
      */
     fun loadedClasses(): List<Class<*>> = ensure()?.allLoadedClasses?.toList().orEmpty()
 
-    fun clearTransformers() = transformers.clear()
+    fun clearTransformers() {
+        synchronized(this) {
+            transformers.clear()
+            val current = inst
+            val transformer = installed
+            inst = null
+            installed = null
+            resolveFailed = false
+            if (current != null && transformer != null) current.removeTransformer(transformer)
+        }
+    }
 }

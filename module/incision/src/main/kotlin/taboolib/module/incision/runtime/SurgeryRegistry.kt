@@ -38,7 +38,12 @@ object SurgeryRegistry {
     }
 
     fun unregister(id: String): Boolean {
-        val s = byId.remove(id) ?: return false
+        val s = byId[id] ?: return false
+        return unregister(id, s)
+    }
+
+    internal fun unregister(id: String, s: Suture): Boolean {
+        if (!byId.remove(id, s)) return false
         for (t in s.targets) {
             byTarget.computeIfPresent(t.signature) { _, list ->
                 list.remove(s)

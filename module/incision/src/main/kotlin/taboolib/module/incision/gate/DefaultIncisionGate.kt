@@ -8,9 +8,7 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 默认 IncisionGate 实现。
  *
- * 加载路径取决于 [GateBootstrapper]:
- * - 理想路径：被推进系统 ClassLoader（通过 Instrumentation.appendToSystemClassLoaderSearch）
- * - Fallback：退回 6.5 共享内核进程内单例
+ * 由 [GateBootstrapper] 发布到 6.5 共享根。
  *
  * 本类只用 [IncisionGateApi] 的基础类型参数，避免跨 ClassLoader 类型泄漏。
  */
@@ -39,10 +37,11 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
     }
 
     override fun register(targetSignature: String, advice: AdviceProxy): GlobalSutureToken {
-        val chain = synchronized(registryLock) {
-            chains.computeIfAbsent(targetSignature) { GlobalChain(it) }.also { it.add(advice) }
-        }
         val token = TokenImpl(targetSignature, advice.incisionId, advice.pluginName, seq.incrementAndGet())
+        val registration = Registration(advice, token)
+        val chain = synchronized(registryLock) {
+            chains.computeIfAbsent(targetSignature) { GlobalChain(it) }.also { it.add(registration) }
+        }
         // 冲突分析
         ConflictAnalyzer.analyze(chain)
         return token
@@ -51,7 +50,7 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
     override fun unregister(token: GlobalSutureToken): Boolean {
         synchronized(registryLock) {
             val chain = chains[token.targetSignature] ?: return false
-            val removed = chain.removeById(token.incisionId)
+            val removed = chain.remove(token)
             if (chain.isEmpty()) {
                 chains.remove(token.targetSignature, chain)
                 implanted.remove(token.targetSignature)
@@ -102,16 +101,31 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
         }
     }
 
+    // 保存注册时的身份；Token 本身不引用插件或闭包。加载器可能已由代理弱引用。
+    private class Registration(advice: AdviceProxy, val token: TokenImpl) : AdviceProxy by advice {
+        private val owner = advice.classLoader()?.let { java.lang.ref.WeakReference(it) }
+        override val incisionId = token.incisionId
+        override val pluginName = token.pluginName
+        override fun classLoader(): ClassLoader? = owner?.get()
+
+        fun replaces(old: Registration): Boolean {
+            if (incisionId != old.incisionId || pluginName != old.pluginName) return false
+            if (owner == null) return old.owner == null
+            val loader = owner.get() ?: return false
+            return loader === old.classLoader()
+        }
+    }
+
     private class GlobalChain(val targetSignature: String) {
         @Volatile
-        private var entries: List<AdviceProxy> = emptyList()
+        private var entries: List<Registration> = emptyList()
 
         @Synchronized
-        fun add(a: AdviceProxy) {
+        fun add(a: Registration) {
             val current = entries
-            val updated = ArrayList<AdviceProxy>(current.size + 1)
+            val updated = ArrayList<Registration>(current.size + 1)
             for (e in current) {
-                if (e.incisionId != a.incisionId) updated.add(e)
+                if (!a.replaces(e)) updated.add(e)
             }
             updated.add(a)
             updated.sortByDescending { it.priority }
@@ -119,14 +133,10 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
         }
 
         @Synchronized
-        fun removeById(id: String): Boolean {
+        fun remove(token: GlobalSutureToken): Boolean {
             val current = entries
-            if (current.none { it.incisionId == id }) return false
-            val updated = ArrayList<AdviceProxy>(current.size)
-            for (e in current) {
-                if (e.incisionId != id) updated.add(e)
-            }
-            entries = if (updated.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(updated)
+            if (current.none { it.token === token }) return false
+            entries = current.filterNot { it.token === token }
             return true
         }
 
@@ -134,7 +144,7 @@ class DefaultIncisionGate(private val apiVersion: Int) : IncisionGateApi {
         fun removeByClassLoader(cl: ClassLoader): Int {
             val current = entries
             var n = 0
-            val kept = ArrayList<AdviceProxy>(current.size)
+            val kept = ArrayList<Registration>(current.size)
             for (e in current) {
                 if (e.classLoader() === cl) {
                     n++

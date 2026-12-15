@@ -43,6 +43,22 @@ class SharedGateSlotTest {
     }
 
     @Test
+    fun `gate registration survives loader boundaries`() = GateSmoke.verify()
+
+    @Test
+    fun `joining an existing slot records the binding for release`() {
+        val existing = DefaultIncisionGate(api)
+        SharedGateSlot.publishIfAbsent(api, existing)
+        try {
+            assertSame(existing, IncisionGateLocator.locateOrCreate(api))
+            assertSame(existing, GateBootstrapper.current())
+        } finally {
+            GateBootstrapper.release(javaClass.classLoader)
+        }
+        assertNull(GateBootstrapper.current())
+    }
+
+    @Test
     fun `clear only removes own instance`() {
         val mine = DefaultIncisionGate(api)
         val other = DefaultIncisionGate(api)

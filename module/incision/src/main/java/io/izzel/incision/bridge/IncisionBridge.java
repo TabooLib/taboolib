@@ -2,6 +2,8 @@ package io.izzel.incision.bridge;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,6 +39,123 @@ public final class IncisionBridge {
     private IncisionBridge() {}
 
     private static final Object BYPASS_MISS = new Object();
+    private static final Object[] NO_ARGS = new Object[0];
+    private static final ConcurrentHashMap<String, Integer> ids = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, String> signatures = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger nextId = new java.util.concurrent.atomic.AtomicInteger();
+    private static final ConcurrentHashMap<Method, MethodHandle> handles = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, List<Method>> publishedRoutes = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Object> mergedPlans = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong epoch = new java.util.concurrent.atomic.AtomicLong();
+
+    public static long routeEpoch() { return epoch.get(); }
+    public static void invalidatePlans() { epoch.incrementAndGet(); mergedPlans.clear(); }
+    public static Object combinedPlan(String signature) { return mergedPlans.get(signature); }
+    public static synchronized void rememberPlan(String signature, long version, Object plan) {
+        if (routeEpoch() == version) {
+            mergedPlans.put(signature, plan);
+            if (routeEpoch() != version) mergedPlans.remove(signature, plan);
+        }
+    }
+
+    // IDs never get reassigned. Bound the table for plugins generating arbitrary transient Site names.
+    public static int routeId(String signature) {
+        if (ids.size() >= 65536) return -1;
+        return ids.computeIfAbsent(signature, key -> {
+            int id = nextId.incrementAndGet();
+            signatures.put(id, key);
+            return id;
+        });
+    }
+
+    public static String routeSignature(int id) { return signatures.get(id); }
+    public static Object dispatch(Class<?> owner, int id, Object self, Object[] args) {
+        return dispatch(owner, signatures.get(id), self, args == null ? NO_ARGS : args);
+    }
+    public static Object[] dispatchOutcome(Class<?> owner, int id, Object self, Object[] args) throws Throwable {
+        return dispatchOutcome(owner, signatures.get(id), self, args == null ? NO_ARGS : args);
+    }
+    public static Object dispatchBypass(Class<?> owner, int id, Object self, Object[] args) {
+        return dispatchBypass(owner, signatures.get(id), self, args == null ? NO_ARGS : args);
+    }
+    private static final ThreadLocal<java.util.ArrayDeque<Map.Entry<String, Map<Object, Object>>>> shareFrames = new ThreadLocal<>();
+
+    public static void enterShare(String sig) {
+        java.util.ArrayDeque<Map.Entry<String, Map<Object, Object>>> stack = shareFrames.get();
+        if (stack == null) {
+            stack = new java.util.ArrayDeque<>();
+            shareFrames.set(stack);
+        }
+        stack.push(new java.util.AbstractMap.SimpleImmutableEntry<>(sig, new java.util.IdentityHashMap<>()));
+    }
+
+    public static Map<Object, Object> currentShare(String sig) {
+        java.util.ArrayDeque<Map.Entry<String, Map<Object, Object>>> stack = shareFrames.get();
+        return stack != null && !stack.isEmpty() && sig.equals(stack.peek().getKey()) ? stack.peek().getValue() : null;
+    }
+
+    public static void exitShare() {
+        java.util.ArrayDeque<Map.Entry<String, Map<Object, Object>>> stack = shareFrames.get();
+        if (stack != null && !stack.isEmpty()) stack.pop();
+        if (stack == null || stack.isEmpty()) shareFrames.remove();
+    }
+
+    // No application-defined container crosses the bootstrap boundary. Each published value is immutable.
+    private static final ConcurrentHashMap<String, Object[]> ownerPlans = new ConcurrentHashMap<>();
+    public static ConcurrentHashMap<String, Object[]> sharedPlansV1() { return ownerPlans; }
+    public static String[] capabilitiesV1() {
+        return new String[]{"continuation-v1", "site-plan-v1", "share-v1", "nullable-v1", "numeric-route-v1"};
+    }
+
+    /** 只传递 JDK 类型；bootstrap 只部署本类，不能依赖额外的内部类。 */
+    private static final Map<Class<?>, Method> coordinators = new ConcurrentHashMap<>();
+
+    private static void discoverCoordinator(Class<?> dispatcher) {
+        if (coordinators.containsKey(dispatcher)) return;
+        try {
+            Method entry = dispatcher.getMethod("coordinateV1", List.class, Class.class, String.class, Object.class, Object[].class);
+            try {
+                handles.put(entry, MethodHandles.publicLookup().unreflect(entry));
+                Method flat = dispatcher.getMethod("dispatchFlat", String.class, Object.class, Object[].class);
+                handles.put(pickDispatchMethod(dispatcher), MethodHandles.publicLookup().unreflect(flat));
+            } catch (IllegalAccessException | NoSuchMethodException ignored) { /* old route */ }
+            coordinators.put(dispatcher, entry);
+        } catch (NoSuchMethodException legacy) {
+            // 旧 dispatcher 继续走旧协议。
+        }
+    }
+
+    private static Method coordinator(List<Method> locals) {
+        if (locals.isEmpty()) return null;
+        for (Method local : locals) {
+            if (!coordinators.containsKey(local.getDeclaringClass())) return null;
+        }
+        return coordinators.get(locals.get(0).getDeclaringClass());
+    }
+
+    /** null 表示未接管，单元素数组表示已接管（包括业务 null 和 void）。 */
+    public static Object[] dispatchOutcome(Class<?> owner, String signature, Object self, Object[] args) throws Throwable {
+        List<Method> locals = resolveLocalDispatches(owner == null ? null : owner.getClassLoader(), signature);
+        Method coordinator = coordinator(locals);
+        if (coordinator == null) {
+            Object value = dispatch(owner, signature, self, args);
+            return value == null ? null : new Object[]{value};
+        }
+        return coordinate(coordinator, locals, owner, signature, self, args);
+    }
+
+    private static Object[] coordinate(Method entry, List<Method> routes, Class<?> owner, String sig, Object self, Object[] args) throws Throwable {
+        MethodHandle handle = handles.get(entry);
+        if (handle != null) return (Object[]) handle.invokeExact(routes, owner, sig, self, args);
+        try {
+            return (Object[]) entry.invoke(null, routes, owner, sig, self, args);
+        } catch (java.lang.reflect.InvocationTargetException ex) {
+            throw ex.getCause();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> Object propagate(Throwable failure) throws T { throw (T) failure; }
 
     /** 系统 ClassLoader 上的宿主类（由 GateBootstrapper 绑定） */
     private static volatile Object systemHost = null;
@@ -46,6 +165,20 @@ public final class IncisionBridge {
 
     /** ClassLoader → 本地 TheatreDispatcher.dispatch Method 缓存（单插件 fallback 路径） */
     private static final ConcurrentHashMap<ClassLoader, Method> localCache = new ConcurrentHashMap<ClassLoader, Method>();
+
+    // 6.5 同一 dispatcher 可服务多个插件。用弱身份记录生命周期，不延长插件存活时间。
+    private static final List<WeakReference<ClassLoader>> pluginLeases = new ArrayList<>();
+
+    public static synchronized void setPluginLease(ClassLoader loader, boolean active) {
+        if (loader == null) return;
+        pluginLeases.removeIf(ref -> ref.get() == null || ref.get() == loader);
+        if (active) pluginLeases.add(new WeakReference<>(loader));
+    }
+
+    public static synchronized int pluginLeaseCount() {
+        pluginLeases.removeIf(ref -> ref.get() == null);
+        return pluginLeases.size();
+    }
 
     /**
      * 运行时目标签名 → 声明该目标的 dispatcher。
@@ -100,6 +233,28 @@ public final class IncisionBridge {
     public static Object dispatch(Class<?> ownerClass, String targetSignature, Object self, Object[] args) {
         ClassLoader definingLoader = ownerClass == null ? null : ownerClass.getClassLoader();
         List<Method> locals = resolveLocalDispatches(definingLoader, targetSignature);
+        if (locals.size() == 1) {
+            MethodHandle direct = handles.get(locals.get(0));
+            if (direct != null) {
+                try { return (Object) direct.invokeExact(targetSignature, self, args); }
+                catch (Throwable failure) {
+                    System.err.println("[Incision][Bridge] local dispatch failed: " + failure);
+                    return null;
+                }
+            }
+        }
+        if (locals.size() > 1 && (targetSignature.endsWith("@LEAD") || targetSignature.endsWith("@TRAIL") ||
+                targetSignature.endsWith("@TRAIL_THROW") || targetSignature.endsWith("@SPLICE"))) {
+            Method entry = coordinator(locals);
+            if (entry != null) {
+                try {
+                    Object[] outcome = coordinate(entry, locals, ownerClass, targetSignature, self, args);
+                    return outcome == null ? null : outcome[0];
+                } catch (Throwable failure) {
+                    return IncisionBridge.<RuntimeException>propagate(failure);
+                }
+            }
+        }
         if (!locals.isEmpty()) {
             Object result = null;
             boolean invoked = false;
@@ -327,8 +482,8 @@ public final class IncisionBridge {
             nativeTransformCache.put(backendClass, transform);
             if (ownsNative && nativeOwner == null) {
                 Method invoke = backendClass.getDeclaredMethod("sharedNativeInvoke", String.class, Object[].class);
-                nativeOwner = backendClass;
                 nativeOwnerInvoke = invoke;
+                nativeOwner = backendClass;
             }
         } catch (ReflectiveOperationException e) {
             nativeTransformCache.remove(backendClass);
@@ -356,9 +511,8 @@ public final class IncisionBridge {
             for (Class<?> backend : nativeDelegates) {
                 try {
                     Method method = nativeTransformCache.get(backend);
-                    if (method == null) {
-                        throw new IllegalStateException("native transformer delegate was not pre-resolved");
-                    }
+                    // CopyOnWrite 快照可能仍包含刚刚卸载的后端。
+                    if (method == null) continue;
                     byte[] output = (byte[]) method.invoke(null, loader, name, current);
                     if (output != null) {
                         current = output;
@@ -376,9 +530,10 @@ public final class IncisionBridge {
 
     /** 非 owner 插件通过这一入口复用唯一 native image。 */
     public static Object invokeNative(String operation, Object[] args) {
+        if ("dispose".equals(operation)) throw new IllegalArgumentException("Release the native lease instead");
         Class<?> owner = nativeOwner;
         Method method = nativeOwnerInvoke;
-        if (owner == null || method == null) throw new IllegalStateException("Incision native owner unavailable");
+        if (owner == null || method == null || method.getDeclaringClass() != owner) throw new IllegalStateException("Incision native owner unavailable");
         try {
             return method.invoke(null, operation, args);
         } catch (Throwable t) {
@@ -392,7 +547,7 @@ public final class IncisionBridge {
      */
     public static synchronized void unregisterNativeBackend(Class<?> backendClass) {
         if (backendClass == null) return;
-        nativeDelegates.remove(backendClass);
+        if (!nativeDelegates.remove(backendClass)) return;
         nativeTransformCache.remove(backendClass);
         if (!nativeDelegates.isEmpty()) return;
         Class<?> owner = nativeOwner;
@@ -430,8 +585,8 @@ public final class IncisionBridge {
     }
 
     private static List<Method> resolveLocalDispatches(ClassLoader definingLoader, String targetSignature) {
-        CopyOnWriteArrayList<Method> routed = targetRoutes.get(baseSignature(targetSignature));
-        if (routed != null && !routed.isEmpty()) return new ArrayList<Method>(routed);
+        List<Method> routed = publishedRoutes.get(baseSignature(targetSignature));
+        if (routed != null) return routed;
         Method legacy = resolveLocalDispatch(definingLoader);
         if (legacy != null) return java.util.Collections.singletonList(legacy);
         // 旧版调用方不会登记 target。owner loader 又可能属于 Leaf 或第三方插件，
@@ -446,6 +601,7 @@ public final class IncisionBridge {
         if (dispatcherClass == null || targetSignature == null) return;
         Method dispatch = pickDispatchMethod(dispatcherClass);
         if (dispatch == null) return;
+        discoverCoordinator(dispatcherClass);
         String base = baseSignature(targetSignature);
         targetRoutes.compute(base, (ignored, existing) -> {
             CopyOnWriteArrayList<Method> routes = existing != null ? existing : new CopyOnWriteArrayList<Method>();
@@ -453,7 +609,9 @@ public final class IncisionBridge {
                 if (route.getDeclaringClass() == dispatcherClass) return routes;
             }
             routes.add(dispatch);
-            if (routes.size() > 1 && routeConflictWarnings.putIfAbsent(base, Boolean.TRUE) == null) {
+            publishedRoutes.put(base, Collections.unmodifiableList(new ArrayList<>(routes)));
+            invalidatePlans();
+            if (routes.size() > 1 && coordinator(routes) == null && routeConflictWarnings.putIfAbsent(base, Boolean.TRUE) == null) {
                 System.err.println("[Incision][Bridge] multiple dispatchers registered for target=" + base +
                     " routes=" + routes.size() + " (cross-plugin priority requires Gate aggregation)");
             }
@@ -467,6 +625,9 @@ public final class IncisionBridge {
         String base = baseSignature(targetSignature);
         targetRoutes.computeIfPresent(base, (ignored, routes) -> {
             routes.removeIf(method -> method.getDeclaringClass().getClassLoader() == classLoader);
+            if (routes.isEmpty()) publishedRoutes.remove(base);
+            else publishedRoutes.put(base, Collections.unmodifiableList(new ArrayList<>(routes)));
+            invalidatePlans();
             if (routes.size() <= 1) routeConflictWarnings.remove(base);
             return routes.isEmpty() ? null : routes;
         });
@@ -484,6 +645,7 @@ public final class IncisionBridge {
         if (dispatcherClass == null) return;
         Method best = pickDispatchMethod(dispatcherClass);
         if (best != null) {
+            discoverCoordinator(dispatcherClass);
             localCache.put(dispatcherClass.getClassLoader(), best);
         }
     }
@@ -520,6 +682,8 @@ public final class IncisionBridge {
     public static void unregisterLocalDispatcher(ClassLoader cl) {
         if (cl == null) return;
         localCache.remove(cl);
+        coordinators.keySet().removeIf(type -> type.getClassLoader() == cl);
+        handles.keySet().removeIf(method -> method.getDeclaringClass().getClassLoader() == cl);
         for (String target : new ArrayList<String>(targetRoutes.keySet())) {
             unregisterLocalTarget(cl, target);
         }

@@ -4,8 +4,7 @@ package taboolib.module.incision.gate
  * IncisionGate 的跨 ClassLoader 契约。
  *
  * 约定：**只用基础类型与 proxy 接口**，不允许出现插件 ClassLoader 中才存在的类型。
- * 真正的实现类由 GateBootstrapper 合成并通过 `Instrumentation.appendToSystemClassLoaderSearch`
- * 推入系统 ClassLoader；若 Instrumentation 不可用，则退回 6.5 共享内核进程内单例。
+ * 由 GateBootstrapper 接入共享根。跨加载器调用时适配协议对象，不复制业务参数。
  */
 interface IncisionGateApi {
 
@@ -15,7 +14,7 @@ interface IncisionGateApi {
     /** 注册一条 advice。返回 token。 */
     fun register(targetSignature: String, advice: AdviceProxy): GlobalSutureToken
 
-    /** 卸载一条 advice。 */
+    /** 使用 register 返回的原始句柄卸载；已替换或注销的句柄不可复用。 */
     fun unregister(token: GlobalSutureToken): Boolean
 
     /** 目标方法被触发时，由字节码调用进来。 */

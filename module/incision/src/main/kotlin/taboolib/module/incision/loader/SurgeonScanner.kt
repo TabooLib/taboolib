@@ -15,11 +15,19 @@ import taboolib.common.LifeCycle
 import taboolib.common.inject.ClassVisitor
 import taboolib.common.platform.Awake
 import taboolib.module.incision.annotation.Bypass
+import taboolib.module.incision.annotation.AdviceOrder
+import taboolib.module.incision.annotation.MatchGroup
+import taboolib.module.incision.annotation.Share
+import taboolib.module.incision.operation.OperationAnnotations
+import taboolib.module.incision.runtime.ShareSupport
+import taboolib.module.incision.weaver.site.SiteExtensions
 import taboolib.module.incision.annotation.Excise
 import taboolib.module.incision.annotation.Graft
 import taboolib.module.incision.annotation.InsnPattern
 import taboolib.module.incision.annotation.KotlinTarget
 import taboolib.module.incision.annotation.Lead
+import taboolib.module.incision.annotation.Local
+import taboolib.module.incision.annotation.Slice
 import taboolib.module.incision.annotation.Op
 import taboolib.module.incision.annotation.Operation
 import taboolib.module.incision.annotation.Pointcut
@@ -53,6 +61,8 @@ import taboolib.module.incision.runtime.SurgeryRegistry
 import taboolib.module.incision.runtime.TheatreDispatcher
 import taboolib.module.incision.remap.RemapRouter
 import taboolib.module.incision.weaver.site.SiteSpec
+import taboolib.module.incision.weaver.site.LocalSlot
+import taboolib.module.incision.weaver.site.SiteSelection
 import taboolib.module.incision.weaver.site.pattern.InsnStep
 import taboolib.module.incision.weaver.site.pattern.SitePattern
 import taboolib.module.incision.weaver.site.matcher.InsnStepMatcher
@@ -113,12 +123,13 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
             val sutureId = "${clazz.name}#$methodIdSuffix@$i"
             val built = buildEntries(sutureId, methodPriority, methodEnabled, clazz, instance, m)
             if (built.isEmpty()) continue
+            taboolib.module.incision.runtime.RuntimeProtocol.check(built)
 
-            for (e in built) TheatreDispatcher.register(e)
-            aggregateEntries += built
             val suture = SutureImpl(sutureId, built.map { it.target }.distinct(), holderKClass, built)
             try {
                 SurgeryRegistry.register(sutureId, suture)
+                for (e in built) TheatreDispatcher.register(e)
+                aggregateEntries += built
                 seenSutureIds += sutureId
             } catch (t: Trauma.Declaration.DuplicateId) {
                 Forensics.warn("@Surgeon 重复注册被跳过: $sutureId")
@@ -130,13 +141,28 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
         Forensics.debug("Surgeon 扫描: ${clazz.name} → ${seenSutureIds.size} suture / ${aggregateEntries.size} advice")
     }
 
-    private fun buildEntries(
+    internal fun buildEntries(
         id: String,
         priority: Int,
         enabled: Boolean,
         owner: ReflexClass,
         instance: Any,
         m: ClassMethod,
+    ): List<AdviceEntry> {
+        val operation = OperationAnnotations.types.any { m.isAnnotationPresent(it) }
+        val hasShare = m.parameter.any { it.isAnnotationPresent(Share::class.java) }
+        val entries = if (operation) {
+            OperationAnnotations.entries(id, priority, enabled, instance, owner.toClass().getDeclaredMethod(m.name, *m.parameterTypes))
+        } else SiteExtensions.entries(id, priority, enabled, owner, instance, m)
+            ?: buildLegacyEntries(id, priority, enabled, owner, instance, m, hasShare)
+        if (hasShare) entries.forEach { it.sharesInvocation = true }
+        if (!m.isAnnotationPresent(AdviceOrder::class.java)) return entries
+        val order = owner.toClass().getDeclaredMethod(m.name, *m.parameterTypes).getAnnotation(AdviceOrder::class.java)
+        return OperationAnnotations.ordered(entries, instance, order)
+    }
+
+    private fun buildLegacyEntries(
+        id: String, priority: Int, enabled: Boolean, owner: ReflexClass, instance: Any, m: ClassMethod, hasShare: Boolean,
     ): List<AdviceEntry> {
         val declaration = parseAdviceDeclaration(m) ?: return emptyList()
         // min/maxMatches 约束逻辑 pointcut 命中；KotlinTarget 产生的物理入口不应被重复计数。
@@ -152,7 +178,14 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
             Forensics.debug("@Surgeon pattern 未命中，跳过 advice: ${owner.name}#${m.name}")
             return emptyList()
         }
-        val handler: (Theatre) -> Any? = buildHandler(owner, instance, m)
+        // 旧单参入口仍走原来的处理器选择。只有显式扩展才需要解析额外的 Java 参数。
+        val extended = if (m.isAnnotationPresent(Slice::class.java) || m.isAnnotationPresent(MatchGroup::class.java) || m.parameter.any { it.isAnnotationPresent(Local::class.java) }) {
+            owner.toClass().getDeclaredMethod(m.name, *m.parameterTypes)
+        } else null
+        val selection = extended?.let { siteSelection(it, declaration.siteSpec) }.let { SiteExtensions.group(it, extended, declaration.siteSpec) }
+        val exact = extended ?: if (hasShare) owner.toClass().getDeclaredMethod(m.name, *m.parameterTypes) else null
+        if (hasShare && selection?.locals.isNullOrEmpty()) ShareSupport.validate(requireNotNull(exact))
+        val handler: (Theatre) -> Any? = buildHandler(owner, instance, m, exact, selection?.locals.orEmpty())
         val classLoader = owner.toClass().classLoader
         val cl = java.lang.ref.WeakReference(classLoader)
         // 若 InsnPattern steps 非空，把 OpcodeSeq 注入 siteSpec.pattern（recording 路径消费）。
@@ -179,7 +212,7 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
                 explicitResumeRequired = declaration.explicitResumeRequired,
                 sourceKind = "annotation",
                 aliasGroup = id,
-                siteSpec = siteSpecWithPattern?.copy(target = target, adviceId = entryId),
+                siteSpec = siteSpecWithPattern?.copy(target = target, adviceId = entryId)?.select(selection),
                 compiledPredicate = compiledPred,
                 predicateSource = declaration.where.ifBlank { null },
                 enabled = enabled,
@@ -502,13 +535,27 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
         return out.toList()
     }
 
-    /**
-     * 构建 handler —— 要求用户方法签名为 `fun(theatre: Theatre): R`。
-     */
-    private fun buildHandler(owner: ReflexClass, instance: Any, m: ClassMethod): (Theatre) -> Any? {
+    private fun siteSelection(method: java.lang.reflect.Method, site: SiteSpec?): SiteSelection {
+        require(site != null && site.offset == 0 && site.anchor != Anchor.HEAD) {
+            "@Slice / @Local 需要非 HEAD 的具体 Site，且 offset 必须为 0: $method"
+        }
+        require(method.parameterTypes.firstOrNull() == Theatre::class.java && !method.parameters[0].isAnnotationPresent(Local::class.java)) {
+            "首个参数必须为 Theatre 且不能标注 @Local: $method"
+        }
+        val bounds = method.getAnnotation(Slice::class.java)?.let {
+            toSiteSpec(it.from, site.kind) to toSiteSpec(it.to, site.kind)
+        }
+        val locals = SiteExtensions.locals(method, site)
+        return SiteSelection(bounds, locals)
+    }
+
+    private fun buildHandler(
+        owner: ReflexClass, instance: Any, m: ClassMethod,
+        extended: java.lang.reflect.Method?, locals: List<LocalSlot>,
+    ): (Theatre) -> Any? {
         val cls = owner.toClass()
         // 同名重载时必须精确选中 fun(Theatre)，不能按参数个数取第一个。
-        val jmethod = cls.declaredMethods.firstOrNull {
+        val jmethod = extended ?: cls.declaredMethods.firstOrNull {
             it.name == m.name && it.parameterCount == 1 && it.parameterTypes[0] == Theatre::class.java
         } ?: cls.declaredMethods.firstOrNull { !it.isBridge && it.name == m.name && it.parameterCount == 1 } ?: run {
             Forensics.warn("@Surgeon 无法定位方法 ${owner.name}#${m.name}，期望签名 fun(Theatre)")
@@ -517,13 +564,18 @@ class SurgeonScanner : ClassVisitor((-1).toByte()) {
         jmethod.isAccessible = true
         val ownerCtx = taboolib.common.TabooLib.activeContextOrNull()
         taboolib.module.incision.lifecycle.AutoHealHandler.bindPluginContext(ownerCtx)
+        fun invoke(theatre: Theatre): Any? {
+            if (locals.isNotEmpty()) return SiteExtensions.invoke(jmethod, instance, theatre, locals)
+            if (jmethod.parameterCount == 1) return jmethod.invoke(instance, theatre)
+            return jmethod.invoke(instance, theatre, *ShareSupport.args(jmethod))
+        }
         return { theatre ->
             try {
                 when {
-                    ownerCtx == null -> jmethod.invoke(instance, theatre)
+                    ownerCtx == null -> invoke(theatre)
                     ownerCtx.isClosed -> null
                     else -> taboolib.common.runtime.ScopedContext.callWith(ownerCtx) {
-                        jmethod.invoke(instance, theatre)
+                        invoke(theatre)
                     }
                 }
             } catch (e: java.lang.reflect.InvocationTargetException) {

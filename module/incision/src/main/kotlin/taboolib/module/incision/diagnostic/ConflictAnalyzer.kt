@@ -22,13 +22,50 @@ object ConflictAnalyzer {
 
     enum class Severity { ERROR, WARN, INFO }
 
+    enum class Policy { ALLOW, COMPOSE, WARN, REJECT, REPLACE, EXCLUSIVE }
+
+    /** Static overlap check. Pattern matches on actual bytecode are checked again by SiteWeaver. */
+    fun policy(a: AdviceEntry, b: AdviceEntry): Policy {
+        if (a.target != b.target) return Policy.ALLOW
+        if (a.sameOwner(b)) return Policy.REPLACE
+        if (a.kind == AdviceKind.EXCISE && b.kind == AdviceKind.EXCISE) return Policy.REJECT
+        if (a.kind == AdviceKind.EXCISE || b.kind == AdviceKind.EXCISE) {
+            val other = if (a.kind == AdviceKind.EXCISE) b else a
+            return if (other.kind == AdviceKind.LEAD || other.kind == AdviceKind.TRAIL) Policy.ALLOW else Policy.WARN
+        }
+        val x = a.siteSpec
+        val y = b.siteSpec
+        if (x != null && y != null) {
+            if (x.anchor != y.anchor || x.ownerPattern != y.ownerPattern || x.namePattern != y.namePattern ||
+                x.descPattern != y.descPattern || x.ordinal != y.ordinal || x.offset != y.offset ||
+                x.selection?.bounds != y.selection?.bounds) return Policy.ALLOW
+            if (a.kind == AdviceKind.BYPASS && b.kind == AdviceKind.BYPASS) {
+                return if (a.sourceKind == "operation-site" && b.sourceKind == "operation-site") Policy.COMPOSE else Policy.EXCLUSIVE
+            }
+            if (x.selection?.locals.orEmpty().any { l -> l.writable && y.selection?.locals.orEmpty().any { it.writable && it.slot == l.slot } }) return Policy.WARN
+            if (a.kind == AdviceKind.TRIM && b.kind == AdviceKind.BYPASS || b.kind == AdviceKind.TRIM && a.kind == AdviceKind.BYPASS) return Policy.WARN
+        }
+        return Policy.COMPOSE
+    }
+
+    internal fun validate(entries: List<AdviceEntry>, strict: Boolean) {
+        for (i in entries.indices) for (j in 0 until i) {
+            val a = entries[j]
+            val b = entries[i]
+            val policy = policy(a, b)
+            require(policy != Policy.REJECT && policy != Policy.EXCLUSIVE && !(strict && policy == Policy.WARN)) {
+                "[Incision] $policy ${a.target}: ${a.pluginName}:${a.id} vs ${b.pluginName}:${b.id}"
+            }
+        }
+    }
+
     /** 分析当前已注册 chain，返回所有报告。 */
     fun analyze(target: MethodCoordinate): List<Report> {
         val entries = TheatreDispatcher.findChain(target)?.list().orEmpty()
         if (entries.size < 2) return emptyList()
         val reports = mutableListOf<Report>()
         val excises = entries.filter { it.kind == AdviceKind.EXCISE }
-        val bypasses = entries.filter { it.kind == AdviceKind.BYPASS }
+        val bypasses = entries.filter { it.kind == AdviceKind.BYPASS && it.sourceKind != "operation-site" }
         if (excises.size > 1) {
             reports += Report(target, Severity.ERROR, "同一 target 有 ${excises.size} 个 @Excise — 仅允许一个", excises)
         }
