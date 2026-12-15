@@ -10,10 +10,19 @@ import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Type
 import org.objectweb.asm.Opcodes.ACC_PRIVATE
 import org.objectweb.asm.Opcodes.ACC_PUBLIC
 import org.objectweb.asm.Opcodes.ACC_STATIC
 import org.objectweb.asm.Opcodes.ALOAD
+import org.objectweb.asm.Opcodes.ARETURN
+import org.objectweb.asm.Opcodes.DUP
+import org.objectweb.asm.Opcodes.IADD
+import org.objectweb.asm.Opcodes.ICONST_1
+import org.objectweb.asm.Opcodes.ICONST_3
+import org.objectweb.asm.Opcodes.ILOAD
+import org.objectweb.asm.Opcodes.IMUL
+import org.objectweb.asm.Opcodes.INVOKEVIRTUAL
 import org.objectweb.asm.Opcodes.GETFIELD
 import org.objectweb.asm.Opcodes.ICONST_0
 import org.objectweb.asm.Opcodes.INVOKESPECIAL
@@ -44,6 +53,7 @@ import org.objectweb.asm.tree.MethodInsnNode
 class BodiesClassGeneratorTest {
 
     private val ownerInternal = "taboolib/module/incision/weaver/sample/SampleTarget"
+    private val getValueBody = BodiesClassGenerator.bodyMethodName("getValue", "()I")
 
     /**
      * 构造一个用于测试的目标类字节码：
@@ -134,8 +144,8 @@ class BodiesClassGeneratorTest {
             methodNames.any { it.contains('<') || it.contains('>') },
             "生成的 bodies 方法名不得包含 '<' '>'，实际: $methodNames"
         )
-        assertTrue(methodNames.contains("getValue\$body"), "普通方法应生成 getValue\$body，实际: $methodNames")
-        assertFalse(methodNames.contains("<init>\$body"), "绝不允许生成 <init>\$body")
+        assertTrue(methodNames.contains(getValueBody), "普通方法应生成 $getValueBody，实际: $methodNames")
+        assertFalse(methodNames.any { it.startsWith("<init>") }, "绝不允许生成 <init>\$body")
     }
 
     @Test
@@ -188,7 +198,7 @@ class BodiesClassGeneratorTest {
         val bodyClass = loader.define(readNode(bodyBytes!!).name.replace('/', '.'), bodyBytes)
         val target = targetClass.getConstructor(Int::class.javaPrimitiveType).newInstance(37)
 
-        val result = bodyClass.getMethod("getValue\$body", Any::class.java, Array<Any>::class.java)
+        val result = bodyClass.getMethod(getValueBody, Any::class.java, Array<Any>::class.java)
             .invoke(null, target, emptyArray<Any?>())
 
         assertEquals(37, result)
@@ -197,13 +207,103 @@ class BodiesClassGeneratorTest {
     // ===== 行为基线：静态方法目标被忽略、空目标返回 null =====
 
     @Test
-    @DisplayName("静态方法作为目标被忽略（static 方法无 self，不生成 body）")
-    fun staticMethodTargetIsIgnored() {
-        val bytes = generate(
-            buildSampleTargetBytes(),
-            targetMethods = setOf("staticHelper" to "()I")
+    @DisplayName("静态方法生成 body：无 self、参数从 slot 2 起映射，可实际执行")
+    fun staticMethodTargetGeneratesExecutableBody() {
+        val targetBytes = buildSampleTargetBytes()
+        val bytes = generate(targetBytes, targetMethods = setOf("staticHelper" to "()I"))
+        assertNotNull(bytes, "静态方法应生成 body，proceed() 才能调用原逻辑")
+        val loader = ByteClassLoader()
+        loader.define(ownerInternal.replace('/', '.'), targetBytes)
+        val bodyClass = loader.define(readNode(bytes!!).name.replace('/', '.'), bytes)
+        val body = bodyClass.getMethod(BodiesClassGenerator.bodyMethodName("staticHelper", "()I"), Any::class.java, Array<Any>::class.java)
+        assertEquals(0, body.invoke(null, null, emptyArray<Any?>()))
+    }
+
+    // ===== 宿主 private 方法调用 / super 调用 =====
+
+    class PrivateCallFixture(private var base: Int) {
+        var calls = 0
+        private fun bump(step: Int): Int { calls += step; return calls }
+        private fun label(prefix: String, n: Long, flag: Boolean): String = "$prefix:$n:$flag:$base"
+        private fun fail(): Nothing = throw java.io.IOException("checked-$base")
+        fun measure(s: String): Int { bump(2); return base + s.length }
+        fun describe(n: Long): String = label("d", n * 2, n > 0)
+        fun explode(): Int { if (base > 0) fail(); return 0 }
+        companion object {
+            @JvmStatic private fun twice(x: Int) = x * 2
+            @JvmStatic fun staticCalc(x: Int, y: Long): Long = twice(x) + y
+        }
+    }
+
+    private fun fixtureBytes(cls: Class<*>): ByteArray =
+        cls.getResourceAsStream("/" + cls.name.replace('.', '/') + ".class")!!.use { it.readBytes() }
+
+    private fun bodyOf(cls: Class<*>, name: String, desc: String): java.lang.reflect.Method {
+        val owner = cls.name.replace('.', '/')
+        val bytes = BodiesClassGenerator.generate(fixtureBytes(cls), owner, setOf(name to desc), owner + "\$\$IncisionBodies\$" + name)
+        assertNotNull(bytes, "$name$desc 应生成 body")
+        // 伴生类定义在宿主所在 loader 的子 loader 中，可解析宿主类型但不是 nestmate，与运行期一致。
+        val bodyClass = ByteClassLoader().define(readNode(bytes!!).name.replace('/', '.'), bytes)
+        return bodyClass.getMethod(BodiesClassGenerator.bodyMethodName(name, desc), Any::class.java, Array<Any>::class.java)
+    }
+
+    @Test
+    @DisplayName("调用宿主 private 方法的 body 经 Bridge 反射转发，可实际执行且副作用正确")
+    fun privateMethodCallIsForwardedThroughBridge() {
+        val fx = PrivateCallFixture(100)
+        val measure = bodyOf(PrivateCallFixture::class.java, "measure", "(Ljava/lang/String;)I")
+        assertEquals(103, measure.invoke(null, fx, arrayOf<Any?>("abc")))
+        assertEquals(2, fx.calls, "private bump(int) 的副作用必须生效")
+
+        val describe = bodyOf(PrivateCallFixture::class.java, "describe", "(J)Ljava/lang/String;")
+        assertEquals("d:10:true:100", describe.invoke(null, fx, arrayOf<Any?>(5L)), "long/boolean/引用混合参数")
+
+        val bytes = BodiesClassGenerator.generate(
+            fixtureBytes(PrivateCallFixture::class.java), Type.getInternalName(PrivateCallFixture::class.java),
+            setOf("measure" to "(Ljava/lang/String;)I"),
+        )!!
+        val calls = readNode(bytes).methods.flatMap { it.instructions.toArray().toList() }.filterIsInstance<MethodInsnNode>()
+        assertTrue(calls.any { it.owner == "io/izzel/incision/bridge/IncisionBridge" && it.name == BodiesClassGenerator.ACCESS_INVOKE })
+        assertFalse(calls.any { it.opcode == INVOKESPECIAL && it.name == "bump" }, "不得保留对 private 方法的直接 INVOKESPECIAL")
+    }
+
+    @Test
+    @DisplayName("private 方法抛出的受检异常原样透传，不被包装")
+    fun privateMethodExceptionIsPropagatedUnwrapped() {
+        val explode = bodyOf(PrivateCallFixture::class.java, "explode", "()I")
+        val thrown = runCatching { explode.invoke(null, PrivateCallFixture(7), emptyArray<Any?>()) }.exceptionOrNull()
+        val cause = (thrown as? java.lang.reflect.InvocationTargetException)?.targetException
+        assertTrue(cause is java.io.IOException, "应透传原始 IOException，实际: $cause")
+        assertEquals("checked-7", cause!!.message)
+    }
+
+    @Test
+    @DisplayName("静态方法调用 private static 方法可执行")
+    fun staticBodyCallingPrivateStatic() {
+        val body = bodyOf(PrivateCallFixture::class.java, "staticCalc", "(IJ)J")
+        assertEquals(2L * 4 + 5, body.invoke(null, null, arrayOf<Any?>(4, 5L)))
+    }
+
+    @Test
+    @DisplayName("旧版 Bridge 不支持 accessInvoke 时，含 private 调用的 body 跳过生成")
+    fun privateCallSkippedWhenBridgeLacksAccessInvoke() {
+        val bytes = BodiesClassGenerator.generate(
+            fixtureBytes(PrivateCallFixture::class.java), Type.getInternalName(PrivateCallFixture::class.java),
+            setOf("measure" to "(Ljava/lang/String;)I"), privateInvokeSupported = false,
         )
-        assertNull(bytes, "静态方法不应生成 body")
+        assertNull(bytes)
+    }
+
+    open class SuperBase { open fun value(): Int = 1 }
+    class SuperChild : SuperBase() { override fun value(): Int = super.value() + 1 }
+
+    @Test
+    @DisplayName("super 调用无法在 side-car 中还原，仍跳过生成")
+    fun superCallStillSkipped() {
+        val bytes = BodiesClassGenerator.generate(
+            fixtureBytes(SuperChild::class.java), Type.getInternalName(SuperChild::class.java), setOf("value" to "()I"),
+        )
+        assertNull(bytes)
     }
 
     @Test
@@ -226,13 +326,148 @@ class BodiesClassGeneratorTest {
             node.name.endsWith("\$\$IncisionBodies"),
             "bodies 类名应以 \$\$IncisionBodies 结尾，实际: ${node.name}"
         )
-        val body = node.methods.first { it.name == "getValue\$body" }
+        val body = node.methods.first { it.name == getValueBody }
         // 统一 body 描述符 (Object, Object[]) -> Object
         assertTrue(
             body.desc == "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
             "body 描述符应为统一签名，实际: ${body.desc}"
         )
         assertTrue(body.access and ACC_STATIC != 0, "body 方法应为 static")
+    }
+
+    // ===== Issue #740：同名重载必须生成互不冲突的 body 入口 =====
+
+    private val overloadOwner = "taboolib/module/incision/weaver/sample/Overloads"
+
+    /**
+     * 构造：
+     * - `public int intCalls; public int textCalls;`
+     * - `measure(I)I`：intCalls++; return value * 3
+     * - `measure(Ljava/lang/String;)Ljava/lang/String;`：textCalls++; return "<" + value + ">"
+     */
+    private fun buildOverloadBytes(): ByteArray {
+        val cw = ClassWriter(ClassWriter.COMPUTE_FRAMES or ClassWriter.COMPUTE_MAXS)
+        cw.visit(V1_8, ACC_PUBLIC, overloadOwner, null, "java/lang/Object", null)
+        cw.visitField(ACC_PUBLIC, "intCalls", "I", null, null).visitEnd()
+        cw.visitField(ACC_PUBLIC, "textCalls", "I", null, null).visitEnd()
+        cw.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null).apply {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false)
+            visitInsn(RETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitMethod(ACC_PUBLIC, "measure", "(I)I", null, null).apply {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitInsn(DUP)
+            visitFieldInsn(GETFIELD, overloadOwner, "intCalls", "I")
+            visitInsn(ICONST_1)
+            visitInsn(IADD)
+            visitFieldInsn(PUTFIELD, overloadOwner, "intCalls", "I")
+            visitVarInsn(ILOAD, 1)
+            visitInsn(ICONST_3)
+            visitInsn(IMUL)
+            visitInsn(IRETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitMethod(ACC_PUBLIC, "measure", "(Ljava/lang/String;)Ljava/lang/String;", null, null).apply {
+            visitCode()
+            visitVarInsn(ALOAD, 0)
+            visitInsn(DUP)
+            visitFieldInsn(GETFIELD, overloadOwner, "textCalls", "I")
+            visitInsn(ICONST_1)
+            visitInsn(IADD)
+            visitFieldInsn(PUTFIELD, overloadOwner, "textCalls", "I")
+            visitLdcInsn("<")
+            visitVarInsn(ALOAD, 1)
+            visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;", false)
+            visitLdcInsn(">")
+            visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;", false)
+            visitInsn(ARETURN)
+            visitMaxs(0, 0)
+            visitEnd()
+        }
+        cw.visitEnd()
+        return cw.toByteArray()
+    }
+
+    @Test
+    @DisplayName("同名重载生成两个可加载、可反射解析且互不干扰的 body 入口")
+    fun overloadsProduceDistinctLoadableBodies() {
+        val targetBytes = buildOverloadBytes()
+        val intDesc = "(I)I"
+        val textDesc = "(Ljava/lang/String;)Ljava/lang/String;"
+        val bodyBytes = BodiesClassGenerator.generate(
+            targetBytes, overloadOwner, setOf("measure" to intDesc, "measure" to textDesc)
+        )
+        assertNotNull(bodyBytes)
+        val names = readNode(bodyBytes!!).methods.map { it.name }
+        assertEquals(2, names.toSet().size, "两个重载的 body 方法名必须不同，实际: $names")
+
+        val loader = ByteClassLoader()
+        val targetClass = loader.define(overloadOwner.replace('/', '.'), targetBytes)
+        val bodyClass = assertDoesNotThrow<Class<*>> {
+            loader.define(readNode(bodyBytes).name.replace('/', '.'), bodyBytes)
+        }
+        val target = targetClass.getConstructor().newInstance()
+        val intBody = bodyClass.getMethod(
+            BodiesClassGenerator.bodyMethodName("measure", intDesc), Any::class.java, Array<Any>::class.java
+        )
+        val textBody = bodyClass.getMethod(
+            BodiesClassGenerator.bodyMethodName("measure", textDesc), Any::class.java, Array<Any>::class.java
+        )
+
+        assertEquals(21, intBody.invoke(null, target, arrayOf<Any?>(7)))
+        assertEquals(1, targetClass.getField("intCalls").getInt(target))
+        assertEquals(0, targetClass.getField("textCalls").getInt(target))
+
+        assertEquals("<replacement>", textBody.invoke(null, target, arrayOf<Any?>("replacement")))
+        assertEquals(1, targetClass.getField("intCalls").getInt(target))
+        assertEquals(1, targetClass.getField("textCalls").getInt(target))
+    }
+
+    @Test
+    @DisplayName("bodyMethodName 对不同描述符一一对应且为合法 JVM 方法名")
+    fun bodyMethodNameIsInjectiveAndLegal() {
+        val descs = listOf(
+            "(I)I", "(Ljava/lang/String;)Ljava/lang/String;", "([I)V", "([[Ljava/lang/Object;J)V",
+            "(La_b/C;)V", "(La/b_C;)V", "(La_Sb;)V", "(La/b;)V",
+        )
+        val names = descs.map { BodiesClassGenerator.bodyMethodName("m", it) }
+        assertEquals(descs.size, names.toSet().size, "编码必须可区分: $names")
+        names.forEach { n ->
+            assertFalse(n.any { it in ".;[/<>" }, "非法方法名字符: $n")
+        }
+    }
+
+    @Test
+    @DisplayName("loaderTag 对不同 loader 唯一、对同一 loader 稳定")
+    fun loaderTagIsUniquePerLoader() {
+        val loaders = (0 until 2000).map { object : ClassLoader(null) {} }
+        val tags = loaders.map { BridgeClassLoader.loaderTag(it) }
+        assertEquals(loaders.size, tags.toSet().size)
+        assertEquals(tags[0], BridgeClassLoader.loaderTag(loaders[0]))
+    }
+
+    @Test
+    @DisplayName("内容摘要：方法体不变则相同，改变则不同；不受同类其他方法影响")
+    fun contentDigestTracksOnlyTargetMethod() {
+        val base = buildSampleTargetBytes()
+        val d1 = BodiesClassGenerator.contentDigest(base, ownerInternal, "getValue", "()I")
+        assertEquals(d1, BodiesClassGenerator.contentDigest(buildSampleTargetBytes(), ownerInternal, "getValue", "()I"))
+        // 修改另一个方法（staticHelper）不影响 getValue 的摘要
+        val node = readNode(base)
+        node.methods.first { it.name == "staticHelper" }.instructions.insert(org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.NOP))
+        val changedOther = ClassWriter(0).also { node.accept(it) }.toByteArray()
+        assertEquals(d1, BodiesClassGenerator.contentDigest(changedOther, ownerInternal, "getValue", "()I"))
+        // 修改目标方法则摘要变化
+        val node2 = readNode(base)
+        node2.methods.first { it.name == "getValue" }.instructions.insert(org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.NOP))
+        val changedSelf = ClassWriter(0).also { node2.accept(it) }.toByteArray()
+        assertFalse(d1 == BodiesClassGenerator.contentDigest(changedSelf, ownerInternal, "getValue", "()I"))
     }
 
     // ===== 工具 =====

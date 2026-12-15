@@ -74,7 +74,13 @@ public final class ModuleLoader {
             {"org.tabooproject.reflex", "reflex", REFLEX_VERSION, "taboolib"},
             {"org.tabooproject.reflex", "analyser", REFLEX_VERSION, "taboolib"},
             {"org.ow2.asm", "asm", ASM_VERSION, "central"},
-            {"org.ow2.asm", "asm-commons", ASM_VERSION, "central"}
+            // 与 6.3 PrimitiveLoader 对齐挂载 ASM 全家：asm-commons 依赖 tree API，incision 织入直接使用
+            // ClassNode / MethodNode（asm-tree）与 Analyzer 校验（asm-analysis），诊断输出使用 asm-util。
+            // 缺失任一会在运行期 NoClassDefFoundError: taboolib/deps/org/objectweb/asm/tree/...。
+            {"org.ow2.asm", "asm-tree", ASM_VERSION, "central"},
+            {"org.ow2.asm", "asm-analysis", ASM_VERSION, "central"},
+            {"org.ow2.asm", "asm-commons", ASM_VERSION, "central"},
+            {"org.ow2.asm", "asm-util", ASM_VERSION, "central"}
     };
 
     /**

@@ -81,8 +81,8 @@ public final class IncisionBridge {
      * 此处不能使用匿名 ClassValue 子类，因为 bootstrap 注入协议只复制 IncisionBridge.class，
      * 任何 IncisionBridge$1.class 都会让 canonical 类初始化失败。
      */
-    private static final Map<Class<?>, WeakReference<ConcurrentHashMap<String, Field>>> accessFields =
-        Collections.synchronizedMap(new WeakHashMap<Class<?>, WeakReference<ConcurrentHashMap<String, Field>>>());
+    private static final Map<Class<?>, WeakReference<ConcurrentHashMap<String, Object>>> accessFields =
+        Collections.synchronizedMap(new WeakHashMap<Class<?>, WeakReference<ConcurrentHashMap<String, Object>>>());
 
     /**
      * 供 weaver 注入的 INVOKESTATIC 目标。
@@ -193,26 +193,97 @@ public final class IncisionBridge {
         accessFieldSet(null, ownerClass, fieldName, fieldDesc, value);
     }
 
+    /**
+     * Side-car body 调用宿主 private 方法（实例方法传 receiver，静态方法传 null）。
+     *
+     * side-car 不是宿主 nestmate，无法直接 INVOKESPECIAL/INVOKESTATIC 私有方法；这里以反射转发，
+     * 原方法抛出的异常（含受检异常）原样透传，不包装为 InvocationTargetException，保持 proceed() 的异常语义。
+     */
+    public static Object accessInvoke(Object receiver, Class<?> ownerClass, String methodName, String methodDesc, Object[] args) {
+        Method method;
+        try {
+            method = resolveAccessMethod(ownerClass, methodName, methodDesc);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Incision method resolve failed: " + ownerClass.getName() + "." + methodName + methodDesc, t);
+        }
+        try {
+            return method.invoke(receiver, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw IncisionBridge.<RuntimeException>sneakyThrow(e.getCause() != null ? e.getCause() : e);
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("Incision method invoke failed: " + ownerClass.getName() + "." + methodName + methodDesc, e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneakyThrow(Throwable t) throws T {
+        throw (T) t;
+    }
+
+    private static Method resolveAccessMethod(Class<?> ownerClass, String methodName, String methodDesc) throws NoSuchMethodException {
+        String key = "()" + methodName + methodDesc;
+        ConcurrentHashMap<String, Object> members = accessMembers(ownerClass);
+        Object cached = members.get(key);
+        if (cached instanceof Method) return (Method) cached;
+        for (Method candidate : ownerClass.getDeclaredMethods()) {
+            if (!candidate.getName().equals(methodName) || !methodDesc.equals(descriptorOf(candidate))) continue;
+            candidate.setAccessible(true);
+            Object previous = members.putIfAbsent(key, candidate);
+            return previous instanceof Method ? (Method) previous : candidate;
+        }
+        throw new NoSuchMethodException(ownerClass.getName() + '.' + methodName + methodDesc);
+    }
+
+    private static String descriptorOf(Method method) {
+        StringBuilder sb = new StringBuilder("(");
+        for (Class<?> p : method.getParameterTypes()) appendDescriptor(sb, p);
+        sb.append(')');
+        appendDescriptor(sb, method.getReturnType());
+        return sb.toString();
+    }
+
+    private static void appendDescriptor(StringBuilder sb, Class<?> type) {
+        while (type.isArray()) {
+            sb.append('[');
+            type = type.getComponentType();
+        }
+        if (type == Void.TYPE) sb.append('V');
+        else if (type == Integer.TYPE) sb.append('I');
+        else if (type == Long.TYPE) sb.append('J');
+        else if (type == Boolean.TYPE) sb.append('Z');
+        else if (type == Byte.TYPE) sb.append('B');
+        else if (type == Character.TYPE) sb.append('C');
+        else if (type == Short.TYPE) sb.append('S');
+        else if (type == Float.TYPE) sb.append('F');
+        else if (type == Double.TYPE) sb.append('D');
+        else sb.append('L').append(type.getName().replace('.', '/')).append(';');
+    }
+
+    /** 字段与方法共用同一张弱键缓存；方法键以 "()" 前缀区分，字段名不可能以括号开头。 */
+    private static ConcurrentHashMap<String, Object> accessMembers(Class<?> ownerClass) {
+        synchronized (accessFields) {
+            WeakReference<ConcurrentHashMap<String, Object>> reference = accessFields.get(ownerClass);
+            ConcurrentHashMap<String, Object> members = reference == null ? null : reference.get();
+            if (members == null) {
+                members = new ConcurrentHashMap<String, Object>();
+                accessFields.put(ownerClass, new WeakReference<ConcurrentHashMap<String, Object>>(members));
+            }
+            return members;
+        }
+    }
+
     private static Field resolveAccessField(Class<?> ownerClass, String fieldName, String fieldDesc) throws NoSuchFieldException {
         String key = fieldName + ':' + fieldDesc;
-        ConcurrentHashMap<String, Field> fields;
-        synchronized (accessFields) {
-            WeakReference<ConcurrentHashMap<String, Field>> reference = accessFields.get(ownerClass);
-            fields = reference == null ? null : reference.get();
-            if (fields == null) {
-                fields = new ConcurrentHashMap<String, Field>();
-                accessFields.put(ownerClass, new WeakReference<ConcurrentHashMap<String, Field>>(fields));
-            }
-        }
-        Field cached = fields.get(key);
-        if (cached != null) return cached;
+        ConcurrentHashMap<String, Object> fields = accessMembers(ownerClass);
+        Object cached = fields.get(key);
+        if (cached instanceof Field) return (Field) cached;
         Class<?> cursor = ownerClass;
         while (cursor != null) {
             try {
                 Field field = cursor.getDeclaredField(fieldName);
                 field.setAccessible(true);
-                Field previous = fields.putIfAbsent(key, field);
-                return previous == null ? field : previous;
+                Object previous = fields.putIfAbsent(key, field);
+                return previous instanceof Field ? (Field) previous : field;
             } catch (NoSuchFieldException ignored) {
                 cursor = cursor.getSuperclass();
             }

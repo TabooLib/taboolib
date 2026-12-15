@@ -8,6 +8,7 @@ import org.objectweb.asm.commons.AdviceAdapter
 import org.objectweb.asm.tree.ClassNode
 import org.objectweb.asm.tree.LdcInsnNode
 import org.objectweb.asm.tree.MethodInsnNode
+import taboolib.module.incision.api.DescriptorCodec
 import taboolib.module.incision.api.MethodCoordinate
 import taboolib.module.incision.cache.IncisionCache
 import taboolib.module.incision.diagnostic.Forensics
@@ -16,6 +17,9 @@ import taboolib.module.incision.loader.JvmtiBackend
 import taboolib.module.incision.remap.NameResolver
 import taboolib.module.incision.remap.RemapRouter
 import taboolib.module.incision.runtime.AdviceKind
+import taboolib.module.incision.runtime.BodiesBindings
+import taboolib.module.incision.runtime.CanonicalBridge
+import taboolib.module.incision.runtime.TheatreDispatcher
 import taboolib.module.incision.weaver.site.SiteSpec
 import java.io.File
 
@@ -74,7 +78,7 @@ class Scalpel(
             // Paper/CraftBukkit 自带的 relocated 依赖名称，并在 retransform 后污染运行中的类。
             reader.accept(visitor, ClassReader.EXPAND_FRAMES)
             val bytes = writer.toByteArray()
-            generateAndRegisterBodies(owner, bodySourceBytes, targets)
+            generateAndRegisterBodies(owner, bodySourceBytes, expandBodyTargets(bodySourceBytes, targets))
             devDumpIfEnabled(owner, sourceBytes, bytes)
             bytes
         } catch (t: Throwable) {
@@ -242,55 +246,126 @@ class Scalpel(
 
     private val bodyKinds = setOf(AdviceKind.SPLICE, AdviceKind.EXCISE, AdviceKind.BYPASS)
 
+    /**
+     * 把需要原方法体的目标展开为类中实际存在的具体重载。
+     * 通配声明（如 `measure(*)`）必须为每个命中的重载分别生成 body，并按具体签名绑定。
+     */
+    private fun expandBodyTargets(bytes: ByteArray, targets: List<AdviceTargetSpec>): List<AdviceTargetSpec> {
+        val bodyTargets = targets.filter { it.kinds.any { k -> k in bodyKinds } }
+        if (bodyTargets.none { DescriptorCodec.isPattern(it.target.descriptor) }) return bodyTargets
+        val node = ClassNode(Opcodes.ASM9)
+        ClassReader(bytes).accept(node, ClassReader.SKIP_CODE)
+        val out = LinkedHashMap<MethodCoordinate, MutableSet<AdviceKind>>()
+        for (spec in bodyTargets) {
+            for (method in node.methods) {
+                if (method.name != spec.target.name || !DescriptorCodec.matchesPattern(spec.target.descriptor, method.desc)) continue
+                out.getOrPut(MethodCoordinate(node.name, method.name, method.desc)) { mutableSetOf() }.addAll(spec.kinds)
+            }
+        }
+        return out.map { (coord, kinds) -> AdviceTargetSpec(coord, kinds) }
+    }
+
+    /**
+     * 为本次织入计划中需要原方法体的每个重载准备伴生类，并以 owner 为单位整体更新绑定。
+     *
+     * 按 6.5 共享运行时“只加载一份”的思路，伴生类**按方法、按内容寻址**：
+     * `Owner$$IncisionBodies$<方法 body 摘要>`。同一方法体在多个插件、多次安装（含 `scoped {}`
+     * 反复 install/heal、分批安装其他重载）之间复用同一个类，只有方法体真正变化（如新增 Site）时才定义新类。
+     * 这避免了按整套计划分代时“任一重载变化即重建全部 body”，以及 JVMTI 定义在目标 loader 中
+     * 无法卸载的旧类随计划组合数增长。
+     *
+     * 失败的方法保留上一代绑定，其余方法照常更新。
+     */
     private fun generateAndRegisterBodies(
         owner: String,
         originalBytes: ByteArray,
         targets: List<AdviceTargetSpec>,
     ) {
-        val spliceMethods: Set<Pair<String, String>> = targets
-            .filter { it.kinds.any { k -> k in bodyKinds } }
-            .map { it.target.name to it.target.descriptor }
-            .toSet()
-        if (spliceMethods.isEmpty()) return
-        val bodiesName = BridgeClassLoader.bodiesClassName(owner)
         val targetLoader = currentTransformLoader.get()
-        if (targetLoader != null && isClassDefined(bodiesName, targetLoader)) return
-        if (targetLoader == null && BridgeClassLoader.INSTANCE.hasBodies(bodiesName)) return
+        val methods = targets
+            .filter { it.kinds.any { k -> k in bodyKinds } }
+            .map { it.target }
+            .distinct()
+        val bindings = LinkedHashMap<String, String>()
+        if (methods.isNotEmpty()) {
+            // 整个类只解析两次（摘要用 / 生成用），不随重载数线性增长；生成节点按需惰性解析。
+            val source = BodySource(owner, originalBytes, targetLoader)
+            for (target in methods) {
+                val signature = target.signature
+                val bodiesName = try {
+                    prepareBody(source, target)
+                } catch (t: Throwable) {
+                    Forensics.error("Bodies 准备失败: $signature — ${t.message}", t)
+                    // 保留上一代有效绑定，已安装的 proceed() 不因本次失败断链。
+                    BodiesBindings.lookup(targetLoader, owner, signature)
+                }
+                if (bodiesName != null) bindings[signature] = bodiesName
+            }
+        }
+        BodiesBindings.bindOwner(targetLoader, owner, bindings)
+    }
+
+    /** 单次织入内共享的伴生类生成上下文。 */
+    private inner class BodySource(val owner: String, val bytes: ByteArray, val loader: ClassLoader?) {
+        val digestNode by lazy { BodiesClassGenerator.parseForDigest(bytes) }
+        val generateNode by lazy { BodiesClassGenerator.parseForGenerate(bytes) }
+        private var delegatesRegistered = false
+
+        fun onBridgeUse() {
+            if (delegatesRegistered) return
+            registerDelegates(loader)
+            delegatesRegistered = true
+        }
+
+        private val privateInvokeSupported by lazy { CanonicalBridge.supportsAccessInvoke() }
+
+        fun generate(target: MethodCoordinate, className: String): ByteArray? =
+            BodiesClassGenerator.generate(
+                generateNode, owner, setOf(target.name to target.descriptor), className.replace('.', '/'), privateInvokeSupported
+            )
+    }
+
+    /** 准备单个方法的伴生类；返回其类名，方法不可生成 body（构造器、含 super 调用等）时返回 null。 */
+    private fun prepareBody(source: BodySource, target: MethodCoordinate): String? {
+        val owner = source.owner
+        val targetLoader = source.loader
+        val digest = BodiesClassGenerator.contentDigest(source.digestNode, owner, target.name, target.descriptor) ?: return null
+        val targetName = BridgeClassLoader.bodiesClassName(owner, digest)
+        // BridgeClassLoader 全局按类名索引：同一 owner 名在热重载后属于新的 defining loader，
+        // 名字中需加入 loader 的唯一标识，避免复用链接旧 owner 类的伴生类。目标 loader 内定义时 JVM 已按 loader 隔离命名空间。
+        val bridgeName = targetLoader?.let { targetName + "\$" + BridgeClassLoader.loaderTag(it) } ?: targetName
+        if (targetLoader != null && isClassDefined(targetName, targetLoader)) return targetName
+        if (BridgeClassLoader.INSTANCE.hasBodies(bridgeName)) {
+            source.onBridgeUse()
+            return bridgeName
+        }
         // 调用方已经从 JVM 基线重建完整 active plan；这里必须保留其 Site 结果，不能再从
         // original cache 取回未织入版本，否则 Splice.proceed() 会跳过同一方法上的 Site。
-        val sourceBytes = originalBytes
-        val bodiesBytes = try {
-            BodiesClassGenerator.generate(sourceBytes, owner, spliceMethods)
-        } catch (t: Throwable) {
-            Forensics.error("BodiesClassGenerator.generate failed: $owner — ${t.message}", t)
-            null
+        if (targetLoader != null && JvmtiBackend.available()) {
+            val bytes = source.generate(target, targetName) ?: return null
+            if (defineBodiesInTargetLoader(targetName, bytes, targetLoader)) {
+                // 开发 dump 同时保留 side-car 产物；跨 ClassLoader 的 proceed/Site 问题否则无法从
+                // 主类 after.class 判断实际执行的方法体。
+                devDumpIfEnabled(targetName, source.bytes, bytes)
+                Forensics.debug("Bodies class defined in target loader: $targetName loader=${targetLoader.javaClass.name}")
+                return targetName
+            }
+            // 并发织入时另一线程可能刚好定义成功，此时复用而不是退回 Bridge 再定义一份。
+            if (isClassDefined(targetName, targetLoader)) return targetName
         }
-        if (bodiesBytes == null) return
-        // 开发 dump 同时保留 side-car 产物；跨 ClassLoader 的 proceed/Site 问题否则无法从
-        // 主类 after.class 判断实际执行的方法体。
-        devDumpIfEnabled(bodiesName, sourceBytes, bodiesBytes)
-        try {
-            if (targetLoader != null && defineBodiesInTargetLoader(bodiesName, bodiesBytes, targetLoader)) {
-                Forensics.debug("Bodies class defined in target loader: $bodiesName loader=${targetLoader.javaClass.name}")
-                return
-            }
-            if (BridgeClassLoader.INSTANCE.hasBodies(bodiesName)) return
-            BridgeClassLoader.INSTANCE.defineBodies(bodiesName, bodiesBytes, targetLoader)
-            // 注册能解析目标类的 ClassLoader 为 delegate
-            // contextClassLoader 不一定是插件 CL，所以多注册几个来源
-            targetLoader?.let {
-                BridgeClassLoader.INSTANCE.registerDelegate(it)
-            }
-            Thread.currentThread().contextClassLoader?.let {
-                BridgeClassLoader.INSTANCE.registerDelegate(it)
-            }
-            Scalpel::class.java.classLoader?.let {
-                BridgeClassLoader.INSTANCE.registerDelegate(it)
-            }
-            Forensics.debug("Bodies class defined: $bodiesName")
-        } catch (t: Throwable) {
-            Forensics.error("Bodies class define failed: $bodiesName — ${t.message}", t)
-        }
+        val bytes = source.generate(target, bridgeName) ?: return null
+        devDumpIfEnabled(bridgeName, source.bytes, bytes)
+        BridgeClassLoader.INSTANCE.defineBodies(bridgeName, bytes, targetLoader)
+        source.onBridgeUse()
+        Forensics.debug("Bodies class defined: $bridgeName")
+        return bridgeName
+    }
+
+    /** 注册能解析目标类的 ClassLoader 为 delegate；contextClassLoader 不一定是插件 CL，所以多注册几个来源。 */
+    private fun registerDelegates(targetLoader: ClassLoader?) {
+        targetLoader?.let { BridgeClassLoader.INSTANCE.registerDelegate(it) }
+        Thread.currentThread().contextClassLoader?.let { BridgeClassLoader.INSTANCE.registerDelegate(it) }
+        Scalpel::class.java.classLoader?.let { BridgeClassLoader.INSTANCE.registerDelegate(it) }
     }
 
     private fun defineBodiesInTargetLoader(binaryName: String, bytes: ByteArray, targetLoader: ClassLoader): Boolean {
@@ -312,11 +387,8 @@ class Scalpel(
         }
     }
 
-    private fun matchesDesc(pattern: String, actual: String): Boolean {
-        if (pattern == actual) return true
-        if (pattern == "(*)" || pattern == "(*)V" || pattern == "()*") return true
-        return false
-    }
+    /** 织入、Site、伴生方法体与 dispatcher 共用 [DescriptorCodec.matchesPattern]，保证通配声明命中同一组重载。 */
+    private fun matchesDesc(pattern: String, actual: String): Boolean = DescriptorCodec.matchesPattern(pattern, actual)
 
     /** 方法键必须包含 descriptor，同名重载之间不能共享“已织入”判断。 */
     private data class MethodKey(val name: String, val descriptor: String)
@@ -343,10 +415,10 @@ class Scalpel(
         ClassReader(bytes).accept(node, ClassReader.SKIP_DEBUG)
         val result = mutableMapOf<MethodKey, MutableSet<EntryPhase>>()
         for (method in node.methods) {
-            val signatures = targets.asSequence()
-                .filter { it.target.name == method.name && matchesEntryDescriptor(it.target.descriptor, method.desc) }
-                .map { it.target.signature }
-                .toSet()
+            val matched = targets.filter { it.target.name == method.name && matchesEntryDescriptor(it.target.descriptor, method.desc) }
+            // 当前版本写入具体重载签名；旧版本可能写入声明（通配）签名，两者都视为已有入口。
+            val signatures = (matched.map { it.target.signature } +
+                if (matched.isEmpty()) emptyList() else listOf("${node.name}.${method.name}${method.desc}")).toSet()
             if (signatures.isEmpty()) continue
             for (instruction in method.instructions) {
                 if (instruction !is MethodInsnNode ||
@@ -382,17 +454,7 @@ class Scalpel(
         else -> null
     }
 
-    private fun matchesEntryDescriptor(pattern: String, actual: String): Boolean {
-        if (pattern == actual || pattern == "(*)" || pattern == "(*)V" || pattern == "()*") return true
-        val patternClose = pattern.indexOf(')')
-        val actualClose = actual.indexOf(')')
-        if (!pattern.startsWith('(') || patternClose < 0 || !actual.startsWith('(') || actualClose < 0) return false
-        val argsMatch = pattern.substring(1, patternClose) == "*" ||
-            pattern.substring(1, patternClose) == actual.substring(1, actualClose)
-        val returnMatch = pattern.substring(patternClose + 1) == "*" ||
-            pattern.substring(patternClose + 1) == actual.substring(actualClose + 1)
-        return argsMatch && returnMatch
-    }
+    private fun matchesEntryDescriptor(pattern: String, actual: String): Boolean = DescriptorCodec.matchesPattern(pattern, actual)
 
     private class RemapperBridge(val r: NameResolver) : org.objectweb.asm.commons.Remapper() {
         override fun map(internalName: String): String = r.resolveOwner(internalName)
@@ -416,11 +478,17 @@ class Scalpel(
 
         override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor {
             val base = super.visitMethod(access, name, descriptor, signature, exceptions)
-            val matching = targets.filter { matchesDescriptor(it.target.descriptor, descriptor) && it.target.name == name }
+            val matching = targets.filter { it.target.name == name && DescriptorCodec.matchesPattern(it.target.descriptor, descriptor) }
             if (matching.isEmpty()) return base
             val mergedKinds = mutableSetOf<AdviceKind>()
             for (s in matching) mergedKinds.addAll(s.kinds)
-            val mergedSpec = AdviceTargetSpec(matching.first().target, mergedKinds, matching.flatMap { it.sites })
+            // 入口签名必须是当前重载的具体坐标：通配声明会命中多个重载，若写入通配签名，
+            // 所有重载共用一个 dispatch key，proceed() 无法区分应调用哪个原方法体。
+            val concrete = MethodCoordinate(className, name, descriptor)
+            if (matching.any { DescriptorCodec.isPattern(it.target.descriptor) }) {
+                TheatreDispatcher.materializeConcreteChain(concrete, createIfAbsent = true)
+            }
+            val mergedSpec = AdviceTargetSpec(concrete, mergedKinds, matching.flatMap { it.sites })
             Forensics.debug("weave inject $className.$name$descriptor kinds=$mergedKinds static=${(access and Opcodes.ACC_STATIC) != 0}")
             return AdviceInjector(
                 api,
@@ -432,22 +500,6 @@ class Scalpel(
                 mergedSpec,
                 existingEntryPhases[MethodKey(name, descriptor)].orEmpty(),
             )
-        }
-
-        private fun matchesDescriptor(pattern: String, actual: String): Boolean {
-            if (pattern == actual) return true
-            if (pattern == "(*)" || pattern == "(*)V" || pattern == "()*") return true
-            // 通配实参或返回值
-            val pOpen = pattern.indexOf('('); val pClose = pattern.indexOf(')')
-            val aOpen = actual.indexOf('('); val aClose = actual.indexOf(')')
-            if (pOpen < 0 || pClose < 0 || aOpen < 0 || aClose < 0) return false
-            val pArgs = pattern.substring(pOpen + 1, pClose)
-            val pRet = pattern.substring(pClose + 1)
-            val aArgs = actual.substring(aOpen + 1, aClose)
-            val aRet = actual.substring(aClose + 1)
-            val argsOk = pArgs == "*" || pArgs == aArgs
-            val retOk = pRet == "*" || pRet == aRet
-            return argsOk && retOk
         }
 
     }

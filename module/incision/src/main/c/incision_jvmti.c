@@ -10,17 +10,21 @@
  * "incision.jvmti.class" to the (possibly relocated) class name before
  * calling System.load().
  *
- * Build (Windows MSVC):
- *   cl /LD /O2 /I"%JAVA_HOME%\include" /I"%JAVA_HOME%\include\win32"
- *      incision_jvmti.c /Fe:incision-jvmti.dll
+ * Build（全部平台均在任一主机上用 zig 交叉编译，产物放入
+ * src/main/resources/native/<os>/<arch>/）：
  *
- * Build (Linux GCC):
- *   gcc -shared -fPIC -O2 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux"
- *      incision_jvmti.c -o libincision-jvmti.so
+ *   JNI_MD 指向各平台 jni_md.h 所在目录（darwin 用 JDK 自带；linux 与 darwin 相同；
+ *   win32 需 JNIEXPORT=__declspec(dllexport)、JNICALL=__stdcall、jlong=long long）。
  *
- * Build (macOS):
- *   gcc -shared -fPIC -O2 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin"
- *      incision_jvmti.c -o libincision-jvmti.dylib
+ *   zig cc -target x86_64-linux-gnu.2.17  -shared -fPIC -O2 -s -I$JAVA_HOME/include -I$JNI_MD incision_jvmti.c -o libincision-jvmti.so
+ *   zig cc -target aarch64-linux-gnu.2.17 -shared -fPIC -O2 -s -I$JAVA_HOME/include -I$JNI_MD incision_jvmti.c -o libincision-jvmti.so
+ *   zig cc -target x86_64-windows-gnu     -shared -O2 -s       -I$JAVA_HOME/include -I$JNI_MD incision_jvmti.c -o incision-jvmti.dll
+ *   zig cc -target aarch64-windows-gnu    -shared -O2 -s       -I$JAVA_HOME/include -I$JNI_MD incision_jvmti.c -o incision-jvmti.dll
+ *   zig cc -target x86_64-macos.11.0      -shared -fPIC -O2 -I$JAVA_HOME/include -I$JNI_MD incision_jvmti.c -o libincision-jvmti.dylib
+ *   zig cc -target aarch64-macos.11.0     -shared -fPIC -O2 -I$JAVA_HOME/include -I$JNI_MD incision_jvmti.c -o libincision-jvmti.dylib
+ *
+ * 修改本文件或 JNI 方法表后必须重新编译全部 6 个平台：任何一个平台的库缺少 g_methods 中的符号，
+ * RegisterNatives 都会整体失败，该平台的 JVMTI 织入会静默失效。
  *
  * Apache-2.0
  */

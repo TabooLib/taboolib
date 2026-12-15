@@ -15,6 +15,27 @@ class BridgeClassLoader private constructor() : ClassLoader(null) {
         fun bodiesClassName(ownerInternalName: String): String {
             return ownerInternalName.replace('/', '.') + BODIES_SUFFIX
         }
+
+        /**
+         * 按内容寻址命名单方法伴生类：`owner$$IncisionBodies$<body 摘要>`。
+         * 相同方法体得到相同名字，可在插件与安装批次之间复用；方法体变化则得到新类，
+         * 不依赖向目标 ClassLoader 中已定义的类追加方法。
+         */
+        fun bodiesClassName(ownerInternalName: String, digest: String): String {
+            return bodiesClassName(ownerInternalName) + "$" + digest
+        }
+
+        private val loaderTags = java.util.WeakHashMap<ClassLoader, String>()
+        private var nextLoaderTag = 0L
+
+        /**
+         * ClassLoader 的进程内唯一短标识（弱键，不阻止 GC）。
+         * 不能用 identityHashCode：它不保证唯一，热重载后新旧 loader 撞号会复用链接旧 owner 的伴生类。
+         */
+        @JvmStatic
+        fun loaderTag(loader: ClassLoader): String = synchronized(loaderTags) {
+            loaderTags.getOrPut(loader) { java.lang.Long.toString(++nextLoaderTag, 36) }
+        }
     }
 
     private class BodyClassLoader(

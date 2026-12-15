@@ -1,6 +1,7 @@
 package taboolib.module.incision.runtime
 
 import taboolib.module.incision.diagnostic.Forensics
+import taboolib.module.incision.weaver.BodiesClassGenerator
 
 /**
  * 当前插件对 JVM 唯一 IncisionBridge 的反射句柄。
@@ -93,6 +94,22 @@ internal object CanonicalBridge {
     fun localLeaseCount(): Int =
         (invokeResult("localLeaseCount", emptyArray<Class<*>>()) as? Number)?.toInt() ?: 0
 
+    @Volatile
+    private var accessInvokeSupport: Pair<Class<*>, Boolean>? = null
+
+    /**
+     * canonical Bridge 是否提供 side-car 调用宿主 private 方法的入口。
+     * 先加载的旧版本插件可能注入了不含该入口的 Bridge；此时含 private 调用的 body 必须跳过生成。
+     * 尚未绑定时 side-car 会解析到当前插件随附的 Bridge 副本，视为支持。
+     */
+    fun supportsAccessInvoke(): Boolean {
+        val type = bridgeClass ?: return true
+        accessInvokeSupport?.let { (cls, ok) -> if (cls === type) return ok }
+        val ok = type.methods.any { it.name == BodiesClassGenerator.ACCESS_INVOKE }
+        accessInvokeSupport = type to ok
+        return ok
+    }
+
     /** Bypass sentinel 必须来自 canonical Bridge，引用身份才能跨插件 ClassLoader 保持一致。 */
     fun bypassMiss(): Any =
         cachedBypassMiss ?: invokeResult("bypassMiss", emptyArray<Class<*>>()) ?: fallbackBypassMiss
@@ -110,8 +127,19 @@ internal object CanonicalBridge {
         return try {
             type.getMethod(name, *parameterTypes).invoke(null, *args)
         } catch (t: Throwable) {
-            Forensics.warn("Incision canonical Bridge 调用失败: method=$name reason=${t.message}")
+            // 反射包装（InvocationTargetException / Bridge 的 IllegalStateException）的 message 往往为空，输出根因链才可诊断。
+            Forensics.warn("Incision canonical Bridge 调用失败: method=$name reason=${describeCauses(t)}")
             null
         }
+    }
+
+    private fun describeCauses(t: Throwable): String {
+        val parts = ArrayList<String>()
+        var cur: Throwable? = t
+        while (cur != null && parts.size < 6) {
+            parts += "${cur.javaClass.name}: ${cur.message}"
+            cur = cur.cause.takeIf { it !== cur }
+        }
+        return parts.joinToString(" <- ")
     }
 }
