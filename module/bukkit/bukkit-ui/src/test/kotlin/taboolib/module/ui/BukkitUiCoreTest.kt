@@ -25,6 +25,7 @@ import taboolib.module.ui.type.Stored
 import taboolib.module.ui.type.impl.ChestImpl
 import taboolib.module.ui.type.impl.PageableChestImpl
 import taboolib.module.ui.type.impl.StorableChestImpl
+import taboolib.module.ui.virtual.VirtualInventory
 import taboolib.platform.util.Slots
 import taboolib.platform.util.buildItem
 import java.lang.reflect.Proxy
@@ -425,6 +426,15 @@ class BukkitUiCoreTest {
         val anvilCallback = MenuHolder.fromInventory(anvilInv) as taboolib.module.ui.type.AnvilCallback
         anvilCallback.invoke(UiTestHarness.createMockPlayer("AnvilUser").player, "Hello", anvilInv)
         assertEquals("Hello", renamed)
+    }
+
+    @Test
+    fun testVirtualAnvilPreservesPlayerStorage() {
+        val items = List(36) { ItemStack(Material.STONE, it + 1) }
+        val inventory = buildMenu<Anvil>("Search") {
+            virtualize(items)
+        } as VirtualInventory
+        assertEquals((1..36).toList(), inventory.getStorageItems().map { it.amount })
     }
 
     @Test
