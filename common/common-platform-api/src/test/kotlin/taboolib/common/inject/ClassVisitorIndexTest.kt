@@ -11,7 +11,9 @@ import org.tabooproject.reflex.ReflexClass
 import org.tabooproject.reflex.index.ClassIndexWriter
 import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
+import taboolib.common.io.getClasses
 import taboolib.common.io.getClassesWithAnnotation
+import taboolib.common.io.getClassesWithAnyAnnotation
 import taboolib.common.io.getPluginClassIndex
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.runtime.PluginContext
@@ -19,12 +21,69 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.URLClassLoader
 import java.util.jar.JarEntry
+import java.util.jar.JarFile
 import java.util.jar.JarOutputStream
 
 class ClassVisitorIndexTest {
 
     @TempDir
     lateinit var tempDir: File
+
+    @Test
+    fun `indexed empty bytecode identifies the jar and entry before ASM`() {
+        val source = File(tempDir, "indexed.jar")
+        val path = "com/example/Empty.class"
+        JarOutputStream(source.outputStream()).use { out ->
+            out.putNextEntry(JarEntry(path))
+            out.write(makeSimpleClass("com/example/Empty", classAnnos = listOf("Lcom/example/Marker;")))
+        }
+        ClassIndexWriter.appendToJar(source, ClassVisitorHandler.INDEX_ENTRY)
+        val jar = File(tempDir, "broken-plugin.jar")
+        JarFile(source).use { original ->
+            JarOutputStream(jar.outputStream()).use { out ->
+                val index = original.getJarEntry(ClassVisitorHandler.INDEX_ENTRY)
+                out.putNextEntry(JarEntry(index.name))
+                original.getInputStream(index).use { it.copyTo(out) }
+                out.putNextEntry(JarEntry(path))
+            }
+        }
+        val scanFailure = assertThrows(IllegalStateException::class.java) {
+            jar.toURI().toURL().getClasses(javaClass.classLoader)
+        }
+        assertTrue(scanFailure.message.orEmpty().contains("${jar.name}!/$path"))
+        PluginContext("Broken", "1.0", tempDir, jar, javaClass.classLoader, Any()).use { ctx ->
+            val ex = assertThrows(IllegalStateException::class.java) {
+                getClassesWithAnnotation("com.example.Marker", ctx)
+            }
+            assertTrue(ex.message.orEmpty().contains(jar.name))
+            assertTrue(ex.message.orEmpty().contains(path))
+        }
+    }
+
+    @Test
+    fun `chinese config annotation survives two plugin contexts`() {
+        val jar = File(tempDir, "config.jar")
+        val cw = ClassWriter(0)
+        cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "demo/ConfigHolder", null, "java/lang/Object", null)
+        val field = cw.visitField(Opcodes.ACC_PUBLIC, "settings", "Ljava/lang/String;", null, null)
+        field.visitAnnotation("Ldemo/Config;", true).apply {
+            visit("value", "测试.yml")
+            visitEnd()
+        }
+        field.visitEnd()
+        cw.visitEnd()
+        JarOutputStream(jar.outputStream()).use { out ->
+            out.putNextEntry(JarEntry("demo/ConfigHolder.class"))
+            out.write(cw.toByteArray())
+        }
+        ClassIndexWriter.appendToJar(jar, ClassVisitorHandler.INDEX_ENTRY)
+        repeat(2) {
+            PluginContext("Config", "1.0", tempDir, jar, javaClass.classLoader, Any()).use { ctx ->
+                val cls = getClassesWithAnyAnnotation("demo.Config", ctx).single()
+                assertEquals("测试.yml", cls.structure.fields.single().annotations.single().property("value", ""))
+            }
+        }
+    }
 
     @Test
     fun `missing compile-time index fails fast without runtime scan fallback`() {

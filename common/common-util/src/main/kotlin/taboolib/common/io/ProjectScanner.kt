@@ -342,7 +342,7 @@ fun URL.getClasses(classLoader: ClassLoader, saving: Boolean): Map<String, Refle
             selectedEntries.entries.forEach { (className, pair) ->
                     val entry = pair.second
                     val lc = LazyClass.of(className) { Class.forName(className, false, classLoader) }
-                    jar.getInputStream(entry).use { input ->
+                    jar.openClassEntry(entry).use { input ->
                         classes[className] = analyseReflexClass(lc, input, classFinder, saving)
                     }
                 }
@@ -356,7 +356,7 @@ fun URL.getClasses(classLoader: ClassLoader, saving: Boolean): Map<String, Refle
                     val entry = jar.getJarEntry("META-INF/taboolib/nms-proxy/${className.replace('.', '/')}.bin")
                         ?: error("Missing packaged NMSProxy class: $className")
                     val lc = LazyClass.of(className) { Class.forName(className, false, classLoader) }
-                    jar.getInputStream(entry).use { input ->
+                    jar.openClassEntry(entry).use { input ->
                         classes[className] = analyseReflexClass(lc, input, classFinder, saving)
                     }
                 }
