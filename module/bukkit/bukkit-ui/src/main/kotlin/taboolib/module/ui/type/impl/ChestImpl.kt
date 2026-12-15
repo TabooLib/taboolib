@@ -374,9 +374,9 @@ open class ChestImpl(override var title: String) : Chest {
      */
     override fun updateTitle(title: String) {
         this.title = title
+        if (!::lastInventory.isInitialized) return
         this.isUpdateTitle = true
         try {
-            if (!::lastInventory.isInitialized) return
             // 获取所有打开页面的玩家
             val viewers = lastInventory.viewers.toList()
             // 重新构建页面
@@ -385,8 +385,9 @@ open class ChestImpl(override var title: String) : Chest {
             viewers.forEach { it.openMenu(lastInventory, changeId = false) }
         } catch (ex: Throwable) {
             ex.printStackTrace()
+        } finally {
+            this.isUpdateTitle = false
         }
-        this.isUpdateTitle = false
     }
 
     /**

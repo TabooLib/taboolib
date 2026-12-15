@@ -8,6 +8,7 @@ import org.bukkit.event.inventory.InventoryType
 import org.bukkit.event.player.PlayerDropItemEvent
 import org.bukkit.event.player.PlayerItemHeldEvent
 import org.bukkit.event.player.PlayerSwapHandItemsEvent
+import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.ItemStack
 import org.bukkit.metadata.FixedMetadataValue
 import org.bukkit.entity.Item
@@ -22,9 +23,12 @@ import taboolib.module.ui.type.Hopper
 import taboolib.module.ui.type.PageableChest
 import taboolib.module.ui.type.StorableChest
 import taboolib.module.ui.type.Stored
+import taboolib.module.ui.type.impl.AnvilImpl
 import taboolib.module.ui.type.impl.ChestImpl
+import taboolib.module.ui.type.impl.HopperImpl
 import taboolib.module.ui.type.impl.PageableChestImpl
 import taboolib.module.ui.type.impl.StorableChestImpl
+import taboolib.module.ui.virtual.VirtualInventory
 import taboolib.platform.util.Slots
 import taboolib.platform.util.buildItem
 import java.lang.reflect.Proxy
@@ -397,6 +401,60 @@ class BukkitUiCoreTest {
         } finally {
             session.context.close()
         }
+    }
+
+    @Test
+    fun virtualHopperPreservesPlayerSlots() {
+        val items = List(36) { ItemStack(Material.STONE, it + 1) }
+        val inventory = buildMenu<Hopper>("Hopper") { virtualize(items) } as VirtualInventory
+        assertEquals((1..36).toList(), inventory.getStorageItems().map { it.amount })
+    }
+
+    @Test
+    fun anvilTitleUpdateRebuildsTheTrackedInventory() {
+        val menu = AnvilImpl("Before")
+        val original = menu.build()
+        menu.updateTitle("After")
+        assertFalse(menu.isUpdateTitle)
+        assertNotSame(original, menu.lastInventory)
+        assertEquals(InventoryType.ANVIL, menu.lastInventory.type)
+    }
+
+    @Test
+    fun titleBeforeBuildDoesNotSuppressFutureCloseEvents() {
+        val menu = ChestImpl("Before")
+        menu.updateTitle("After")
+        assertFalse(menu.isUpdateTitle)
+        assertEquals("After", menu.createTitle())
+    }
+
+    private fun assertCreationBeforeWrapping(menu: ChestImpl) {
+        val created = mutableListOf<Inventory>()
+        menu.onInventoryCreate { created.add(it) }
+        menu.virtualize()
+        val inventory = menu.build() as VirtualInventory
+        assertSame(inventory.bukkitInventory, created.single())
+        assertSame(inventory, menu.lastInventory)
+    }
+
+    @Test
+    fun anvilFiresCreationOnceBeforeWrapping() = assertCreationBeforeWrapping(AnvilImpl("Anvil"))
+
+    @Test
+    fun hopperFiresCreationOnceBeforeWrapping() = assertCreationBeforeWrapping(HopperImpl("Hopper"))
+
+    @Test
+    fun virtualStoragePadsShortListsOnConstructionAndReplacement() {
+        val top = UiTestHarness.createMockInventory(null, 9, InventoryType.CHEST)
+        val item = ItemStack(Material.DIAMOND)
+        val inventory = VirtualInventory(top, listOf(item))
+        assertSame(item, inventory.getStorageItem(0))
+        assertEquals(36, inventory.getStorageItems().size)
+        assertEquals(Material.AIR, inventory.getStorageItem(35).type)
+        inventory.setStorageItems(emptyList())
+        assertEquals(Material.AIR, inventory.getStorageItem(0).type)
+        assertEquals(36, inventory.getStorageItems().size)
+        assertNull(VirtualInventory(top).storageContents)
     }
 
     @Test
