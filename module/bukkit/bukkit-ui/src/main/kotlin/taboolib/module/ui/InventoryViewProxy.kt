@@ -53,6 +53,7 @@ object InventoryViewProxy {
     fun setCursor(view: InventoryView, item: ItemStack?) {
         if (isInterfaceInventoryView) {
             InventoryViewInterface.setCursor(view, item)
+            return
         }
         view.cursor = item
     }
