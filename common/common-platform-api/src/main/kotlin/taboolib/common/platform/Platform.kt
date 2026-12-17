@@ -16,7 +16,8 @@ enum class Platform(
 
     BUNGEE("Bungee", "net.md_5.bungee.BungeeCord"),
 
-    VELOCITY("Velocity", "com.velocitypowered.api.plugin.Plugin"),
+    // 使用服务端实现类检测, 避免其他插件 shade 的 API 类 (如 Snap 内嵌的 Bungee API) 造成误判
+    VELOCITY("Velocity", "com.velocitypowered.proxy.VelocityServer"),
 
     AFYBROKER("AfyBroker", "net.afyer.afybroker.server.Broker"),
 
@@ -39,7 +40,7 @@ enum class Platform(
         /** 获取属于 Minecraft 的平台类型。 */
         @JvmStatic
         fun minecraft(): Array<Platform> {
-            return arrayOf(BUKKIT, BUNGEE, VELOCITY, AFYBROKER)
+            return arrayOf(BUKKIT, VELOCITY, BUNGEE, AFYBROKER)
         }
 
         /** 获取当前运行平台。 */

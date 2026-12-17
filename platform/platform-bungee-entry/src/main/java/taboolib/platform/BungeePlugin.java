@@ -57,6 +57,9 @@ public class BungeePlugin extends Plugin {
 
     @NotNull
     public static BungeePlugin getInstance() {
+        if (instance == null) {
+            throw new IllegalStateException("BungeePlugin is not available on this platform");
+        }
         return instance;
     }
 
