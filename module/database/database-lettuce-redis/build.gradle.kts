@@ -4,7 +4,7 @@ import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 // LettuceGithub： https://github.com/lettuce-io/lettuce-core
 
 dependencies {
-    compileOnly("io.lettuce:lettuce-core:7.2.1.RELEASE")
+    compileOnlyApi("io.lettuce:lettuce-core:7.2.1.RELEASE")
     compileOnly("org.apache.commons:commons-pool2:2.12.1")
 
     compileOnly(project(":common:common-core"))

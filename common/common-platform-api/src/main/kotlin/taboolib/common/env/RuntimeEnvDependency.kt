@@ -404,10 +404,13 @@ class RuntimeEnvDependency {
                     return null
                 }
                 ClassLoaderBridge.addUrl(targetLoader, finalFile.toURI().toURL())
-                if (attachToSharedCore && !relocation.isNullOrEmpty()) {
-                    for (rel in relocation) {
-                        RuntimeLayers.registerCoreRelocatedPrefix(rel.relocatedPattern)
+                if (attachToSharedCore) {
+                    if (!relocation.isNullOrEmpty()) {
+                        for (rel in relocation) {
+                            RuntimeLayers.registerCoreRelocatedPrefix(rel.relocatedPattern)
+                        }
                     }
+                    RuntimeLayers.registerCoreDependencyJar(targetLoader, finalFile)
                 }
                 injectedSet.add(id)
                 return targetLoader

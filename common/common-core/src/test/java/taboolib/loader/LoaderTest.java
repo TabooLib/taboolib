@@ -273,6 +273,100 @@ public class LoaderTest {
         assertTrue(second.modules.contains("bukkit-util"), "Cached manifest should refresh after JAR is overwritten");
     }
 
+    @Test
+    void testCoreMountedDependencyPackagesVisibleToPluginRouterWithoutHijackingServerLibs() throws Exception {
+        File serverJar = buildCompiledJarWithCp(
+                tempDir.resolve("server-netty.jar").toFile(),
+                null,
+                "io/netty/buffer/ByteBuf.java",
+                "package io.netty.buffer; public class ByteBuf { public static String src() { return \"server\"; } }"
+        );
+        File pluginOwnRes = tempDir.resolve("plugin-res.jar").toFile();
+        writeJarEntry(pluginOwnRes, "config.yml", "owner: plugin\n");
+
+        File lettuceJar = buildCompiledJarWithCp(
+                tempDir.resolve("lettuce-sim.jar").toFile(),
+                null,
+                "io/lettuce/core/RedisURI.java",
+                "package io.lettuce.core; public class RedisURI { public static String src() { return \"core-lettuce\"; } }"
+        );
+        File relocatedPoolJar = buildCompiledJarWithCp(
+                tempDir.resolve("pool2-reloc.jar").toFile(),
+                null,
+                "org/apache/commons/pool2_2_12_1/BaseObject.java",
+                "package org.apache.commons.pool2_2_12_1; public class BaseObject { public static String src() { return \"core-pool\"; } }"
+        );
+        File mrAndResJar = tempDir.resolve("lettuce-extra.jar").toFile();
+        try (JarOutputStream jos = new JarOutputStream(new FileOutputStream(mrAndResJar))) {
+            jos.putNextEntry(new JarEntry("io/lettuce/core/meta.properties"));
+            jos.write("k=core\n".getBytes(StandardCharsets.UTF_8));
+            jos.closeEntry();
+            jos.putNextEntry(new JarEntry("config.yml"));
+            jos.write("owner: core-dep\n".getBytes(StandardCharsets.UTF_8));
+            jos.closeEntry();
+            jos.putNextEntry(new JarEntry("META-INF/versions/11/io/lettuce/core/mr/MrHelper.class"));
+            jos.write(new byte[0]);
+            jos.closeEntry();
+        }
+        File mrRealJar = buildCompiledJarWithCp(
+                tempDir.resolve("mr-real.jar").toFile(),
+                null,
+                "io/lettuce/core/mr/MrHelper.java",
+                "package io.lettuce.core.mr; public class MrHelper {}"
+        );
+
+        File manifestJar = tempDir.resolve("plugin-manifest.jar").toFile();
+        writeManifestJar(manifestJar, "runtime-mode=shared\nseries=6.5\nversion=6.5.0\nplugin-id=LettuceConsumer\n");
+        PluginManifest manifest = PluginManifest.readManifest(manifestJar);
+
+        try (URLClassLoader serverParent = new URLClassLoader(new URL[]{serverJar.toURI().toURL()}, null);
+             URLClassLoader pluginParent = new URLClassLoader(new URL[]{pluginOwnRes.toURI().toURL()}, serverParent)) {
+            MockPluginClassLoader pluginCl = new MockPluginClassLoader(pluginParent);
+            RuntimeLayers.Session session = RuntimeLayers.openSession(manifest, null, serverParent);
+            ModuleLoader.Prepared emptyPrep = new ModuleLoader.Prepared(
+                    Collections.emptyMap(), Collections.emptyMap(), false, 0, 0
+            );
+            try (RuntimeLayers.Lease lease = session.commit(emptyPrep, pluginCl)) {
+                // 模拟 CONST 阶段晚于 Session.commit 挂载未重定位和已重定位的依赖 JAR
+                lease.core.shared.addJar(lettuceJar);
+                RuntimeLayers.registerCoreDependencyJar(lease.core.classLoader(), lettuceJar);
+                lease.core.shared.addJar(relocatedPoolJar);
+                RuntimeLayers.registerCoreDependencyJar(lease.core.classLoader(), relocatedPoolJar);
+                RuntimeLayers.registerCoreRelocatedPrefix("org.apache.commons.pool2_2_12_1");
+                lease.core.shared.addJar(mrAndResJar);
+                lease.core.shared.addJar(mrRealJar);
+                RuntimeLayers.registerCoreDependencyJar(lease.core.classLoader(), mrAndResJar);
+
+                Class<?> redisUri = pluginCl.loadClass("io.lettuce.core.RedisURI");
+                assertSame(lease.core.classLoader(), redisUri.getClassLoader());
+                assertEquals("core-lettuce", redisUri.getMethod("src").invoke(null));
+
+                Class<?> poolBase = pluginCl.loadClass("org.apache.commons.pool2_2_12_1.BaseObject");
+                assertSame(lease.core.classLoader(), poolBase.getClassLoader());
+                assertEquals("core-pool", poolBase.getMethod("src").invoke(null));
+
+                Class<?> mrHelper = pluginCl.loadClass("io.lettuce.core.mr.MrHelper");
+                assertSame(lease.core.classLoader(), mrHelper.getClassLoader());
+
+                URL metaUrl = pluginCl.getResource("io/lettuce/core/meta.properties");
+                assertNotNull(metaUrl);
+                assertTrue(metaUrl.toExternalForm().contains("lettuce-extra.jar"));
+
+                // 未挂载包与根目录资源不被劫持
+                Class<?> nettyBuf = pluginCl.loadClass("io.netty.buffer.ByteBuf");
+                assertSame(serverParent, nettyBuf.getClassLoader());
+                assertEquals("server", nettyBuf.getMethod("src").invoke(null));
+
+                URL cfgUrl = pluginCl.getResource("config.yml");
+                assertNotNull(cfgUrl);
+                assertTrue(cfgUrl.toExternalForm().contains("plugin-res.jar"));
+            }
+            // 最后一个持有者退出后，登记表已清理
+            String coreId = RuntimeLayers.coreId("6.5");
+            assertTrue(taboolib.boot.ClassLoaderBridge.sharedMap("core-dep-packages:" + coreId).isEmpty());
+        }
+    }
+
     private File buildCompiledJarWithCp(File outJar, File cpJar, String relJavaPath, String source) throws Exception {
         javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
         assertNotNull(compiler);
@@ -305,11 +399,40 @@ public class LoaderTest {
     }
 
     private static final class MockPluginClassLoader extends URLClassLoader {
-        @SuppressWarnings("unused")
         ClassLoader libraryLoader;
 
         MockPluginClassLoader(ClassLoader parent) {
             super(new URL[0], parent);
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            Class<?> c = findLoadedClass(name);
+            if (c != null) {
+                return c;
+            }
+            if (libraryLoader != null) {
+                try {
+                    c = libraryLoader.loadClass(name);
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                } catch (ClassNotFoundException ignored) {
+                }
+            }
+            return super.loadClass(name, resolve);
+        }
+
+        @Override
+        public URL getResource(String name) {
+            if (libraryLoader != null) {
+                URL url = libraryLoader.getResource(name);
+                if (url != null) {
+                    return url;
+                }
+            }
+            return super.getResource(name);
         }
     }
 
