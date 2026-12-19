@@ -15,6 +15,7 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,8 +71,20 @@ public final class RuntimeLayers {
      * @throws IllegalStateException    运行期热装要求高于已挂载共享核版本时抛出（拒绝同包脑裂）
      */
     public static Session openSession(PluginManifest manifest, PluginManifest.MergedManifest merged, ClassLoader serverParent) {
+        return openSession(manifest, merged, serverParent, null);
+    }
+
+    /**
+     * 开启挂载前会话，允许通过环境属性 {@code core-version} 显式锁定共享核版本（用于兼容未包含新仲裁逻辑的旧插件）。
+     */
+    public static Session openSession(PluginManifest manifest, PluginManifest.MergedManifest merged, ClassLoader serverParent, Properties env) {
         if (!manifest.isSharedMode()) {
             throw new IllegalArgumentException("Manifest is not in shared runtime mode: " + manifest.pluginId);
+        }
+        String coreOverride = env != null ? env.getProperty("core-version") : null;
+        if (coreOverride != null) {
+            coreOverride = coreOverride.trim();
+            if (coreOverride.isEmpty()) coreOverride = null;
         }
         DepsLayer deps = acquireDeps(serverParent, manifest.pluginId);
         CoreLayer core;
@@ -82,6 +95,10 @@ public final class RuntimeLayers {
             if (mounted != null && mounted.activePluginCount() > 0) {
                 targetVer = mounted.version;
                 targetBuild = mounted.build;
+            } else if (coreOverride != null) {
+                targetVer = coreOverride;
+                targetBuild = 0;
+                System.out.println("[TabooLib] Core version pinned via core-version override: " + coreOverride + " (series " + manifest.series + ")");
             } else if (merged != null && !merged.isEmpty() && PluginManifest.compareVersion(merged.version, merged.build, targetVer, targetBuild) >= 0) {
                 targetVer = merged.version;
                 targetBuild = merged.build;
@@ -89,10 +106,13 @@ public final class RuntimeLayers {
             core = acquireCore(manifest.series, targetVer, targetBuild, deps, manifest.pluginId);
             // 仅对 CoreLayer（TabooLib 版本）做防分裂门禁；不对 DepsLayer 已挂载的 Kotlin / Coroutines 版本做热装校验。
             // 已知且不会处理：正常开机同服由 Pre-scan 统一取最高 Kotlin / Coroutines 版本；若开机已锁定低版本 Kotlin 后运行期热装更高版本 Kotlin 插件，可能因缺少高版本 stdlib API 而失败，需重启生效。
-            if (PluginManifest.compareVersion(manifest.version, manifest.build, core.version, core.build) > 0) {
+            if (coreOverride == null && PluginManifest.compareVersion(manifest.version, manifest.build, core.version, core.build) > 0) {
                 releaseCore(core);
                 releaseDeps(deps);
                 throw new IllegalStateException("REFUSE_SPLIT_RUNTIME: plugin '" + manifest.pluginId + "' requires " + manifest.version + " > mounted " + core.version + " for series " + manifest.series + ". Refusing split-brain private RuntimeCL under shared package '" + ModuleLoader.ROOT_PACKAGE + "'; restart server to merge via Pre-scan.");
+            }
+            if (coreOverride == null && !manifest.version.equals(core.version) && manifest.build == 0 && core.build == 0) {
+                System.err.println("[TabooLib] WARNING: plugin '" + manifest.pluginId + "' declares " + manifest.version + " (no build id) but mounted core is " + core.version + " (no build id); hash versions cannot be ordered reliably.");
             }
         }
         return new Session(manifest, deps, core);

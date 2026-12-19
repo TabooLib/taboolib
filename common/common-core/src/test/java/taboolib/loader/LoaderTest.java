@@ -138,6 +138,51 @@ public class LoaderTest {
     }
 
     @Test
+    void testHashVersionOrdersByHiddenBuildAndHonorsCoreOverride() throws Exception {
+        // 提交号以字母开头的新构建必须胜过以数字开头的无 build 旧构建
+        assertTrue(PluginManifest.compareVersion("6.5.0-d80912d", 3275, "6.5.0-79ce4d8", 0) > 0);
+        assertTrue(PluginManifest.compareVersion("6.5.0-79ce4d8", 0, "6.5.0-d80912d", 3275) < 0);
+        // 两个带 build 的哈希构建按 build 单调排序，不受提交号首字符影响
+        assertTrue(PluginManifest.compareVersion("6.5.0-123abcd", 3276, "6.5.0-d80912d", 3275) > 0);
+        assertTrue(PluginManifest.compareVersion("6.5.0-d80912d", 3275, "6.5.0-123abcd", 3276) < 0);
+        // patch 升级始终高于更高 build 的旧 patch 哈希版本
+        assertTrue(PluginManifest.compareVersion("6.5.1-0000001", 10, "6.5.0-fffffff", 9999) > 0);
+        // 无 build 的两个旧哈希维持原有确定性回退比较
+        assertTrue(PluginManifest.compareVersion("6.5.0-79ce4d8", 0, "6.5.0-d80912d", 0) > 0);
+
+        File pluginsDir = tempDir.resolve("hash-plugins").toFile();
+        pluginsDir.mkdirs();
+        writeManifestJar(new File(pluginsDir, "a-old.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-79ce4d8\nplugin-id=OldPlugin\n");
+        writeManifestJar(new File(pluginsDir, "z-new.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-d80912d\nbuild=3275\nplugin-id=NewPlugin\n");
+
+        PluginManifest.MergedManifest merged = PluginManifest.getOrScan(pluginsDir, "6.5");
+        assertEquals("6.5.0-d80912d", merged.version);
+        assertEquals(3275, merged.build);
+
+        // core-version 环境变量可显式锁定共享核版本，兼容旧插件 Pre-scan 选错的情况
+        java.util.Properties env = new java.util.Properties();
+        env.setProperty("core-version", "6.5.0-pinned1");
+        PluginManifest mOld = PluginManifest.readManifest(new File(pluginsDir, "a-old.jar"));
+        PluginManifest mNew = PluginManifest.readManifest(new File(pluginsDir, "z-new.jar"));
+        MockPluginClassLoader clOld = new MockPluginClassLoader(getClass().getClassLoader());
+        MockPluginClassLoader clNew = new MockPluginClassLoader(getClass().getClassLoader());
+        RuntimeLayers.Session sPinned = RuntimeLayers.openSession(mOld, merged, getClass().getClassLoader(), env);
+        RuntimeLayers.Lease leaseOld = sPinned.commit(
+                new ModuleLoader.Prepared(Collections.emptyMap(), Collections.emptyMap(), false, 0, 0), clOld);
+        assertEquals("6.5.0-pinned1", leaseOld.core.version);
+        RuntimeLayers.Session sNew = RuntimeLayers.openSession(mNew, merged, getClass().getClassLoader(), env);
+        RuntimeLayers.Lease leaseNew = sNew.commit(
+                new ModuleLoader.Prepared(Collections.emptyMap(), Collections.emptyMap(), false, 0, 0), clNew);
+        assertEquals("6.5.0-pinned1", leaseNew.core.version);
+        leaseNew.close();
+        leaseOld.close();
+        clNew.close();
+        clOld.close();
+    }
+
+    @Test
     void testConcurrentDownloadAndSnapshotOfflineFallback() throws Exception {
         byte[] jarBytes = buildTinyJarBytes("hello.txt", "world");
         String realSha = Artifact.sha1(jarBytes);

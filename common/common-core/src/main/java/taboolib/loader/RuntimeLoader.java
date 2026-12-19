@@ -119,7 +119,7 @@ public final class RuntimeLoader {
         ModuleLoader.Config cfg = ModuleLoader.Config.fromProperties(envOverrides, pluginCl);
         lastConfig = cfg;
 
-        RuntimeLayers.Session session = RuntimeLayers.openSession(manifest, merged, serverParent);
+        RuntimeLayers.Session session = RuntimeLayers.openSession(manifest, merged, serverParent, envOverrides);
         try {
             ModuleLoader.Prepared prepared = ModuleLoader.prepare(manifest, merged, session, cfg);
             String resolvedId = (pluginId != null && !pluginId.trim().isEmpty()) ? pluginId.trim() : manifest.pluginId;

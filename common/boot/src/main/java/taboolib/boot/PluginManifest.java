@@ -402,11 +402,30 @@ public final class PluginManifest {
      * @return 负数表示 {@code v1 < v2}，{@code 0} 表示相等，正数表示 {@code v1 > v2}
      */
     public static int compareVersion(String v1, int build1, String v2, int build2) {
-        int cmp = Artifact.compareVersion(stripBuild(v1), stripBuild(v2));
+        String s1 = stripBuild(v1);
+        String s2 = stripBuild(v2);
+        String h1 = hashBase(s1);
+        String h2 = hashBase(s2);
+        boolean bothHash = h1 != null && h2 != null;
+        int cmp = Artifact.compareVersion(bothHash ? h1 : s1, bothHash ? h2 : s2);
         if (cmp != 0) return cmp;
         int b1 = build1 > 0 ? build1 : parseBuild(v1, "0");
         int b2 = build2 > 0 ? build2 : parseBuild(v2, "0");
-        return Integer.compare(b1, b2);
+        cmp = Integer.compare(b1, b2);
+        return cmp != 0 || !bothHash || s1.equals(s2) ? cmp : Artifact.compareVersion(s1, s2);
+    }
+
+    /**
+     * 若版本号形如 {@code <base>-<7 位十六进制提交号>} 则返回 {@code <base>}，否则返回 {@code null}。
+     */
+    private static String hashBase(String s) {
+        int dash = s.lastIndexOf('-');
+        if (dash <= 0 || s.length() - dash != 8) return null;
+        for (int i = dash + 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return null;
+        }
+        return s.substring(0, dash);
     }
 
     /**

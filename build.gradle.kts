@@ -33,6 +33,10 @@ val commitId = providers.exec {
     commandLine("git", "rev-parse", "--short=7", "HEAD")
 }.standardOutput.asText.map { it.trim() }.get()
 
+val buildId = providers.exec {
+    commandLine("git", "rev-list", "--count", "HEAD")
+}.standardOutput.asText.map { it.trim() }.get()
+
 allprojects {
     version = "$version-$commitId"
 }
@@ -106,6 +110,12 @@ subprojects {
 
     tasks.withType<ShadowJar> {
         archiveClassifier.set("")
+        manifest {
+            attributes(
+                "TabooLib-Build" to buildId,
+                "TabooLib-Commit" to commitId,
+            )
+        }
         if (project.name != "boot" && project.name != "common-core") {
             relocate("org.tabooproject", "taboolib.library")
         }
