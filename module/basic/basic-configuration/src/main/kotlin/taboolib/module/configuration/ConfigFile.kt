@@ -6,13 +6,13 @@ import com.electronwill.nightconfig.core.io.ConfigParser
 import com.electronwill.nightconfig.core.io.ParsingMode
 import org.tabooproject.reflex.Reflex.Companion.setProperty
 import taboolib.common.TabooLib
+import taboolib.common.function.ScopedWeakRegistry
 import taboolib.common.platform.function.warning
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import java.io.File
 import java.io.InputStream
 import java.io.Reader
-import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -85,10 +85,8 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         }
         callbacks.add(runnable)
         if (created) {
-            val selfRef = WeakReference(this)
-            ownerCtx.registerCloseable {
-                selfRef.get()?.scopedReloadCallbacks?.remove(ownerCtx, callbacks)
-            }
+            // 仅向每个 PluginContext 注册一次弱引用清理钩子，不按 ConfigFile 实例累积 CloseableNode 或强捕获 callbacks
+            reloadRegistry.register(this, ownerCtx)
         }
         if (ownerCtx.isClosed) {
             scopedReloadCallbacks.remove(ownerCtx, callbacks)
@@ -229,5 +227,12 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
      */
     private fun parser(): ConfigParser<out Config> {
         return root.configFormat().createParser()
+    }
+
+    companion object {
+
+        private val reloadRegistry = ScopedWeakRegistry<ConfigFile>("ConfigFile.reloadCleanup") { cfg ->
+            cfg.scopedReloadCallbacks.keys.removeIf { it.isClosed }
+        }
     }
 }

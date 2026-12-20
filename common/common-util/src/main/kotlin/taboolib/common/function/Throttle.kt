@@ -149,19 +149,20 @@ abstract class ThrottleFunction<K : Any>(
         val allThrottleFunctions: CopyOnWriteArrayList<ThrottleFunction<*>>
             get() = registry.snapshot()
 
-        // 需要被平台事件全局清理的键类型
-        val globalTypes = CopyOnWriteArrayList<Class<*>>()
+        // 需要被平台事件全局清理的键类型（弱引用持有，避免插件自定义键类钉死 PluginClassLoader）
+        private val globalTypeRegistry = ScopedWeakRegistry<Class<*>>("ThrottleFunction.globalTypeCleanup") {}
+
+        val globalTypes: CopyOnWriteArrayList<Class<*>>
+            get() = globalTypeRegistry.snapshot()
 
         // 注册需要被平台事件全局清理的键类型
         fun registerGlobalType(type: Class<*>) {
-            if (type !in globalTypes) {
-                globalTypes += type
-            }
+            globalTypeRegistry.registerUnique(type)
         }
 
         // 判断键类型是否需要注册到全局清理列表
         fun isGlobalType(type: Class<*>): Boolean {
-            return globalTypes.any { it == type }
+            return globalTypeRegistry.containsIdentity(type)
         }
 
         // 添加节流函数到弱引用全局列表，并按 PluginContext 仅注册一次关闭清理钩子

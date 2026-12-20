@@ -423,14 +423,13 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
             cancelled: AtomicBoolean,
             onClose: () -> Unit,
         ) {
-            var ctxRegistration: AutoCloseable? = null
+            val ctxRegistration = AtomicReference<AutoCloseable?>(null)
             val closer = object : Closeable {
                 override fun close() {
                     if (cancelled.compareAndSet(false, true)) {
                         activeSubscriptions.remove(this)
                         resources?.remove(this)
-                        ctxRegistration?.close()
-                        ctxRegistration = null
+                        ctxRegistration.getAndSet(null)?.close()
                         onClose()
                     }
                 }
@@ -438,11 +437,10 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
             activeSubscriptions.add(closer)
             if (ctx != null) {
                 resources?.add(closer)
-                ctxRegistration = ctx.registerCloseable(closer)
+                ctxRegistration.set(ctx.registerCloseable(closer))
                 if (cancelled.get()) {
                     resources?.remove(closer)
-                    ctxRegistration?.close()
-                    ctxRegistration = null
+                    ctxRegistration.getAndSet(null)?.close()
                 }
             }
         }

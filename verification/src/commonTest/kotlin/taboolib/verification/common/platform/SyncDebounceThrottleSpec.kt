@@ -358,4 +358,102 @@ class SyncDebounceThrottleSpec {
         assertEquals(0, remaining, "Cancelled listener and removed FileWatcher payloads must be GC-collected while context is open")
         plugin.ctx.close()
     }
+
+    @Test
+    fun `fired debounce detaches even when executor returns a distinct wrapper PlatformTask`(sandbox: CommonSandbox) {
+        val plugin = sandbox.createPlugin("WrapperTaskDebouncePlugin")
+        val pool = Executors.newSingleThreadScheduledExecutor()
+        val wrapperExec = object : PlatformExecutor, PlatformIO {
+            override val pluginId: String get() = "WrapperTaskDebouncePlugin"
+            override val pluginVersion: String get() = "1.0.0"
+            override val isPrimaryThread: Boolean get() = false
+            @Suppress("UNCHECKED_CAST")
+            override fun <T> server(): T = Any() as T
+            override fun info(vararg message: Any?) {}
+            override fun severe(vararg message: Any?) {}
+            override fun warning(vararg message: Any?) {}
+            override fun releaseResourceFile(source: String, target: String, replace: Boolean): File = File(sandbox.workDir, target)
+            override fun getJarFile(): File = File(sandbox.workDir, "wrapper.jar")
+            override fun getDataFolder(): File = sandbox.workDir
+            override fun getPlatformData(): Map<String, Any> = emptyMap()
+            override fun start() {}
+            override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
+                val cancelled = AtomicBoolean(false)
+                val innerTask = object : PlatformExecutor.PlatformTask {
+                    override fun cancel() { cancelled.set(true) }
+                }
+                val outerWrapper = object : PlatformExecutor.PlatformTask {
+                    override fun cancel() { innerTask.cancel() }
+                }
+                pool.schedule({
+                    if (!cancelled.get()) {
+                        // 模拟 Bukkit/Bungee/Velocity：回调接收到 innerTask，与返回的 outerWrapper !==
+                        runnable.executor(innerTask)
+                    }
+                }, (runnable.delay * 50L).coerceAtLeast(10L), TimeUnit.MILLISECONDS)
+                return outerWrapper
+            }
+        }
+        try {
+            PlatformFactory.registerService(PlatformExecutor::class.java.name, wrapperExec, plugin.ctx)
+            PlatformFactory.registerService(PlatformIO::class.java.name, wrapperExec, plugin.ctx)
+            val fired = CountDownLatch(20)
+            val refs = ArrayList<WeakReference<Any>>()
+            plugin.scoped {
+                repeat(20) {
+                    val payload = ByteArray(4096)
+                    val deb = debounce(delay = 50L, async = true) {
+                        payload.size
+                        fired.countDown()
+                    }
+                    refs += WeakReference(deb)
+                    refs += WeakReference(payload)
+                    deb()
+                }
+            }
+            assertTrue(fired.await(3, TimeUnit.SECONDS), "All debounced tasks must fire")
+            Thread.sleep(100)
+            var remaining = refs.size
+            repeat(15) {
+                System.gc()
+                Thread.sleep(50)
+                remaining = refs.count { it.get() != null }
+                if (remaining == 0) return@repeat
+            }
+            assertEquals(0, remaining, "Fired DebounceFunction and payloads must be collected even with wrapper PlatformTask")
+        } finally {
+            plugin.ctx.close()
+            pool.shutdownNow()
+        }
+    }
+
+    private fun registerEphemeralGlobalType(): WeakReference<ClassLoader> {
+        // 使用独立非 inline 函数，避免 Kotlin run 内联把局部变量留在当前栈帧中阻止 GC
+        val childCl = object : ClassLoader(null) {
+            fun defineMarker(name: String): Class<*> {
+                val cw = org.objectweb.asm.ClassWriter(0)
+                cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC, name.replace('.', '/'), null, "java/lang/Object", null)
+                cw.visitEnd()
+                val bytes = cw.toByteArray()
+                return defineClass(name, bytes, 0, bytes.size)
+            }
+        }
+        val dynamicKey = childCl.defineMarker("ephemeral.GlobalKey${System.nanoTime()}")
+        DebounceFunction.registerGlobalType(dynamicKey)
+        ThrottleFunction.registerGlobalType(dynamicKey)
+        assertTrue(DebounceFunction.isGlobalType(dynamicKey))
+        assertTrue(ThrottleFunction.isGlobalType(dynamicKey))
+        return WeakReference(childCl)
+    }
+
+    @Test
+    fun `globalTypes does not strongly pin unloaded plugin ClassLoader`() {
+        val classLoaderRef = registerEphemeralGlobalType()
+        repeat(15) {
+            if (classLoaderRef.get() == null) return@repeat
+            System.gc()
+            Thread.sleep(50)
+        }
+        assertEquals(null, classLoaderRef.get(), "globalTypes must hold Class<?> weakly so plugin ClassLoader can be GC-collected")
+    }
 }

@@ -113,8 +113,11 @@ abstract class DebounceFunction<K : Any>(
                     }
                 }
             } finally {
-                if (tokenMap.remove(key, token)) {
-                    futureMap.remove(key, this)
+                // 不依赖回调接收者 this 与 submit 返回句柄的引用相等性（Bukkit/Bungee/Velocity 会返回包装句柄），统一按 generation token 原子清理
+                synchronized(activeLock) {
+                    if (tokenMap.remove(key, token)) {
+                        futureMap.remove(key)
+                    }
                 }
                 untrackIfIdle()
             }
@@ -126,14 +129,24 @@ abstract class DebounceFunction<K : Any>(
                 submit(async = async, delay = delay / 50, executor = runner)
             }
         } catch (ex: Throwable) {
-            tokenMap.remove(key, token)
+            synchronized(activeLock) {
+                tokenMap.remove(key, token)
+            }
             untrackIfIdle()
             throw ex
         }
-        futureMap.put(key, future)?.cancel()
-        if (tokenMap[key] !== token) {
+        var displaced: PlatformExecutor.PlatformTask? = null
+        var selfRejected = false
+        synchronized(activeLock) {
+            if (tokenMap[key] === token) {
+                displaced = futureMap.put(key, future)
+            } else {
+                selfRejected = true
+            }
+        }
+        displaced?.cancel()
+        if (selfRejected) {
             future.cancel()
-            futureMap.remove(key, future)
             untrackIfIdle()
         }
     }
@@ -260,16 +273,18 @@ abstract class DebounceFunction<K : Any>(
         val allDebounceFunctions: CopyOnWriteArrayList<DebounceFunction<*>>
             get() = registry.snapshot()
 
-        val globalTypes = CopyOnWriteArrayList<Class<*>>()
+        // 仅以弱引用持有全局键类型，避免插件自定义键类钉死 PluginClassLoader；共享服务端类随服务器存活不受单插件卸载影响
+        private val globalTypeRegistry = ScopedWeakRegistry<Class<*>>("DebounceFunction.globalTypeCleanup") {}
+
+        val globalTypes: CopyOnWriteArrayList<Class<*>>
+            get() = globalTypeRegistry.snapshot()
 
         fun registerGlobalType(type: Class<*>) {
-            if (type !in globalTypes) {
-                globalTypes += type
-            }
+            globalTypeRegistry.registerUnique(type)
         }
 
         fun isGlobalType(type: Class<*>): Boolean {
-            return globalTypes.any { it == type }
+            return globalTypeRegistry.containsIdentity(type)
         }
 
         fun addDebounceFunction(debounceFunction: DebounceFunction<*>) {

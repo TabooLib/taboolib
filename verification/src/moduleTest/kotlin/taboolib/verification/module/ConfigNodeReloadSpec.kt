@@ -10,6 +10,7 @@ import taboolib.module.configuration.*
 import taboolib.verification.common.CommonSandbox
 import taboolib.verification.common.WithCommonSandbox
 import java.io.File
+import java.lang.ref.WeakReference
 import java.lang.reflect.Proxy
 
 @WithCommonSandbox
@@ -53,5 +54,40 @@ class ConfigNodeReloadSpec {
         file.writeText("display-name: closed\n")
         peer.scoped { holder.config.reload() }
         assertEquals("updated", options.displayName)
+    }
+
+    @Test
+    fun `short-lived ConfigFile onReload keeps closeable count O(1) and allows payload GC`(sandbox: CommonSandbox) {
+        val plugin = sandbox.createPlugin("EphemeralConfigPlugin")
+        val before = plugin.ctx.closeableCount
+        val cfgRefs = ArrayList<WeakReference<Configuration>>()
+        val payloadRefs = ArrayList<WeakReference<ByteArray>>()
+
+        plugin.scoped {
+            repeat(200) {
+                val cfg = Configuration.empty(Type.YAML, true)
+                val payload = ByteArray(4096)
+                cfgRefs += WeakReference(cfg)
+                payloadRefs += WeakReference(payload)
+                cfg.onReload { payload.size }
+            }
+        }
+        val after = plugin.ctx.closeableCount
+        org.junit.jupiter.api.Assertions.assertTrue(
+            after - before <= 1,
+            "ConfigFile.onReload must register at most 1 closeable per PluginContext (before=$before, after=$after)",
+        )
+        var remainingCfg = cfgRefs.size
+        var remainingPayload = payloadRefs.size
+        repeat(15) {
+            System.gc()
+            Thread.sleep(50)
+            remainingCfg = cfgRefs.count { it.get() != null }
+            remainingPayload = payloadRefs.count { it.get() != null }
+            if (remainingCfg == 0 && remainingPayload == 0) return@repeat
+        }
+        assertEquals(0, remainingCfg, "Short-lived ConfigFile instances must be GC-collected while context is open")
+        assertEquals(0, remainingPayload, "Short-lived ConfigFile onReload payloads must be GC-collected while context is open")
+        plugin.ctx.close()
     }
 }

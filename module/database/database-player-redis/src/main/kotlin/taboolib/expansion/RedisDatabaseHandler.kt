@@ -8,6 +8,7 @@ import taboolib.library.configuration.ConfigurationSection
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  *  创建 Redis 数据管理器
@@ -42,6 +43,7 @@ class RedisDatabaseHandler(
     private var connector: SingleRedisConnector? = null
     var connection: SingleRedisConnection? = null
     private val closed = AtomicBoolean(false)
+    private val contextRegistration = AtomicReference<AutoCloseable?>(null)
 
     /**
      * 玩家Redis数据容器。
@@ -64,7 +66,7 @@ class RedisDatabaseHandler(
             connection?.close()
             connection = connector!!.connect().connection()
         }
-        TabooLib.activeContextOrNull()?.addCloseable(this)
+        contextRegistration.getAndSet(TabooLib.activeContextOrNull()?.registerCloseable(this))?.close()
     }
 
     /**
@@ -91,6 +93,7 @@ class RedisDatabaseHandler(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        contextRegistration.getAndSet(null)?.close()
         runCatching { connection?.close() }
         runCatching { connector?.close() }
         runCatching { (database.dataSource as? AutoCloseable)?.close() }

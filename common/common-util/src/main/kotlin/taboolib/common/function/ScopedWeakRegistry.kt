@@ -46,6 +46,32 @@ class ScopedWeakRegistry<T : Any>(
         }
     }
 
+    fun registerUnique(item: T, owner: PluginContext? = null) {
+        if (owner != null && owner.isClosed) {
+            onEvict(item)
+            return
+        }
+        drainCleared()
+        if (containsIdentity(item)) {
+            return
+        }
+        synchronized(this) {
+            if (!containsIdentity(item)) {
+                register(item, owner)
+            }
+        }
+    }
+
+    fun containsIdentity(item: T): Boolean {
+        drainCleared()
+        for (entry in entries) {
+            if (entry.get() === item) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun snapshot(): CopyOnWriteArrayList<T> {
         drainCleared()
         val live = ArrayList<T>(entries.size)

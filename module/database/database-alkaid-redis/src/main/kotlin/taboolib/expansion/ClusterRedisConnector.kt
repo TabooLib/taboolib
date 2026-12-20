@@ -21,7 +21,7 @@ import redis.clients.jedis.HostAndPort
 import redis.clients.jedis.JedisCluster
 import taboolib.common.TabooLib
 import java.io.Closeable
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class ClusterRedisConnector : Closeable {
 
@@ -36,7 +36,7 @@ class ClusterRedisConnector : Closeable {
     lateinit var cluster: JedisCluster
     val nodes: LinkedHashSet<HostAndPort> = linkedSetOf()
     val genericObjectPoolConfig = GenericObjectPoolConfig<Connection>()
-    private val closeableRegistered = AtomicBoolean(false)
+    private val contextRegistration = AtomicReference<AutoCloseable?>(null)
 
 
     fun build(): ClusterRedisConnector {
@@ -49,9 +49,7 @@ class ClusterRedisConnector : Closeable {
         } else {
             JedisCluster(nodes, timeout, timeout, genericObjectPoolConfig)
         }
-        if (closeableRegistered.compareAndSet(false, true)) {
-            TabooLib.activeContextOrNull()?.addCloseable(this)
-        }
+        contextRegistration.getAndSet(TabooLib.activeContextOrNull()?.registerCloseable(this))?.close()
         return this
     }
 
@@ -59,6 +57,7 @@ class ClusterRedisConnector : Closeable {
      * 关闭连接
      */
     override fun close() {
+        contextRegistration.getAndSet(null)?.close()
         if (::cluster.isInitialized) {
             runCatching { cluster.close() }
         }
