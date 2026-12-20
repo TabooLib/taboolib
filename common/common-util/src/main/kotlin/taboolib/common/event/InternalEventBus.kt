@@ -76,7 +76,8 @@ interface InternalEventBus {
                     priorities.getOrPut(priority) { CopyOnWriteArrayList() }.add(registeredListener)
                     priorities
                 }
-                owner?.addCloseable(AutoCloseable { registeredListener.cancel() })
+                val registration = owner?.registerCloseable { registeredListener.cancel() }
+                registeredListener.attachRegistration(registration)
                 return registeredListener
             }
 
@@ -89,7 +90,32 @@ interface InternalEventBus {
                 val listener: (event: Any) -> Unit
             ) : InternalListener {
 
+                @Volatile
+                private var cancelled = false
+
+                @Volatile
+                private var closeRegistration: AutoCloseable? = null
+
+                fun attachRegistration(registration: AutoCloseable?) {
+                    if (registration == null) {
+                        return
+                    }
+                    if (cancelled) {
+                        registration.close()
+                        return
+                    }
+                    closeRegistration = registration
+                    if (cancelled) {
+                        closeRegistration = null
+                        registration.close()
+                    }
+                }
+
                 override fun cancel() {
+                    cancelled = true
+                    val registration = closeRegistration
+                    closeRegistration = null
+                    registration?.close()
                     // 与注册按事件类型互斥，最后一个监听器注销时释放事件类及其插件加载器。
                     registeredListeners.computeIfPresent(cls) { _, priorities ->
                         val listeners = priorities[priority]

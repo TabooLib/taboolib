@@ -5,10 +5,13 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import taboolib.common.event.InternalEvent
+import taboolib.common.event.InternalEventBus
 import taboolib.common.function.DebounceFunction
 import taboolib.common.function.ThrottleFunction
 import taboolib.common.function.debounce
 import taboolib.common.function.throttle
+import taboolib.common5.FileWatcher
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.service.PlatformExecutor
 import taboolib.common.platform.service.PlatformIO
@@ -17,6 +20,7 @@ import taboolib.common.util.sync
 import taboolib.verification.common.CommonSandbox
 import taboolib.verification.common.WithCommonSandbox
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -227,5 +231,131 @@ class SyncDebounceThrottleSpec {
             keyed in ThrottleFunction.allThrottleFunctions,
             "Closing PluginContext must evict ThrottleFunction from global registry",
         )
+    }
+
+    @Test
+    fun `short-lived DebounceFunction and ThrottleFunction instances are GC-collectible before context close`(sandbox: CommonSandbox) {
+        class EphemeralGlobalKey(val id: Int)
+        DebounceFunction.registerGlobalType(EphemeralGlobalKey::class.java)
+        ThrottleFunction.registerGlobalType(EphemeralGlobalKey::class.java)
+
+        val plugin = sandbox.createPlugin("EphemeralDebounceThrottlePlugin")
+        TestExecutorService("EphemeralDebounceThrottlePlugin", sandbox.workDir).use { exec ->
+            exec.mainLoop.submit {}.get(2, TimeUnit.SECONDS)
+            PlatformFactory.registerService(PlatformExecutor::class.java.name, exec, plugin.ctx)
+            PlatformFactory.registerService(PlatformIO::class.java.name, exec, plugin.ctx)
+
+            val closeablesBefore = plugin.ctx.closeableCount
+
+            val refs = ArrayList<WeakReference<Any>>()
+            val finished = CountDownLatch(1)
+            plugin.scoped {
+                // 1. 模拟每个实体创建一个未触发过的 Singleton debounce
+                repeat(200) {
+                    val payload = ByteArray(1024)
+                    val deb = debounce(delay = 0L, async = true) { payload.size }
+                    refs += WeakReference(deb)
+                    refs += WeakReference(payload)
+                }
+                // 2. 触发一次 debounce，任务完成后也必须立即脱离 PluginContext 强引用
+                val firedPayload = ByteArray(1024)
+                val fired = debounce(delay = 50L, async = true) {
+                    firedPayload.size
+                    finished.countDown()
+                }
+                refs += WeakReference(fired)
+                refs += WeakReference(firedPayload)
+                fired()
+
+                // 3. 全局键类型的短生命周期 debounce / throttle 同样不能被全局表或 closeables 钉死
+                repeat(200) {
+                    val debPayload = ByteArray(1024)
+                    val debGlobal = debounce<EphemeralGlobalKey>(delay = 50L, async = true) { debPayload.size }
+                    val thrPayload = ByteArray(1024)
+                    val thrGlobal = throttle<EphemeralGlobalKey>(delay = 100L) { thrPayload.size }
+                    refs += WeakReference(debGlobal)
+                    refs += WeakReference(debPayload)
+                    refs += WeakReference(thrGlobal)
+                    refs += WeakReference(thrPayload)
+                }
+            }
+            assertTrue(finished.await(2, TimeUnit.SECONDS), "Scheduled debounced task must complete")
+            Thread.sleep(100)
+
+            val closeablesAfter = plugin.ctx.closeableCount
+            assertTrue(
+                closeablesAfter - closeablesBefore <= 3,
+                "PluginContext.closeables must stay O(1) across ephemeral instances (before=$closeablesBefore, after=$closeablesAfter)",
+            )
+
+            // 触发 GC 并等待弱引用回收（对象此时未被任何业务引用持有，PluginContext 仍处于打开状态）
+            var remaining = refs.size
+            repeat(12) {
+                System.gc()
+                System.runFinalization()
+                Thread.sleep(50)
+                remaining = refs.count { it.get() != null }
+                if (remaining == 0) {
+                    return@repeat
+                }
+            }
+            assertEquals(0, remaining, "All short-lived Debounce/Throttle instances and captured payloads must be collected while context is open")
+
+            // 4. 挂起中的 debounce 任务在插件关闭时仍必须被取消
+            val leakedAfterClose = AtomicInteger(0)
+            plugin.scoped {
+                val pending = debounce(delay = 200L, async = true) { leakedAfterClose.incrementAndGet() }
+                pending()
+            }
+            plugin.ctx.close()
+            Thread.sleep(300)
+            assertEquals(0, leakedAfterClose.get(), "Pending debounced task must be cancelled when PluginContext closes")
+        }
+    }
+
+    @Test
+    fun `InternalEventBus and FileWatcher detach PluginContext closeables on cancel or remove`(sandbox: CommonSandbox) {
+        class EphemeralInternalEvent : InternalEvent()
+
+        val plugin = sandbox.createPlugin("DetachEventAndWatcherPlugin")
+        val before = plugin.ctx.closeableCount
+        val payloadRefs = ArrayList<WeakReference<ByteArray>>()
+
+        plugin.scoped {
+            repeat(100) {
+                val payload = ByteArray(1024)
+                payloadRefs += WeakReference(payload)
+                val listener = InternalEventBus.listen(EphemeralInternalEvent::class.java) { payload.size }
+                listener.cancel()
+            }
+        }
+        assertEquals(before, plugin.ctx.closeableCount, "Cancelling InternalEventBus listeners must detach their closeables")
+
+        val tempFile = File(sandbox.workDir, "watch-detach.yml").apply { writeText("k: 1\n") }
+        try {
+            plugin.scoped {
+                repeat(20) {
+                    val payload = ByteArray(1024)
+                    payloadRefs += WeakReference(payload)
+                    FileWatcher.INSTANCE.addSimpleListener(tempFile) { payload.size }
+                    FileWatcher.INSTANCE.removeListener(tempFile)
+                }
+            }
+            assertEquals(before, plugin.ctx.closeableCount, "Removing FileWatcher listeners must detach their closeables")
+        } finally {
+            FileWatcher.INSTANCE.release()
+        }
+
+        var remaining = payloadRefs.size
+        repeat(12) {
+            System.gc()
+            Thread.sleep(40)
+            remaining = payloadRefs.count { it.get() != null }
+            if (remaining == 0) {
+                return@repeat
+            }
+        }
+        assertEquals(0, remaining, "Cancelled listener and removed FileWatcher payloads must be GC-collected while context is open")
+        plugin.ctx.close()
     }
 }

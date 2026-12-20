@@ -141,8 +141,13 @@ abstract class ThrottleFunction<K : Any>(
 
     companion object {
 
-        // 所有被创建的节流函数
-        val allThrottleFunctions = CopyOnWriteArrayList<ThrottleFunction<*>>()
+        private val registry = ScopedWeakRegistry<ThrottleFunction<*>>("ThrottleFunction.globalCleanup") {
+            it.clearAll()
+        }
+
+        // 当前仍存活的全局键类型节流函数快照；底层由 ScopedWeakRegistry 弱引用持有。
+        val allThrottleFunctions: CopyOnWriteArrayList<ThrottleFunction<*>>
+            get() = registry.snapshot()
 
         // 需要被平台事件全局清理的键类型
         val globalTypes = CopyOnWriteArrayList<Class<*>>()
@@ -159,14 +164,9 @@ abstract class ThrottleFunction<K : Any>(
             return globalTypes.any { it == type }
         }
 
-        // 添加节流函数到列表
+        // 添加节流函数到弱引用全局列表，并按 PluginContext 仅注册一次关闭清理钩子
         fun addThrottleFunction(throttleFunction: ThrottleFunction<*>) {
-            allThrottleFunctions.add(throttleFunction)
-            // 绑定当前插件上下文生命周期，卸载/重载时自动摘除并清空记录，避免全局表持有 ClassLoader 泄漏
-            ScopedContext.currentOrNull()?.addCloseable(AutoCloseable {
-                allThrottleFunctions.remove(throttleFunction)
-                throttleFunction.clearAll()
-            })
+            registry.register(throttleFunction, ScopedContext.currentOrNull())
         }
     }
 }

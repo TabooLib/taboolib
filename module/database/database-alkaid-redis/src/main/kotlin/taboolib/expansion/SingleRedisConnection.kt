@@ -40,10 +40,7 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
     private val service: ExecutorService = Executors.newCachedThreadPool()
     private val closed = AtomicBoolean(false)
     private val activeSubscriptions = CopyOnWriteArrayList<Closeable>()
-
-    init {
-        TabooLib.activeContextOrNull()?.addCloseable(this)
-    }
+    private val contextRegistration: AutoCloseable? = TabooLib.activeContextOrNull()?.registerCloseable(this)
 
     private fun <T> exec(func: (Jedis) -> T): T {
         if (closed.get()) {
@@ -104,6 +101,7 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
      */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        contextRegistration?.close()
         activeSubscriptions.forEach { runCatching { it.close() } }
         activeSubscriptions.clear()
         runCatching { pool.destroy() }
@@ -190,23 +188,13 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
         val ctx = TabooLib.activeContextOrNull()
         val cancelled = AtomicBoolean(false)
         val activePubSub = AtomicReference<JedisPubSub?>(null)
-        val closer = object : Closeable {
-            override fun close() {
-                if (cancelled.compareAndSet(false, true)) {
-                    activeSubscriptions.remove(this)
-                    val ps = activePubSub.get()
-                    if (ps != null) {
-                        runCatching {
-                            if (patternMode) ps.punsubscribe() else ps.unsubscribe()
-                        }
-                    }
+        registerSubscription(ctx, activeSubscriptions, ctx?.let { resourcesFor(it) }, cancelled) {
+            val ps = activePubSub.get()
+            if (ps != null) {
+                runCatching {
+                    if (patternMode) ps.punsubscribe() else ps.unsubscribe()
                 }
             }
-        }
-        activeSubscriptions.add(closer)
-        if (ctx != null) {
-            resourcesFor(ctx).add(closer)
-            ctx.addCloseable(closer)
         }
         service.submit {
             try {
@@ -234,20 +222,10 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
         val ctx = TabooLib.activeContextOrNull()
         val cancelled = AtomicBoolean(false)
         val pubSub = createPubSub(patternMode, ctx, cancelled, func)
-        val closer = object : Closeable {
-            override fun close() {
-                if (cancelled.compareAndSet(false, true)) {
-                    activeSubscriptions.remove(this)
-                    runCatching {
-                        if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
-                    }
-                }
+        registerSubscription(ctx, activeSubscriptions, ctx?.let { resourcesFor(it) }, cancelled) {
+            runCatching {
+                if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
             }
-        }
-        activeSubscriptions.add(closer)
-        if (ctx != null) {
-            resourcesFor(ctx).add(closer)
-            ctx.addCloseable(closer)
         }
         return pubSub
     }
@@ -438,6 +416,37 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
 
     internal companion object {
 
+        internal fun registerSubscription(
+            ctx: PluginContext?,
+            activeSubscriptions: CopyOnWriteArrayList<Closeable>,
+            resources: CopyOnWriteArrayList<Closeable>?,
+            cancelled: AtomicBoolean,
+            onClose: () -> Unit,
+        ) {
+            var ctxRegistration: AutoCloseable? = null
+            val closer = object : Closeable {
+                override fun close() {
+                    if (cancelled.compareAndSet(false, true)) {
+                        activeSubscriptions.remove(this)
+                        resources?.remove(this)
+                        ctxRegistration?.close()
+                        ctxRegistration = null
+                        onClose()
+                    }
+                }
+            }
+            activeSubscriptions.add(closer)
+            if (ctx != null) {
+                resources?.add(closer)
+                ctxRegistration = ctx.registerCloseable(closer)
+                if (cancelled.get()) {
+                    resources?.remove(closer)
+                    ctxRegistration?.close()
+                    ctxRegistration = null
+                }
+            }
+        }
+
         private val RESOURCES_KEY = ContextKey.of<CopyOnWriteArrayList<Closeable>>("SingleRedisConnection.resources")
 
         internal fun resourcesFor(ctx: PluginContext): CopyOnWriteArrayList<Closeable> {
@@ -451,8 +460,9 @@ class SingleRedisConnection(internal var pool: JedisPool, internal val connector
         private fun onDisable() {
             val ctx = TabooLib.activeContextOrNull() ?: return
             val list = ctx.get(RESOURCES_KEY) ?: return
-            list.forEach { runCatching { it.close() } }
+            val snapshot = ArrayList(list)
             list.clear()
+            snapshot.forEach { runCatching { it.close() } }
         }
     }
 }

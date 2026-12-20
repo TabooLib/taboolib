@@ -58,11 +58,42 @@ public final class PluginContext implements AutoCloseable {
     /** 基于 {@link ContextKey} 对象身份索引的单插件类型安全作用域数据表。 */
     private final ConcurrentHashMap<ContextKey<?>, Object> data = new ConcurrentHashMap<>();
 
-    /** 保护 {@link #closed} 状态与 {@link #closeables} 注册列表并发读写的互斥锁。 */
+    /**
+     * 可在 {@link #close()} 前以 O(1) 摘除的关闭回调节点（双向链表，保持注册逆序关闭且摘除后立刻断开强引用）。
+     */
+    private final class CloseableNode implements AutoCloseable {
+
+        private CloseableNode prev;
+        private CloseableNode next;
+        private AutoCloseable action;
+        private boolean linked = true;
+
+        private CloseableNode(AutoCloseable action) {
+            this.action = action;
+        }
+
+        @Override
+        public void close() {
+            synchronized (closeLock) {
+                if (!linked) {
+                    return;
+                }
+                unlinkNodeLocked(this);
+            }
+        }
+    }
+
+    private static final AutoCloseable NOOP_CLOSEABLE = () -> {};
+
+    /** 保护 {@link #closed} 状态与关闭回调双向链表并发读写的互斥锁。 */
     private final Object closeLock = new Object();
 
-    /** 需在 {@link #close()} 时按逆序关闭的资源列表。 */
-    private final List<AutoCloseable> closeables = new ArrayList<>();
+    /** 需在 {@link #close()} 时按逆序关闭的资源双向链表头/尾节点及活跃数量。 */
+    private CloseableNode closeableHead;
+
+    private CloseableNode closeableTail;
+
+    private int closeableCount;
 
     /** 除主类加载器外通过 {@link #attachClassLoader(ClassLoader)} 额外绑定的附属类加载器列表。 */
     private final List<ClassLoader> boundClassLoaders = new CopyOnWriteArrayList<>();
@@ -472,24 +503,82 @@ public final class PluginContext implements AutoCloseable {
 
     /**
      * 注册随插件卸载一起释放的资源；若上下文已关闭则立即关闭该资源。
+     * <p>
+     * <b>仅适用于插件级长生命周期资源。</b> 若资源可能在插件运行期间提前结束（监听器、回调、连接、订阅、短期对象），
+     * 请改用 {@link #registerCloseable(AutoCloseable)} 并在结束时关闭返回句柄，或按 {@link ContextKey} 单次聚合清理，
+     * 否则会强引用钉死回调及其捕获对象直到插件关闭。
      *
      * @param closeable 待托管的可关闭资源（为 {@code null} 时忽略）
      */
     public void addCloseable(AutoCloseable closeable) {
+        registerCloseable(closeable);
+    }
+
+    /**
+     * 注册随插件卸载一起释放的资源，并返回可 O(1) 摘除的句柄；若上下文已关闭则立即关闭该资源并返回空句柄。
+     * <p>
+     * 调用返回句柄的 {@link AutoCloseable#close()} <b>仅摘除注册并立即断开强引用</b>，不会执行原 {@code closeable}；
+     * 该操作幂等且线程安全。
+     *
+     * @param closeable 待托管的可关闭资源（为 {@code null} 时忽略并返回空句柄）
+     * @return 用于提前注销该注册项的句柄
+     */
+    @NotNull
+    public AutoCloseable registerCloseable(@Nullable AutoCloseable closeable) {
         if (closeable == null) {
-            return;
+            return NOOP_CLOSEABLE;
         }
-        boolean closeImmediately = false;
+        CloseableNode node = null;
         synchronized (closeLock) {
-            if (closed) {
-                closeImmediately = true;
-            } else {
-                closeables.add(closeable);
+            if (!closed) {
+                node = new CloseableNode(closeable);
+                if (closeableTail == null) {
+                    closeableHead = node;
+                    closeableTail = node;
+                } else {
+                    closeableTail.next = node;
+                    node.prev = closeableTail;
+                    closeableTail = node;
+                }
+                closeableCount++;
             }
         }
-        if (closeImmediately) {
+        if (node == null) {
             closeQuietly(closeable);
+            return NOOP_CLOSEABLE;
         }
+        return node;
+    }
+
+    /**
+     * 返回当前尚未摘除且尚未关闭的托管回调数量（用于泄漏检测与运维诊断）。
+     *
+     * @return 当前挂载的关闭回调数量
+     */
+    public int getCloseableCount() {
+        synchronized (closeLock) {
+            return closeableCount;
+        }
+    }
+
+    private void unlinkNodeLocked(CloseableNode node) {
+        CloseableNode p = node.prev;
+        CloseableNode n = node.next;
+        if (p != null) {
+            p.next = n;
+        } else {
+            closeableHead = n;
+        }
+        if (n != null) {
+            n.prev = p;
+        } else {
+            closeableTail = p;
+        }
+        node.prev = null;
+        node.next = null;
+        node.action = null;
+        node.linked = false;
+        closeableCount--;
     }
 
     /**
@@ -513,12 +602,27 @@ public final class PluginContext implements AutoCloseable {
                 return;
             }
             closed = true;
-            snapshot = new ArrayList<>(closeables);
-            closeables.clear();
+            snapshot = new ArrayList<>(closeableCount);
+            // 从尾向头收集以保持逆序关闭，同时彻底断开链表与 action 强引用
+            CloseableNode cursor = closeableTail;
+            while (cursor != null) {
+                CloseableNode prev = cursor.prev;
+                if (cursor.action != null) {
+                    snapshot.add(cursor.action);
+                }
+                cursor.prev = null;
+                cursor.next = null;
+                cursor.action = null;
+                cursor.linked = false;
+                cursor = prev;
+            }
+            closeableHead = null;
+            closeableTail = null;
+            closeableCount = 0;
         }
-        // 在锁外逆序关闭已注册资源，避免回调重入 addCloseable 引发死锁
-        for (int i = snapshot.size() - 1; i >= 0; i--) {
-            closeQuietly(snapshot.get(i));
+        // 在锁外逆序关闭已注册资源，避免回调重入 addCloseable/registerCloseable 引发死锁
+        for (AutoCloseable closeable : snapshot) {
+            closeQuietly(closeable);
         }
         ClassLoader primaryLoader = pluginClassLoader;
         String pkg = pluginPackage;

@@ -75,9 +75,9 @@ class ResourceReader @JvmOverloads constructor(
                 }
                 val langFile = LanguageFile(file, nodes)
                 files[code] = langFile
-                // 文件变动监听（绑定 ownerCtx 并在卸载时注销）
+                // 文件变动监听（由 FileWatcher 统一绑定 ctx 并在卸载时仅注销本插件监听）
                 if (state.enableFileWatcher) {
-                    FileWatcher.INSTANCE.addSimpleListener(file) { _ ->
+                    FileWatcher.INSTANCE.addSimpleListener(file, { _ ->
                         if (ctx.isClosed) return@addSimpleListener
                         ScopedContext.runWith(ctx) {
                             val fresh = HashMap<String, Type>()
@@ -86,10 +86,7 @@ class ResourceReader @JvmOverloads constructor(
                             langFile.nodes.putAll(fresh)
                             langFile.nodes.keys.retainAll(fresh.keys)
                         }
-                    }
-                    ctx.addCloseable(AutoCloseable {
-                        runCatching { FileWatcher.INSTANCE.removeListener(file) }
-                    })
+                    }, false, ctx)
                 }
             } else {
                 val file = fileName?.let { "$code.${it.substringAfterLast('.')}" } ?: code

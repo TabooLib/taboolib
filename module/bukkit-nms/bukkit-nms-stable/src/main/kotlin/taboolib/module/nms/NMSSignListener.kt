@@ -7,6 +7,7 @@ import taboolib.common.platform.Platform
 import taboolib.common.platform.PlatformSide
 import taboolib.common.platform.event.SubscribeEvent
 import taboolib.common.platform.function.submit
+import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.platform.BukkitPlatform
@@ -26,6 +27,8 @@ internal object NMSSignListener {
 
     private class CallbackEntry(val owner: PluginContext?, val func: (Array<String>) -> Unit)
 
+    private val CLEANUP_KEY = ContextKey.of<Boolean>("NMSSignListener.cleanup")
+
     private val ownedCallbacks = ConcurrentHashMap<String, CallbackEntry>()
 
     /**
@@ -36,10 +39,20 @@ internal object NMSSignListener {
 
     fun registerCallback(playerName: String, func: (Array<String>) -> Unit) {
         val owner = ScopedContext.currentOrNull()
+        if (owner != null && owner.isClosed) {
+            return
+        }
         val entry = CallbackEntry(owner, func)
         ownedCallbacks[playerName] = entry
         callback.remove(playerName)
-        owner?.addCloseable(AutoCloseable { ownedCallbacks.remove(playerName, entry) })
+        if (owner != null && owner.putIfAbsent(CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
+            owner.addCloseable(AutoCloseable {
+                ownedCallbacks.entries.removeIf { it.value.owner === owner }
+            })
+        }
+        if (owner != null && owner.isClosed) {
+            ownedCallbacks.remove(playerName, entry)
+        }
     }
 
     /**

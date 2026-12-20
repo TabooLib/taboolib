@@ -44,12 +44,14 @@ class PlayerSessionMap<V : Any> @JvmOverloads constructor(
 
     private val store = ConcurrentHashMap<UUID, SessionEntry<V>>()
     private val cleanupRequested = AtomicBoolean(false)
+    private val contextRegistration: AutoCloseable?
 
     init {
         PlayerSessionLifecycle.register(this)
         if (context != null) {
-            context.addCloseable(AutoCloseable { close() })
+            contextRegistration = context.registerCloseable { close() }
         } else {
+            contextRegistration = null
             TabooLib.warning(
                 TabooLib.t(
                     "PlayerSessionMap 创建时未绑定 PluginContext，将无法随插件卸载自动清理；请传入 PluginContext 或在卸载时手动调用 close()。",
@@ -296,6 +298,7 @@ class PlayerSessionMap<V : Any> @JvmOverloads constructor(
      * 取消会话容器的生命周期注册，并清空内部数据。
      */
     override fun close() {
+        contextRegistration?.close()
         PlayerSessionLifecycle.unregister(this)
         clear()
     }

@@ -31,9 +31,7 @@ abstract class Container<T : ColumnBuilder>(val host: Host<T>) {
     /** 待建索引列（按容器实例隔离，避免多插件并发共享核冲突） */
     internal val pendingKeyColumns = ConcurrentHashMap<String, List<String>>()
 
-    init {
-        TabooLib.activeContextOrNull()?.addCloseable(AutoCloseable { close() })
-    }
+    private val contextRegistration: AutoCloseable? = TabooLib.activeContextOrNull()?.registerCloseable { close() }
 
     /** 表前缀，所有表名统一加此前缀 */
     var tablePrefix: String = ""
@@ -221,6 +219,7 @@ abstract class Container<T : ColumnBuilder>(val host: Host<T>) {
         if (!closed.compareAndSet(false, true)) {
             return
         }
+        contextRegistration?.close()
         if (lazyDataSource.isInitialized()) {
             val ds = lazyDataSource.value
             if (ds is AutoCloseable) {

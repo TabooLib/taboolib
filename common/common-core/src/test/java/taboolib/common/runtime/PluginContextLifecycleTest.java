@@ -70,6 +70,59 @@ public class PluginContextLifecycleTest {
     }
 
     @Test
+    void testRegisterCloseableDetachesInO1PreservesLifoAndReleasesReferences() throws Exception {
+        PluginContext ctx = newContext("DetachPlugin");
+        List<String> closedOrder = new ArrayList<>();
+
+        AutoCloseable r1 = ctx.registerCloseable(() -> closedOrder.add("r1"));
+        AutoCloseable r2 = ctx.registerCloseable(() -> closedOrder.add("r2"));
+        byte[][] holder = new byte[][]{new byte[4096]};
+        WeakReference<byte[]> payloadRef = new WeakReference<>(holder[0]);
+        AutoCloseable r3 = ctx.registerCloseable(() -> {
+            byte[] data = holder[0];
+            if (data != null && data.length > 0) {
+                closedOrder.add("r3");
+            }
+        });
+        holder[0] = null;
+        AutoCloseable r4 = ctx.registerCloseable(() -> closedOrder.add("r4"));
+
+        assertEquals(4, ctx.getCloseableCount());
+        // 摘除中间节点 r3（并重复摘除验证幂等），不应触发其回调
+        r3.close();
+        r3.close();
+        assertEquals(3, ctx.getCloseableCount());
+        assertTrue(closedOrder.isEmpty(), "Detaching registration handle must not invoke target closeable");
+
+        // 摘除后捕获对象在上下文仍打开时必须可被 GC 回收
+        r3 = null;
+        for (int i = 0; i < 12 && payloadRef.get() != null; i++) {
+            System.gc();
+            Thread.sleep(25);
+        }
+        assertNull(payloadRef.get(), "Detached closeable closure must become GC-eligible immediately");
+
+        // 摘除尾节点 r4 与头节点 r1，仅剩 r2；关闭上下文仅执行 r2
+        r4.close();
+        r1.close();
+        assertEquals(1, ctx.getCloseableCount());
+        ctx.close();
+        assertEquals(0, ctx.getCloseableCount());
+        assertEquals(List.of("r2"), closedOrder);
+        // close() 后再次调用旧句柄必须安全幂等
+        r2.close();
+
+        // LIFO 顺序校验
+        PluginContext lifoCtx = newContext("LifoPlugin");
+        List<String> order = new ArrayList<>();
+        lifoCtx.registerCloseable(() -> order.add("first"));
+        lifoCtx.registerCloseable(() -> order.add("second"));
+        lifoCtx.registerCloseable(() -> order.add("third"));
+        lifoCtx.close();
+        assertEquals(List.of("third", "second", "first"), order);
+    }
+
+    @Test
     void testConcurrentAddCloseableWithCloseNeverDropsOrDoubleClosesResources() throws Exception {
         PluginContext ctx = newContext("ConcurrentPlugin");
         int threads = 8;

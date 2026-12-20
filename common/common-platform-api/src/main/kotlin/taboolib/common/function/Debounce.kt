@@ -4,6 +4,7 @@ import taboolib.common.TabooLib
 import taboolib.common.platform.function.isPrimaryThread
 import taboolib.common.platform.function.submit
 import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import java.util.concurrent.ConcurrentHashMap
@@ -17,8 +18,13 @@ abstract class DebounceFunction<K : Any>(
     val futureMap = ConcurrentHashMap<K, PlatformExecutor.PlatformTask>()
     val tokenMap = ConcurrentHashMap<K, Any>()
 
+    private val activeLock = Any()
+
     @Volatile
     private var ownerContext: PluginContext? = null
+
+    @Volatile
+    private var activeContext: PluginContext? = null
 
     init {
         bindOwnerContext(null)
@@ -30,11 +36,38 @@ abstract class DebounceFunction<K : Any>(
         }
         val resolved = ScopedContext.currentOrNull() ?: TabooLib.contextOfOrNull(actionClass) ?: return
         ownerContext = resolved
-        // 绑定所属插件上下文生命周期，卸载/重载时统一摘除并取消挂起任务，防 ClassLoader 泄漏
-        resolved.addCloseable(AutoCloseable {
-            allDebounceFunctions.remove(this)
-            clearAll()
-        })
+    }
+
+    private fun trackActive(ctx: PluginContext, key: K, token: Any): Boolean {
+        synchronized(activeLock) {
+            if (ctx.isClosed || ctx.isStopped || tokenMap[key] !== token) {
+                return false
+            }
+            val previous = activeContext
+            if (previous != null && previous !== ctx) {
+                previous.get(ACTIVE_KEY)?.remove(this)
+            }
+            val activeSet = activeSetOf(ctx)
+            // 仅在存在挂起任务期间由 activeSet 强持有，任务结束或清空后立刻摘除，避免短生命周期对象被 PluginContext 钉死。
+            activeSet.add(this)
+            activeContext = ctx
+            if (ctx.isClosed) {
+                activeSet.remove(this)
+                activeContext = null
+                return false
+            }
+            return true
+        }
+    }
+
+    private fun untrackIfIdle() {
+        synchronized(activeLock) {
+            if (tokenMap.isEmpty() && futureMap.isEmpty()) {
+                val ctx = activeContext ?: return
+                ctx.get(ACTIVE_KEY)?.remove(this)
+                activeContext = null
+            }
+        }
     }
 
     /**
@@ -44,6 +77,7 @@ abstract class DebounceFunction<K : Any>(
     open fun removeKey(key: Any) {
         tokenMap.remove(key)
         futureMap.remove(key)?.cancel()
+        untrackIfIdle()
     }
 
     /**
@@ -54,6 +88,7 @@ abstract class DebounceFunction<K : Any>(
         tokenMap.clear()
         futureMap.values.forEach { it.cancel() }
         futureMap.clear()
+        untrackIfIdle()
     }
 
     protected fun scheduleDebounced(key: K, delay: Long, block: () -> Unit) {
@@ -63,6 +98,11 @@ abstract class DebounceFunction<K : Any>(
         }
         val token = Any()
         tokenMap[key] = token
+        if (ctx != null && !trackActive(ctx, key, token)) {
+            tokenMap.remove(key, token)
+            untrackIfIdle()
+            return
+        }
         val runner: PlatformExecutor.PlatformTask.() -> Unit = {
             try {
                 if (tokenMap[key] === token && (ctx == null || (!ctx.isClosed && !ctx.isStopped))) {
@@ -76,17 +116,25 @@ abstract class DebounceFunction<K : Any>(
                 if (tokenMap.remove(key, token)) {
                     futureMap.remove(key, this)
                 }
+                untrackIfIdle()
             }
         }
-        val future = if (ctx != null) {
-            submit(async = async, delay = delay / 50, ctx = ctx, executor = runner)
-        } else {
-            submit(async = async, delay = delay / 50, executor = runner)
+        val future = try {
+            if (ctx != null) {
+                submit(async = async, delay = delay / 50, ctx = ctx, executor = runner)
+            } else {
+                submit(async = async, delay = delay / 50, executor = runner)
+            }
+        } catch (ex: Throwable) {
+            tokenMap.remove(key, token)
+            untrackIfIdle()
+            throw ex
         }
         futureMap.put(key, future)?.cancel()
         if (tokenMap[key] !== token) {
             future.cancel()
             futureMap.remove(key, future)
+            untrackIfIdle()
         }
     }
 
@@ -198,7 +246,19 @@ abstract class DebounceFunction<K : Any>(
 
     companion object {
 
-        val allDebounceFunctions = CopyOnWriteArrayList<DebounceFunction<*>>()
+        private val ACTIVE_KEY = ContextKey.of<MutableSet<DebounceFunction<*>>>("DebounceFunction.active")
+
+        private val ACTIVE_CLEANUP_KEY = ContextKey.of<Boolean>("DebounceFunction.activeCleanup")
+
+        private val registry = ScopedWeakRegistry<DebounceFunction<*>>("DebounceFunction.globalCleanup") {
+            it.clearAll()
+        }
+
+        /**
+         * 当前仍存活的全局键类型防抖函数快照；底层由 [ScopedWeakRegistry] 弱引用持有。
+         */
+        val allDebounceFunctions: CopyOnWriteArrayList<DebounceFunction<*>>
+            get() = registry.snapshot()
 
         val globalTypes = CopyOnWriteArrayList<Class<*>>()
 
@@ -213,8 +273,20 @@ abstract class DebounceFunction<K : Any>(
         }
 
         fun addDebounceFunction(debounceFunction: DebounceFunction<*>) {
-            allDebounceFunctions.add(debounceFunction)
             debounceFunction.bindOwnerContext(debounceFunction.javaClass)
+            registry.register(debounceFunction, debounceFunction.ownerContext ?: ScopedContext.currentOrNull())
+        }
+
+        private fun activeSetOf(ctx: PluginContext): MutableSet<DebounceFunction<*>> {
+            val set = ctx.getOrPut(ACTIVE_KEY) { ConcurrentHashMap.newKeySet() }
+            if (ctx.putIfAbsent(ACTIVE_CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
+                ctx.addCloseable(AutoCloseable {
+                    val snapshot = set.toList()
+                    set.clear()
+                    snapshot.forEach { it.clearAll() }
+                })
+            }
+            return set
         }
     }
 }

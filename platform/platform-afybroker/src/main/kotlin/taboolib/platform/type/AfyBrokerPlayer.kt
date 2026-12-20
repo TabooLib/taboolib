@@ -340,15 +340,23 @@ class AfyBrokerPlayer(val player: BrokerPlayer) : ProxyPlayer {
     override fun onQuit(callback: Runnable) {
         val id = player.uniqueId
         val ownerCtx = ScopedContext.currentOrNull()
+        if (ownerCtx != null && ownerCtx.isClosed) {
+            return
+        }
         val entry = QuitEntry(ownerCtx, callback)
         val set = quitCallbacks.computeIfAbsent(id) { CopyOnWriteArraySet() }
         set += entry
-        ownerCtx?.addCloseable(AutoCloseable {
+        if (ownerCtx != null && ownerCtx.putIfAbsent(QUIT_CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
+            ownerCtx.addCloseable(AutoCloseable {
+                cleanupQuitCallbacks(ownerCtx)
+            })
+        }
+        if (ownerCtx != null && ownerCtx.isClosed) {
             set.remove(entry)
             if (set.isEmpty()) {
                 quitCallbacks.remove(id, set)
             }
-        })
+        }
     }
 
     override fun equals(other: Any?): Boolean {
@@ -368,7 +376,16 @@ class AfyBrokerPlayer(val player: BrokerPlayer) : ProxyPlayer {
     @PlatformSide(Platform.AFYBROKER)
     companion object {
 
+        private val QUIT_CLEANUP_KEY = taboolib.common.runtime.ContextKey.of<Boolean>("AfyBrokerPlayer.quitCleanup")
+
         private val quitCallbacks = ConcurrentHashMap<UUID, CopyOnWriteArraySet<QuitEntry>>()
+
+        private fun cleanupQuitCallbacks(ownerCtx: PluginContext) {
+            quitCallbacks.entries.removeIf { (_, entries) ->
+                entries.removeIf { it.ownerCtx === ownerCtx }
+                entries.isEmpty()
+            }
+        }
 
         @KernelScoped
         @SubscribeEvent

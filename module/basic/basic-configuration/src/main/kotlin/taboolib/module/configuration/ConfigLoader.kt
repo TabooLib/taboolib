@@ -74,10 +74,10 @@ class ConfigLoader : ClassVisitor(1) {
                 }
                 // 赋值
                 field.set(instance, conf)
-                // 自动重载（Owner Capture：后台文件变更回调与卸载清理均绑定 ownerCtx）
+                // 自动重载（Owner Capture：由 FileWatcher 统一绑定 ownerCtx 并在卸载时仅注销本插件监听）
                 if (configAnno.property("autoReload", false)) {
                     TabooLib.debug("正在监听文件变更: ${file.absolutePath}")
-                    FileWatcher.INSTANCE.addSimpleListener(file) {
+                    FileWatcher.INSTANCE.addSimpleListener(file, {
                         if (ownerCtx.isClosed) return@addSimpleListener
                         ScopedContext.runWith(ownerCtx) {
                             TabooLib.debug("文件变更: ${file.absolutePath}")
@@ -85,13 +85,7 @@ class ConfigLoader : ClassVisitor(1) {
                                 conf.loadFromFile(file)
                             }
                         }
-                    }
-                    ownerCtx.addCloseable(AutoCloseable {
-                        try {
-                            FileWatcher.INSTANCE.removeListener(file)
-                        } catch (_: Throwable) {
-                        }
-                    })
+                    }, false, ownerCtx)
                 }
                 val configFile = ConfigNodeFile(conf, file)
                 // Owner Capture：即便其他插件触发 conf.reload()，回调依然运行在原宿主 ownerCtx 下

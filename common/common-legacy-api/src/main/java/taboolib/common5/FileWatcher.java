@@ -221,7 +221,7 @@ public class FileWatcher {
             }
         }
         if (owner != null) {
-            owner.addCloseable(() -> removeListenerEntry(key, created));
+            created.attachRegistration(owner.registerCloseable(() -> removeListenerEntry(key, created)));
         }
     }
 
@@ -258,6 +258,7 @@ public class FileWatcher {
             CopyOnWriteArrayList<FileListener> removed = fileListenerMap.remove(key);
             if (removed != null) {
                 for (FileListener listener : removed) {
+                    listener.detachContext();
                     cancelIfUnreferenced(listener);
                 }
             }
@@ -279,6 +280,7 @@ public class FileWatcher {
                 fileListenerMap.remove(key, list);
             }
             for (FileListener listener : toRemove) {
+                listener.detachContext();
                 cancelIfUnreferenced(listener);
             }
         }
@@ -291,6 +293,7 @@ public class FileWatcher {
                 if (list.isEmpty()) {
                     fileListenerMap.remove(key, list);
                 }
+                target.detachContext();
                 cancelIfUnreferenced(target);
             }
         }
@@ -348,6 +351,8 @@ public class FileWatcher {
         final Consumer<File> callback;
         final WatchKey watchKey;
         final PluginContext owner;
+        private volatile boolean detached;
+        private volatile AutoCloseable contextRegistration;
 
         FileListener(File file, Consumer<File> callback, WatchService watchService, PluginContext owner) throws IOException {
             this.file = file;
@@ -394,7 +399,39 @@ public class FileWatcher {
             }
         }
 
+        void attachRegistration(AutoCloseable registration) {
+            if (registration == null) {
+                return;
+            }
+            if (detached) {
+                closeQuietly(registration);
+                return;
+            }
+            contextRegistration = registration;
+            if (detached) {
+                contextRegistration = null;
+                closeQuietly(registration);
+            }
+        }
+
+        void detachContext() {
+            detached = true;
+            AutoCloseable registration = contextRegistration;
+            contextRegistration = null;
+            if (registration != null) {
+                closeQuietly(registration);
+            }
+        }
+
+        private static void closeQuietly(AutoCloseable registration) {
+            try {
+                registration.close();
+            } catch (Throwable ignored) {
+            }
+        }
+
         public void cancel() {
+            detachContext();
             watchKey.cancel();
         }
     }

@@ -36,10 +36,7 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
     private val service: ExecutorService = Executors.newCachedThreadPool()
     private val closed = AtomicBoolean(false)
     private val activeSubscriptions = CopyOnWriteArrayList<Closeable>()
-
-    init {
-        TabooLib.activeContextOrNull()?.addCloseable(this)
-    }
+    private val contextRegistration: AutoCloseable? = TabooLib.activeContextOrNull()?.registerCloseable(this)
 
     internal companion object {
 
@@ -56,8 +53,9 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
         private fun onDisable() {
             val ctx = TabooLib.activeContextOrNull() ?: return
             val list = ctx.get(RESOURCES_KEY) ?: return
-            list.forEach { runCatching { it.close() } }
+            val snapshot = ArrayList(list)
             list.clear()
+            snapshot.forEach { runCatching { it.close() } }
         }
     }
 
@@ -71,6 +69,7 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        contextRegistration?.close()
         activeSubscriptions.forEach { runCatching { it.close() } }
         activeSubscriptions.clear()
         runCatching { connector.close() }
@@ -131,20 +130,10 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
         val ctx = TabooLib.activeContextOrNull()
         val cancelled = AtomicBoolean(false)
         val pubSub = createPubSub(patternMode, ctx, cancelled, func)
-        val closer = object : Closeable {
-            override fun close() {
-                if (cancelled.compareAndSet(false, true)) {
-                    activeSubscriptions.remove(this)
-                    runCatching {
-                        if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
-                    }
-                }
+        SingleRedisConnection.registerSubscription(ctx, activeSubscriptions, ctx?.let { resourcesFor(it) }, cancelled) {
+            runCatching {
+                if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
             }
-        }
-        activeSubscriptions.add(closer)
-        if (ctx != null) {
-            resourcesFor(ctx).add(closer)
-            ctx.addCloseable(closer)
         }
         service.submit {
             try {
@@ -168,20 +157,10 @@ class ClusterRedisConnection(val connector: ClusterRedisConnector) : Closeable, 
         val ctx = TabooLib.activeContextOrNull()
         val cancelled = AtomicBoolean(false)
         val pubSub = createPubSub(patternMode, ctx, cancelled, func)
-        val closer = object : Closeable {
-            override fun close() {
-                if (cancelled.compareAndSet(false, true)) {
-                    activeSubscriptions.remove(this)
-                    runCatching {
-                        if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
-                    }
-                }
+        SingleRedisConnection.registerSubscription(ctx, activeSubscriptions, ctx?.let { resourcesFor(it) }, cancelled) {
+            runCatching {
+                if (patternMode) pubSub.punsubscribe() else pubSub.unsubscribe()
             }
-        }
-        activeSubscriptions.add(closer)
-        if (ctx != null) {
-            resourcesFor(ctx).add(closer)
-            ctx.addCloseable(closer)
         }
         return pubSub
     }
