@@ -24,8 +24,11 @@ import java.util.function.Supplier;
 @SuppressWarnings("ALL")
 public final class ObjectConverter {
 
+    private static final int MAX_DEPTH = 64;
+
     private final boolean bypassTransient, bypassFinal;
     private boolean ignoreConstructor = false;
+    private final Map<Class<?>, InnerConverter> innerConverterCache = new HashMap<>();
 
     /**
      * Creates a new ObjectConverter with advanced parameters.
@@ -139,115 +142,146 @@ public final class ObjectConverter {
      * Converts an Object to a Config. The {@link #bypassTransient} setting applies.
      */
     private void convertToConfig(Object object, Class<?> clazz, Config destination) {
-        // This loop walks through the class hierarchy, see clazz = clazz.getSuperclass(); at the end
-        while (clazz != Object.class) {
-            // 获取内置转换器
-            InnerConverter innerConverter = getInnerConverter(clazz);
-            // This loop walks through the fields of the class
-            for (Field field : clazz.getDeclaredFields()) {
-                // --- Checks modifiers ---
-                final int fieldModifiers = field.getModifiers();
-                if (object == null && Modifier.isStatic(fieldModifiers)) {
-                    continue;// Don't process static fields of object instances
-                }
-                if (!bypassTransient && Modifier.isTransient(fieldModifiers)) {
-                    continue;// Don't process transient fields if configured so
-                }
-                if (!field.isAccessible()) {
-                    field.setAccessible(true);// Enforces field access if needed
-                }
+        convertToConfig(object, clazz, destination, new IdentityHashMap<>(), 0);
+    }
 
-                // --- Applies annotations ---
-                Object value;
-                try {
-                    value = field.get(object);
-                } catch (IllegalAccessException e) {// Unexpected: setAccessible is called if needed
-                    throw new ReflectionException("Unable to parse the field " + field, e);
-                }
-                // Checks that the value is conform to an eventual @SpecSometing annotation
-                AnnotationUtils.checkField(field, value);
-                // 自定义路径
-                List<String> path = AnnotationUtils.getPath(field);
-                // 该字段获取到的值为 null
-                if (value == null) {
-                    destination.set(path, null);
-                    continue;
-                }
+    /**
+     * Converts an Object to a Config. The {@link #bypassTransient} setting applies.
+     */
+    private void convertToConfig(Object object, Class<?> clazz, Config destination, IdentityHashMap<Object, Boolean> visiting, int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalStateException("ObjectConverter exceeded maximum nesting depth (" + MAX_DEPTH + ") while converting " + clazz.getName());
+        }
+        if (object != null && visiting.put(object, Boolean.TRUE) != null) {
+            return;
+        }
+        try {
+            // This loop walks through the class hierarchy, see clazz = clazz.getSuperclass(); at the end
+            while (clazz != Object.class) {
+                // 获取内置转换器
+                InnerConverter innerConverter = getInnerConverter(clazz);
+                // This loop walks through the fields of the class
+                for (Field field : clazz.getDeclaredFields()) {
+                    // --- Checks modifiers ---
+                    if (field.isSynthetic()) {
+                        continue;// Skip compiler-generated synthetic fields such as inner class this$0
+                    }
+                    final int fieldModifiers = field.getModifiers();
+                    if (object != null ? Modifier.isStatic(fieldModifiers) : !Modifier.isStatic(fieldModifiers)) {
+                        continue;// Don't process static fields of object instances, or instance fields of classes
+                    }
+                    if (!bypassTransient && Modifier.isTransient(fieldModifiers)) {
+                        continue;// Don't process transient fields if configured so
+                    }
+                    if (!field.isAccessible()) {
+                        field.setAccessible(true);// Enforces field access if needed
+                    }
 
-                // 内置转换器
-                if (innerConverter != null) {
-                    Converter<Object, Object> ic = innerConverter.getConverter(field, object);
-                    ConvertResult result = (ConvertResult) ic.convertFromField(value);
-                    if (result instanceof ConvertResult.Success) {
-                        destination.set(path, ((ConvertResult.Success) result).getValue());
-                        continue;
-                    } else if (result instanceof ConvertResult.Failure) {
-                        TabooLib.warning("InnerConverter failed for field " + field + ": " + ((ConvertResult.Failure) result).getException().getMessage());
+                    // --- Applies annotations ---
+                    Object value;
+                    try {
+                        value = field.get(object);
+                    } catch (IllegalAccessException e) {// Unexpected: setAccessible is called if needed
+                        throw new ReflectionException("Unable to parse the field " + field, e);
+                    }
+                    // Checks that the value is conform to an eventual @SpecSometing annotation
+                    AnnotationUtils.checkField(field, value);
+                    // 自定义路径
+                    List<String> path = AnnotationUtils.getPath(field);
+                    // 该字段获取到的值为 null
+                    if (value == null) {
+                        destination.set(path, null);
                         continue;
                     }
-                }
 
-                // 全局注册的转换器（优先于 @Conversion 注解）
-                Converter<Object, Object> registryConverter = ConverterRegistry.INSTANCE.getConverter(field.getType());
-                if (registryConverter != null) {
-                    value = registryConverter.convertFromField(value);
-                    // 如果 value 返回为 Map 则转换为 Config
+                    // 内置转换器
+                    if (innerConverter != null) {
+                        Converter<Object, Object> ic = innerConverter.getConverter(field, object);
+                        ConvertResult result = (ConvertResult) ic.convertFromField(value);
+                        if (result instanceof ConvertResult.Success) {
+                            destination.set(path, ((ConvertResult.Success) result).getValue());
+                            continue;
+                        } else if (result instanceof ConvertResult.Failure) {
+                            TabooLib.warning("InnerConverter failed for field " + field + ": " + ((ConvertResult.Failure) result).getException().getMessage());
+                            continue;
+                        }
+                    }
+
+                    // 全局注册的转换器（优先于 @Conversion 注解）；字段声明类型未命中时按运行时类型回退查找（如 Any/Object 持有 UUID、Map 或自定义类型）
+                    Converter<Object, Object> registryConverter = ConverterRegistry.INSTANCE.getConverter(field.getType());
+                    if (registryConverter == null && value.getClass() != field.getType()) {
+                        registryConverter = ConverterRegistry.INSTANCE.getConverter(value.getClass());
+                    }
+                    if (registryConverter != null) {
+                        value = registryConverter.convertFromField(value);
+                    }
+                    // 自定义 @Converter（如果全局转换器未处理）
+                    else {
+                        Converter<Object, Object> converter = getConverter(field);
+                        if (converter != null) {
+                            value = converter.convertFromField(value);
+                        }
+                    }
+                    // 运行时值为 Map 时直接转为 Config，避免反射拆解 Map 内部字段
                     if (value instanceof Map) {
+                        if (visiting.containsKey(value)) {
+                            continue;
+                        }
                         value = ConfigSection.Companion.toNightConfig$basic_configuration(((Map<?, ?>) value), destination);
                     }
-                }
-                // 自定义 @Converter（如果全局转换器未处理）
-                else {
-                    Converter<Object, Object> converter = getConverter(field);
-                    if (converter != null) {
-                        value = converter.convertFromField(value);
-                        // 如果 value 返回为 Map 则转换为 Config
-                        if (value instanceof Map) {
-                            value = ConfigSection.Companion.toNightConfig$basic_configuration(((Map<?, ?>) value), destination);
-                        }
-                    }
-                }
-                ConfigFormat<?> format = destination.configFormat();
+                    ConfigFormat<?> format = destination.configFormat();
 
-                // --- Writes the value to the configuration ---
-                if (value == null) {
-                    destination.set(path, null);
-                } else {
-                    Class<?> valueType = value.getClass();
-                    if (Enum.class.isAssignableFrom(valueType)) {
-                        // Enums must not be treated as objects to break down
-                        // Note: isEnum() doesn't work with enum items that have a body
-                        if (destination.configFormat().supportsType(Enum.class)) {
-                            destination.set(path, value); // keep the enum value if supported
-                        } else {
-                            destination.set(path, value.toString()); // if not supported, serialize it
-                        }
-                    } else if (field.isAnnotationPresent(ForceBreakdown.class) || !format.supportsType(valueType)) {
-                        // We have to convert the value
-                        destination.set(path, value);
-                        Config converted = destination.createSubConfig();
-                        convertToConfig(value, valueType, converted);
-                        destination.set(path, converted);
-                    } else if (value instanceof Collection) {
-                        // Checks that the ConfigFormat supports the type of the collection's elements
-                        Collection<?> src = (Collection<?>) value;
-                        Class<?> bottomType = bottomElementType(src);
-                        if (format.supportsType(bottomType)) {
-                            // Everything is supported, no conversion needed
-                            destination.set(path, value);
-                        } else {
-                            // List of complex objects => the bottom elements need conversion
-                            Collection<Object> dst = new ArrayList<>(src.size());
-                            convertObjectsToConfigs(src, bottomType, dst, destination);
-                            destination.set(path, dst);
-                        }
+                    // --- Writes the value to the configuration ---
+                    if (value == null) {
+                        destination.set(path, null);
                     } else {
-                        // Simple value
-                        destination.set(path, value);
+                        Class<?> valueType = value.getClass();
+                        if (Enum.class.isAssignableFrom(valueType)) {
+                            // Enums must not be treated as objects to break down
+                            // Note: isEnum() doesn't work with enum items that have a body
+                            if (destination.configFormat().supportsType(Enum.class)) {
+                                destination.set(path, value); // keep the enum value if supported
+                            } else {
+                                destination.set(path, value.toString()); // if not supported, serialize it
+                            }
+                        } else if (field.isAnnotationPresent(ForceBreakdown.class) || !format.supportsType(valueType)) {
+                            if (visiting.containsKey(value)) {
+                                continue;
+                            }
+                            // We have to convert the value
+                            Config converted = destination.createSubConfig();
+                            convertToConfig(value, valueType, converted, visiting, depth + 1);
+                            destination.set(path, converted);
+                        } else if (value instanceof Collection) {
+                            Collection<?> src = (Collection<?>) value;
+                            if (visiting.put(src, Boolean.TRUE) != null) {
+                                continue;
+                            }
+                            try {
+                                if (isPlainCollection(src, format)) {
+                                    // Everything is supported and needs no converter, no copy needed
+                                    destination.set(path, src);
+                                } else {
+                                    // List of complex/mixed/converter-backed elements
+                                    Collection<Object> dst = new ArrayList<>(src.size());
+                                    convertObjectsToConfigs(src, dst, destination, visiting, depth + 1);
+                                    destination.set(path, dst);
+                                }
+                            } finally {
+                                visiting.remove(src);
+                            }
+                        } else {
+                            // Simple value
+                            destination.set(path, value);
+                        }
                     }
                 }
+                clazz = clazz.getSuperclass();
             }
-            clazz = clazz.getSuperclass();
+        } finally {
+            if (object != null) {
+                visiting.remove(object);
+            }
         }
     }
 
@@ -263,9 +297,12 @@ public final class ObjectConverter {
             // This loop walks through the fields of the class
             for (Field field : clazz.getDeclaredFields()) {
                 // --- Checks modifiers ---
+                if (field.isSynthetic()) {
+                    continue;// Skip compiler-generated synthetic fields such as inner class this$0
+                }
                 final int fieldModifiers = field.getModifiers();
-                if (object == null && Modifier.isStatic(fieldModifiers)) {
-                    continue;// Don't process static fields of object instances
+                if (object != null ? Modifier.isStatic(fieldModifiers) : !Modifier.isStatic(fieldModifiers)) {
+                    continue;// Don't process static fields of object instances, or instance fields of classes
                 }
                 if (bypassFinal || !Modifier.isFinal(fieldModifiers)) {
                     field.setAccessible(true);// Enforces field access if needed AND configured so
@@ -504,22 +541,85 @@ public final class ObjectConverter {
      * @param dst           the collection of configs, destination
      * @param parentConfig  the parent configuration, used to create the new configs to put in dst
      */
-    private void convertObjectsToConfigs(Collection<?> src, Class<?> srcBottomType, Collection<Object> dst, Config parentConfig) {
+    private boolean isPlainCollection(Collection<?> src, ConfigFormat<?> format) {
+        return isPlainCollection(src, format, new IdentityHashMap<>());
+    }
+
+    private boolean isPlainCollection(Collection<?> src, ConfigFormat<?> format, IdentityHashMap<Object, Boolean> seen) {
+        for (Object elem : src) {
+            if (elem == null) {
+                continue;
+            }
+            if (elem instanceof Collection) {
+                if (seen.put(elem, Boolean.TRUE) != null) {
+                    return false;
+                }
+                try {
+                    if (!isPlainCollection((Collection<?>) elem, format, seen)) {
+                        return false;
+                    }
+                } finally {
+                    seen.remove(elem);
+                }
+            } else {
+                Class<?> elemType = elem.getClass();
+                if (!format.supportsType(elemType) || ConverterRegistry.INSTANCE.getConverter(elemType) != null) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void convertObjectsToConfigs(Collection<?> src, Collection<Object> dst, Config parentConfig, IdentityHashMap<Object, Boolean> visiting, int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalStateException("ObjectConverter exceeded maximum nesting depth (" + MAX_DEPTH + ") while converting collection");
+        }
+        ConfigFormat<?> format = parentConfig.configFormat();
         for (Object elem : src) {
             if (elem == null) {
                 dst.add(null);
-            } else if (srcBottomType.isAssignableFrom(elem.getClass())) {
-                Config elementConfig = parentConfig.createSubConfig();
-                convertToConfig(elem, elem.getClass(), elementConfig);
-                dst.add(elementConfig);
             } else if (elem instanceof Collection) {
-                ArrayList<Object> subList = new ArrayList<>();
-                convertObjectsToConfigs((Collection<?>) elem, srcBottomType, subList, parentConfig);
-                subList.trimToSize();
-                dst.add(subList);
+                if (visiting.put(elem, Boolean.TRUE) != null) {
+                    continue;
+                }
+                try {
+                    ArrayList<Object> subList = new ArrayList<>();
+                    convertObjectsToConfigs((Collection<?>) elem, subList, parentConfig, visiting, depth + 1);
+                    subList.trimToSize();
+                    dst.add(subList);
+                } finally {
+                    visiting.remove(elem);
+                }
             } else {
-                String elemType = elem.getClass().toString();
-                throw new InvalidValueException("Unexpected element of type " + elemType + " in collection of " + srcBottomType);
+                Converter<Object, Object> converter = ConverterRegistry.INSTANCE.getConverter(elem.getClass());
+                if (converter != null) {
+                    Object converted = converter.convertFromField(elem);
+                    if (converted instanceof Map) {
+                        if (visiting.containsKey(converted)) {
+                            continue;
+                        }
+                        dst.add(ConfigSection.Companion.toNightConfig$basic_configuration((Map<?, ?>) converted, parentConfig));
+                    } else {
+                        dst.add(converted);
+                    }
+                } else if (elem instanceof Map) {
+                    if (visiting.containsKey(elem)) {
+                        continue;
+                    }
+                    dst.add(ConfigSection.Companion.toNightConfig$basic_configuration((Map<?, ?>) elem, parentConfig));
+                } else if (Enum.class.isAssignableFrom(elem.getClass())) {
+                    dst.add(format.supportsType(Enum.class) ? elem : elem.toString());
+                } else if (format.supportsType(elem.getClass())) {
+                    dst.add(elem);
+                } else {
+                    if (visiting.containsKey(elem)) {
+                        continue;
+                    }
+                    Config elementConfig = parentConfig.createSubConfig();
+                    convertToConfig(elem, elem.getClass(), elementConfig, visiting, depth + 1);
+                    dst.add(elementConfig);
+                }
             }
         }
     }
@@ -560,9 +660,29 @@ public final class ObjectConverter {
      * 获取内置转换器
      */
     private InnerConverter getInnerConverter(Class<?> type) {
+        if (innerConverterCache.containsKey(type)) {
+            return innerConverterCache.get(type);
+        }
+        InnerConverter resolved = resolveInnerConverter(type);
+        innerConverterCache.put(type, resolved);
+        return resolved;
+    }
+
+    private InnerConverter resolveInnerConverter(Class<?> type) {
         ReflexClass reflexClass = ReflexClass.Companion.of(type, true);
-        ClassMethod toField = reflexClass.getStructure().getMethods().stream().filter(it -> it.getName().equals("toField")).findFirst().orElse(null);
-        ClassMethod fromField = reflexClass.getStructure().getMethods().stream().filter(it -> it.getName().equals("fromField")).findFirst().orElse(null);
+        ClassMethod toField = null;
+        ClassMethod fromField = null;
+        for (ClassMethod method : reflexClass.getStructure().getMethods()) {
+            String name = method.getName();
+            if (toField == null && name.equals("toField")) {
+                toField = method;
+            } else if (fromField == null && name.equals("fromField")) {
+                fromField = method;
+            }
+            if (toField != null && fromField != null) {
+                break;
+            }
+        }
         if (toField == null && fromField == null) {
             return null;
         }

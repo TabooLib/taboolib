@@ -303,14 +303,47 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
         }
 
         internal fun Map<*, *>.toNightConfig(parent: ConfigSection): Config {
-            val section = ConfigSection(parent.root.createSubConfig())
-            forEach { (k, v) -> section[k.toString()] = v }
-            return section.root
+            return toNightConfig(parent.root, java.util.IdentityHashMap())
         }
 
         internal fun Map<*, *>.toNightConfig(parent: Config): Config {
+            return toNightConfig(parent, java.util.IdentityHashMap())
+        }
+
+        private fun Map<*, *>.toNightConfig(parent: Config, visiting: java.util.IdentityHashMap<Any, Boolean>): Config {
             val section = ConfigSection(parent.createSubConfig())
-            forEach { (k, v) -> section[k.toString()] = v }
+            if (visiting.put(this, true) != null) {
+                return section.root
+            }
+            try {
+                forEach { (k, v) ->
+                    val key = k.toString()
+                    when {
+                        v is Map<*, *> -> {
+                            if (!visiting.containsKey(v)) {
+                                section.root.set<Any>(key, v.toNightConfig(section.root, visiting))
+                            }
+                        }
+                        v is List<*> -> {
+                            if (!visiting.containsKey(v)) {
+                                section.root.set<Any>(key, unwrap(v, section, visiting))
+                            }
+                        }
+                        v is Collection<*> && v !is List<*> -> {
+                            if (visiting.put(v, true) == null) {
+                                try {
+                                    section.root.set<Any>(key, unwrap(v.toList(), section, visiting))
+                                } finally {
+                                    visiting.remove(v)
+                                }
+                            }
+                        }
+                        else -> section[key] = v
+                    }
+                }
+            } finally {
+                visiting.remove(this)
+            }
             return section.root
         }
 
@@ -335,16 +368,35 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
         }
 
         fun unwrap(list: List<*>, parent: ConfigSection): List<*> {
-            fun process(value: Any?): Any? {
-                return when {
-                    value is List<*> -> unwrap(value, parent)
-                    value is Collection<*> && value !is List<*> -> value.toList()
-                    value is ConfigurationSection -> value.getNightConfig()
-                    value is Map<*, *> -> value.toNightConfig(parent)
-                    else -> value
-                }
+            return unwrap(list, parent, java.util.IdentityHashMap())
+        }
+
+        private fun unwrap(list: List<*>, parent: ConfigSection, visiting: java.util.IdentityHashMap<Any, Boolean>): List<*> {
+            if (visiting.put(list, true) != null) {
+                return emptyList<Any?>()
             }
-            return list.map { process(it) }
+            try {
+                val result = ArrayList<Any?>(list.size)
+                for (value in list) {
+                    when {
+                        value == null -> result.add(null)
+                        value is List<*> -> if (!visiting.containsKey(value)) result.add(unwrap(value, parent, visiting))
+                        value is Collection<*> -> if (visiting.put(value, true) == null) {
+                            try {
+                                result.add(unwrap(value.toList(), parent, visiting))
+                            } finally {
+                                visiting.remove(value)
+                            }
+                        }
+                        value is ConfigurationSection -> result.add(value.getNightConfig())
+                        value is Map<*, *> -> if (!visiting.containsKey(value)) result.add(value.toNightConfig(parent.root, visiting))
+                        else -> result.add(value)
+                    }
+                }
+                return result
+            } finally {
+                visiting.remove(list)
+            }
         }
     }
 }

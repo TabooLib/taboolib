@@ -53,8 +53,14 @@ object ConverterRegistry {
      */
     @Suppress("UNCHECKED_CAST")
     fun <T> getConverter(type: Class<*>): Converter<T, Any>? {
-        scopedConverters(createIfMissing = false)?.let { scoped ->
-            findInMap<T>(scoped, type)?.let { return it }
+        val ctx = TabooLib.activeContextOrNull()
+        if (ctx != null) {
+            ctx.get(CONVERTERS_KEY)?.let { scoped ->
+                findInMap<T>(scoped, type)?.let { return it }
+            }
+        }
+        if (fallbackConverters.isNotEmpty()) {
+            findInMap<T>(fallbackConverters, type)?.let { return it }
         }
         return findInMap(defaultConverters, type)
     }
