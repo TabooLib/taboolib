@@ -2,11 +2,7 @@ package taboolib.common.platform.command
 
 import taboolib.common.platform.ProxyCommandSender
 import taboolib.common.platform.ProxyPlayer
-import taboolib.common.platform.command.component.CommandArg
-import taboolib.common.platform.command.component.CommandBase
-import taboolib.common.platform.command.component.CommandComponent
-import taboolib.common.platform.command.component.CommandComponentDynamic
-import taboolib.common.platform.command.component.CommandComponentLiteral
+import taboolib.common.platform.command.component.*
 import taboolib.common.platform.function.adaptCommandSender
 import taboolib.common.util.getFirst
 import taboolib.common.util.t
@@ -211,6 +207,10 @@ data class CommandContext<T>(
     operator fun <V : Any> get(arg: CommandArg.Optional<V>): V? {
         val raw = getByComponent(arg.component) ?: return null
         return arg.parser(raw)
+    }
+
+    operator fun <V : Any> get(arg: CommandArg.Optional<V>, def: V): V {
+        return getByComponent(arg.component)?.let(arg.parser) ?: def
     }
 
     private fun getByComponent(target: CommandComponentDynamic): String? {
