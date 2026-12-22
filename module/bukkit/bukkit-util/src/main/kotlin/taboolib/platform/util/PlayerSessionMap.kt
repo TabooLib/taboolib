@@ -405,6 +405,7 @@ fun interface PlayerSessionClosable {
  */
 @Awake
 @KernelScoped
+@PlatformSide(Platform.BUKKIT)
 object PlayerSessionLifecycle {
 
     // 服务器是否已启动
