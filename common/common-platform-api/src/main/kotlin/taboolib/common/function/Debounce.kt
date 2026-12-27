@@ -295,7 +295,7 @@ abstract class DebounceFunction<K : Any>(
         private fun activeSetOf(ctx: PluginContext): MutableSet<DebounceFunction<*>> {
             val set = ctx.getOrPut(ACTIVE_KEY) { ConcurrentHashMap.newKeySet() }
             if (ctx.putIfAbsent(ACTIVE_CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
-                ctx.addCloseable(AutoCloseable {
+                ctx.registerCloseableOnce(ACTIVE_CLEANUP_KEY, AutoCloseable {
                     val snapshot = set.toList()
                     set.clear()
                     snapshot.forEach { it.clearAll() }

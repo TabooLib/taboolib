@@ -115,7 +115,7 @@ object LettuceRedis {
     private fun stateOf(ctx: taboolib.common.runtime.PluginContext): State {
         return ctx.getOrPut(STATE_KEY) {
             State().also { state ->
-                ctx.addCloseable(AutoCloseable { releaseState(state) })
+                ctx.registerCloseableOnce(STATE_KEY, AutoCloseable { releaseState(state) })
             }
         }
     }

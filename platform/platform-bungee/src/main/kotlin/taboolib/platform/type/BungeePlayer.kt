@@ -332,7 +332,7 @@ class BungeePlayer(val player: ProxiedPlayer) : ProxyPlayer {
         val set = quitCallbacks.computeIfAbsent(id) { CopyOnWriteArraySet() }
         set += entry
         if (ownerCtx != null && ownerCtx.putIfAbsent(QUIT_CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
-            ownerCtx.addCloseable(AutoCloseable {
+            ownerCtx.registerCloseableOnce(QUIT_CLEANUP_KEY, AutoCloseable {
                 cleanupQuitCallbacks(ownerCtx)
             })
         }

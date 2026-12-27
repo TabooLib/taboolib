@@ -114,7 +114,7 @@ public class Metrics {
                 logSentData,
                 logResponseStatusText);
         if (ownerCtx != null) {
-            ownerCtx.addCloseable(metricsBase::shutdown);
+            ownerCtx.registerCloseable(metricsBase::shutdown);
         }
     }
 

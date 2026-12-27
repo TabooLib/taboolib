@@ -25,7 +25,7 @@ class VelocityListener(private val context: PluginContext) : PlatformListener, A
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(VelocityListener::class.java, this)
     }
 
     override fun <T> registerListener(event: Class<T>, priority: EventPriority, ignoreCancelled: Boolean, func: (T) -> Unit): ProxyListener {

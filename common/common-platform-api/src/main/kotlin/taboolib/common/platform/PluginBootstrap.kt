@@ -45,7 +45,7 @@ internal object PluginBootstrap {
 
     fun registerCacheCleanup(ctx: PluginContext) {
         if (ctx.putIfAbsent(CLEANUP_REGISTERED_KEY, true) != null) return
-        ctx.addCloseable {
+        ctx.registerCloseableOnce(CLEANUP_REGISTERED_KEY) {
             ctx.pluginClassLoader?.let { loader ->
                 val batch = closingLoaders.get()
                 if (batch == null) Reflex.evict(loader) else batch.add(loader)

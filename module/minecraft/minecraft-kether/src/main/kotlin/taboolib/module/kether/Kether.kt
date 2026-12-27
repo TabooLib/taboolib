@@ -219,7 +219,7 @@ object Kether {
 
     private fun ensureCleanupHook(ctx: PluginContext) {
         if (registeredCloseables.add(ctx)) {
-            ctx.addCloseable(AutoCloseable {
+            ctx.registerCloseableOnce(Kether, AutoCloseable {
                 cleanupContext(ctx)
             })
         }

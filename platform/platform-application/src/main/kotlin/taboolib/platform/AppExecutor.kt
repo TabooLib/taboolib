@@ -33,7 +33,7 @@ class AppExecutor(private val context: PluginContext) : PlatformExecutor, AutoCl
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(AppExecutor::class.java, this)
     }
 
     override fun start() {

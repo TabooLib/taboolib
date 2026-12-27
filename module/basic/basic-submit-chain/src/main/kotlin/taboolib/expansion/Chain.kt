@@ -152,7 +152,7 @@ open class Chain<R> @JvmOverloads constructor(
         fun trackJob(ctx: PluginContext, job: Job) {
             val activeJobs = ctx.getOrPut(ACTIVE_JOBS_KEY) {
                 val jobs = ConcurrentHashMap.newKeySet<Job>()
-                ctx.addCloseable(AutoCloseable {
+                ctx.registerCloseableOnce(ACTIVE_JOBS_KEY, AutoCloseable {
                     val cancelCause = CancellationException("PluginContext '${ctx.pluginId}' is closed")
                     jobs.toList().forEach { it.cancel(cancelCause) }
                     jobs.clear()

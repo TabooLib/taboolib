@@ -168,7 +168,7 @@ open class PathTypeFactory(val entity: NodeEntity) {
         private fun stateOf(ctx: PluginContext): PluginHandlerState {
             val state = ctx.getOrPut(PLUGIN_STATE_KEY) { PluginHandlerState() }
             if (ctx.putIfAbsent(PLUGIN_CLOSEABLE_KEY, java.lang.Boolean.TRUE) == null) {
-                ctx.addCloseable(AutoCloseable {
+                ctx.registerCloseableOnce(PLUGIN_CLOSEABLE_KEY, AutoCloseable {
                     synchronized(state.lock) {
                         state.customHandlers.clear()
                         state.mergedHandlers.clear()

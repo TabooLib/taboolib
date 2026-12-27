@@ -141,7 +141,7 @@ interface PlaceholderExpansion {
                         return ScopedContext.callWith(ownerCtx) { expansion.onPlaceholderRequest(player, params) }
                     }
                 }.also { papiExpansion ->
-                    ownerCtx.addCloseable(AutoCloseable {
+                    ownerCtx.registerCloseable(AutoCloseable {
                         runCatching { papiExpansion.unregister() }
                     })
                     // 自动重载

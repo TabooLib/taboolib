@@ -29,7 +29,7 @@ class VelocityExecutor(private val context: PluginContext) : PlatformExecutor, A
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(VelocityExecutor::class.java, this)
     }
 
     override fun start() {

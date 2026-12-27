@@ -29,7 +29,7 @@ class AfyBrokerListener(private val context: PluginContext) : PlatformListener, 
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(AfyBrokerListener::class.java, this)
     }
 
     val plugin: Plugin

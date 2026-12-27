@@ -131,7 +131,7 @@ fun enableRawTitleInVanillaInventory(ctx: PluginContext?) {
             ensureRawTitleListenerMountedLocked(ctx)
         }
     }
-    ctx?.addCloseable(AutoCloseable {
+    ctx?.registerCloseableOnce(rawTitleEnabledContexts, AutoCloseable {
         synchronized(rawTitleLock) {
             rawTitleEnabledContexts.remove(ctx)
             if (!rawTitleWithoutContext && rawTitleEnabledContexts.isEmpty()) {

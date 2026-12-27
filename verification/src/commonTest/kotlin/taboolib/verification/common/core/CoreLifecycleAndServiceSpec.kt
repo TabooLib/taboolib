@@ -62,7 +62,7 @@ class CoreLifecycleAndServiceSpec {
         val closedCount = AtomicInteger(0)
         outer.ctx.put(customKey, "outer-val")
         inner.ctx.put(customKey, "inner-val")
-        outer.ctx.addCloseable { closedCount.incrementAndGet() }
+        outer.ctx.registerCloseable { closedCount.incrementAndGet() }
 
         outer.scoped {
             assertSame(outer.ctx, TabooLib.activeContext())

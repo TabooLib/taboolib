@@ -92,7 +92,7 @@ object RedisCache {
         val ctx = TabooLib.activeContext()
         return ctx.getOrPut(STATE_KEY) {
             State().also { state ->
-                ctx.addCloseable(java.lang.AutoCloseable { releaseState(state) })
+                ctx.registerCloseableOnce(STATE_KEY, java.lang.AutoCloseable { releaseState(state) })
             }
         }
     }

@@ -46,7 +46,7 @@ internal object NMSSignListener {
         ownedCallbacks[playerName] = entry
         callback.remove(playerName)
         if (owner != null && owner.putIfAbsent(CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
-            owner.addCloseable(AutoCloseable {
+            owner.registerCloseableOnce(CLEANUP_KEY, AutoCloseable {
                 ownedCallbacks.entries.removeIf { it.value.owner === owner }
             })
         }

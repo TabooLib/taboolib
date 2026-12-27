@@ -30,7 +30,7 @@ class AfyBrokerExecutor(private val context: PluginContext) : PlatformExecutor, 
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(AfyBrokerExecutor::class.java, this)
     }
 
     val plugin: Plugin

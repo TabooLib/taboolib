@@ -61,7 +61,7 @@ abstract class InventoryHandler {
                 }
                 playerRemoteInventoryOwnerMap[playerName] = ownerCtx
                 if (ownerCtx.putIfAbsent(CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
-                    ownerCtx.addCloseable(AutoCloseable {
+                    ownerCtx.registerCloseableOnce(CLEANUP_KEY, AutoCloseable {
                         cleanupOwner(ownerCtx)
                     })
                 }

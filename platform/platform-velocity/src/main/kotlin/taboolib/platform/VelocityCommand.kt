@@ -33,7 +33,7 @@ class VelocityCommand(private val context: PluginContext) : PlatformCommand, Aut
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(VelocityCommand::class.java, this)
     }
 
     override fun registerCommand(

@@ -92,7 +92,7 @@ internal object ChatListener {
 
     fun createEntry(ownerCtx: PluginContext?, callback: (String) -> Unit): ChatEntry {
         if (ownerCtx != null && !ownerCtx.isClosed && ownerCtx.putIfAbsent(CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
-            ownerCtx.addCloseable(AutoCloseable {
+            ownerCtx.registerCloseableOnce(CLEANUP_KEY, AutoCloseable {
                 inputs.entries.removeIf { it.value.owner === ownerCtx }
             })
         }

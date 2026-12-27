@@ -85,6 +85,9 @@ public final class PluginContext implements AutoCloseable {
 
     private static final AutoCloseable NOOP_CLOSEABLE = () -> {};
 
+    /** 单个上下文挂载关闭回调的高水位告警初始阈值（按 4 倍指数退避重复告警）。 */
+    private static final int CLOSEABLE_WARN_INITIAL_THRESHOLD = 512;
+
     /** 保护 {@link #closed} 状态与关闭回调双向链表并发读写的互斥锁。 */
     private final Object closeLock = new Object();
 
@@ -94,6 +97,12 @@ public final class PluginContext implements AutoCloseable {
     private CloseableNode closeableTail;
 
     private int closeableCount;
+
+    /** {@link #registerCloseableOnce(Object, AutoCloseable)} 的去重键集合（延迟分配，关闭时清空）。 */
+    private Set<Object> onceCloseableKeys;
+
+    /** 下一次触发关闭回调堆积告警的水位阈值。 */
+    private int nextCloseableWarnThreshold = CLOSEABLE_WARN_INITIAL_THRESHOLD;
 
     /** 除主类加载器外通过 {@link #attachClassLoader(ClassLoader)} 额外绑定的附属类加载器列表。 */
     private final List<ClassLoader> boundClassLoaders = new CopyOnWriteArrayList<>();
@@ -502,23 +511,13 @@ public final class PluginContext implements AutoCloseable {
     }
 
     /**
-     * 注册随插件卸载一起释放的资源；若上下文已关闭则立即关闭该资源。
-     * <p>
-     * <b>仅适用于插件级长生命周期资源。</b> 若资源可能在插件运行期间提前结束（监听器、回调、连接、订阅、短期对象），
-     * 请改用 {@link #registerCloseable(AutoCloseable)} 并在结束时关闭返回句柄，或按 {@link ContextKey} 单次聚合清理，
-     * 否则会强引用钉死回调及其捕获对象直到插件关闭。
-     *
-     * @param closeable 待托管的可关闭资源（为 {@code null} 时忽略）
-     */
-    public void addCloseable(AutoCloseable closeable) {
-        registerCloseable(closeable);
-    }
-
-    /**
      * 注册随插件卸载一起释放的资源，并返回可 O(1) 摘除的句柄；若上下文已关闭则立即关闭该资源并返回空句柄。
      * <p>
-     * 调用返回句柄的 {@link AutoCloseable#close()} <b>仅摘除注册并立即断开强引用</b>，不会执行原 {@code closeable}；
-     * 该操作幂等且线程安全。
+     * 适用于可能在插件运行期间提前结束的动态资源（监听器、任务、连接、订阅、会话等）：
+     * 调用方必须在资源结束时调用返回句柄的 {@link AutoCloseable#close()}，
+     * 以摘除注册并立即断开强引用（该操作不会执行原 {@code closeable}，幂等且线程安全）。
+     * <p>
+     * 若资源属于“每插件只需注册一次”的长生命周期清理钩子，请使用 {@link #registerCloseableOnce(Object, AutoCloseable)}。
      *
      * @param closeable 待托管的可关闭资源（为 {@code null} 时忽略并返回空句柄）
      * @return 用于提前注销该注册项的句柄
@@ -529,25 +528,62 @@ public final class PluginContext implements AutoCloseable {
             return NOOP_CLOSEABLE;
         }
         CloseableNode node = null;
+        int warnCount = 0;
         synchronized (closeLock) {
             if (!closed) {
                 node = new CloseableNode(closeable);
-                if (closeableTail == null) {
-                    closeableHead = node;
-                    closeableTail = node;
-                } else {
-                    closeableTail.next = node;
-                    node.prev = closeableTail;
-                    closeableTail = node;
-                }
-                closeableCount++;
+                warnCount = appendNodeLocked(node);
             }
         }
         if (node == null) {
             closeQuietly(closeable);
             return NOOP_CLOSEABLE;
         }
+        if (warnCount > 0) {
+            warnCloseableHighWater(warnCount, closeable);
+        }
         return node;
+    }
+
+    /**
+     * 按键幂等注册随插件卸载一起释放的单例清理资源：同一 {@code key} 在当前上下文生命周期内最多只会挂载一次。
+     * <p>
+     * 适用于插件级单例服务与按插件聚合的清理表，避免在高频路径反复累积强引用节点；
+     * 若上下文已关闭，则立即静默关闭 {@code closeable} 并返回 {@code false}。
+     *
+     * @param key       去重键（推荐传入静态 {@link ContextKey}、服务类 {@link Class} 或静态常量对象，不可为 {@code null}）
+     * @param closeable 待托管的可关闭资源（为 {@code null} 时忽略并返回 {@code false}）
+     * @return 本次调用实际完成挂载返回 {@code true}；若该 {@code key} 已挂载、参数为空或上下文已关闭则返回 {@code false}
+     */
+    public boolean registerCloseableOnce(@NotNull Object key, @Nullable AutoCloseable closeable) {
+        Objects.requireNonNull(key, "key");
+        if (closeable == null) {
+            return false;
+        }
+        boolean closeImmediately = false;
+        boolean registered = false;
+        int warnCount = 0;
+        synchronized (closeLock) {
+            if (closed) {
+                closeImmediately = true;
+            } else {
+                if (onceCloseableKeys == null) {
+                    onceCloseableKeys = new HashSet<>();
+                }
+                if (onceCloseableKeys.add(key)) {
+                    warnCount = appendNodeLocked(new CloseableNode(closeable));
+                    registered = true;
+                }
+            }
+        }
+        if (closeImmediately) {
+            closeQuietly(closeable);
+            return false;
+        }
+        if (warnCount > 0) {
+            warnCloseableHighWater(warnCount, closeable);
+        }
+        return registered;
     }
 
     /**
@@ -559,6 +595,62 @@ public final class PluginContext implements AutoCloseable {
         synchronized (closeLock) {
             return closeableCount;
         }
+    }
+
+    private int appendNodeLocked(CloseableNode node) {
+        if (closeableTail == null) {
+            closeableHead = node;
+            closeableTail = node;
+        } else {
+            closeableTail.next = node;
+            node.prev = closeableTail;
+            closeableTail = node;
+        }
+        closeableCount++;
+        if (closeableCount >= nextCloseableWarnThreshold) {
+            int reached = closeableCount;
+            nextCloseableWarnThreshold = nextCloseableWarnThreshold <= (Integer.MAX_VALUE / 4)
+                    ? nextCloseableWarnThreshold * 4
+                    : Integer.MAX_VALUE;
+            return reached;
+        }
+        return 0;
+    }
+
+    private void warnCloseableHighWater(int count, AutoCloseable sample) {
+        String callerSummary = captureCallerSummary();
+        TabooLib.warning(
+                "PluginContext ''{0}'' closeableCount reached {1,number,#} (sample={2}, caller={3}). "
+                        + "Detach short-lived handles returned by registerCloseable(...) on completion, "
+                        + "or use registerCloseableOnce(key, closeable) for plugin-lifetime cleanup.",
+                pluginId,
+                count,
+                sample.getClass().getName(),
+                callerSummary
+        );
+    }
+
+    private static String captureCallerSummary() {
+        StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+        String selfName = PluginContext.class.getName();
+        StringBuilder sb = new StringBuilder();
+        int frames = 0;
+        for (int i = 1; i < stack.length && frames < 3; i++) {
+            StackTraceElement el = stack[i];
+            String cls = el.getClassName();
+            if (cls.equals(selfName) || cls.startsWith("java.lang.Thread")) {
+                continue;
+            }
+            if (frames > 0) {
+                sb.append(" <- ");
+            }
+            sb.append(cls).append('.').append(el.getMethodName());
+            if (el.getLineNumber() > 0) {
+                sb.append(':').append(el.getLineNumber());
+            }
+            frames++;
+        }
+        return frames > 0 ? sb.toString() : "unknown";
     }
 
     private void unlinkNodeLocked(CloseableNode node) {
@@ -619,8 +711,10 @@ public final class PluginContext implements AutoCloseable {
             closeableHead = null;
             closeableTail = null;
             closeableCount = 0;
+            onceCloseableKeys = null;
+            nextCloseableWarnThreshold = CLOSEABLE_WARN_INITIAL_THRESHOLD;
         }
-        // 在锁外逆序关闭已注册资源，避免回调重入 addCloseable/registerCloseable 引发死锁
+        // 在锁外逆序关闭已注册资源，避免回调重入 registerCloseable/registerCloseableOnce 引发死锁
         for (AutoCloseable closeable : snapshot) {
             closeQuietly(closeable);
         }

@@ -30,7 +30,7 @@ class BungeeExecutor(private val context: PluginContext) : PlatformExecutor, Aut
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(BungeeExecutor::class.java, this)
     }
 
     val plugin: Plugin

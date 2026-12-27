@@ -29,7 +29,7 @@ class BungeeListener(private val context: PluginContext) : PlatformListener, Aut
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(BungeeListener::class.java, this)
     }
 
     val plugin: Plugin

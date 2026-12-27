@@ -67,7 +67,7 @@ public class PorticusListener implements Listener {
                 }
             });
         }, 1, 1, TimeUnit.SECONDS);
-        ownerCtx.addCloseable(() -> {
+        ownerCtx.registerCloseable(() -> {
             task.cancel();
             ProxyServer.getInstance().getPluginManager().unregisterListener(this);
             if (Porticus.releaseBungeeChannel(channelId)) {

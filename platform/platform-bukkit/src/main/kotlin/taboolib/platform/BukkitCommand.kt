@@ -63,7 +63,7 @@ class BukkitCommand(private val context: PluginContext) : PlatformCommand, AutoC
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(BukkitCommand::class.java, this)
     }
 
     val nativePlugin: Plugin

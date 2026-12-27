@@ -36,7 +36,7 @@ class AfyBrokerCommand(private val context: PluginContext) : PlatformCommand, Au
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(AfyBrokerCommand::class.java, this)
     }
 
     val plugin: Plugin

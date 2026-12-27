@@ -258,7 +258,7 @@ object PlatformFactory {
             return
         }
         if (scopedAdapters.add(ctx)) {
-            ctx.addCloseable { scopedAdapters.remove(ctx) }
+            ctx.registerCloseableOnce(scopedAdapters) { scopedAdapters.remove(ctx) }
         }
     }
 

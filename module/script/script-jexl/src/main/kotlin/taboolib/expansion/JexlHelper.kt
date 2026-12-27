@@ -19,7 +19,7 @@ val defaultJexlCompiler: JexlCompiler
         val ctx = TabooLib.activeContextOrNull() ?: return fallbackJexlCompiler
         return ctx.getOrPut(COMPILER_KEY) {
             JexlCompiler.new().loader(ctx.pluginClassLoader).also {
-                ctx.addCloseable(AutoCloseable { ctx.remove(COMPILER_KEY) })
+                ctx.registerCloseableOnce(COMPILER_KEY, AutoCloseable { ctx.remove(COMPILER_KEY) })
             }
         }
     }

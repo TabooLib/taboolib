@@ -74,7 +74,7 @@ class TypeBossBar : Type {
             val activeBars = if (ctx != null && !ctx.isClosed) {
                 ctx.getOrPut(ACTIVE_BARS_KEY) { ConcurrentHashMap.newKeySet() }.also { set ->
                     if (ctx.putIfAbsent(CLOSEABLE_KEY, java.lang.Boolean.TRUE) == null) {
-                        ctx.addCloseable(AutoCloseable {
+                        ctx.registerCloseableOnce(CLOSEABLE_KEY, AutoCloseable {
                             set.forEach { bar -> runCatching { bar.removeAll() } }
                             set.clear()
                         })

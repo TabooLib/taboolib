@@ -88,7 +88,7 @@ object NMSProxyLoader {
                     throw IllegalStateException("Cannot attach translated NMSProxy JAR to non-URLClassLoader: ${targetLoader.javaClass.name}")
                 }
                 ClassLoaderBridge.addUrl(targetLoader, translated.toURI().toURL())
-                ctx.addCloseable {
+                ctx.registerCloseable {
                     runCatching { Files.deleteIfExists(translated.toPath()) }
                 }
                 attached = true

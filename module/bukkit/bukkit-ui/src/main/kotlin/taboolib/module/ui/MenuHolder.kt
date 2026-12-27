@@ -23,7 +23,7 @@ open class MenuHolder(val menu: Chest) : InventoryHolder {
     init {
         val ctx = ownerContext
         if (ctx != null && !ctx.isClosed && ctx.putIfAbsent(CLEANUP_KEY, java.lang.Boolean.TRUE) == null) {
-            ctx.addCloseable(AutoCloseable {
+            ctx.registerCloseableOnce(CLEANUP_KEY, AutoCloseable {
                 ClickListener.closeMenusForContext(ctx)
             })
         }

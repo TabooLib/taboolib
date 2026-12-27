@@ -145,7 +145,7 @@ abstract class ResettableLazy<T>(vararg val groups: String) : Lazy<T> {
                 }
                 registry.add(lazy)
                 if (ctx.putIfAbsent(CLEANUP_KEY, true) == null) {
-                    ctx.addCloseable(AutoCloseable {
+                    ctx.registerCloseableOnce(CLEANUP_KEY, AutoCloseable {
                         synchronized(registry) {
                             registry.forEach { it.reset() }
                             registry.clear()

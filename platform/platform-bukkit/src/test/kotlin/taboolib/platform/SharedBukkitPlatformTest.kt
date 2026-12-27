@@ -981,7 +981,7 @@ class SharedBukkitPlatformTest {
         registerLifeCycleTask(LifeCycle.DISABLE, 0, Runnable {
             lifecycleDisableCalls.incrementAndGet()
         }, session.context)
-        session.context.addCloseable(AutoCloseable {
+        session.context.registerCloseable(AutoCloseable {
             customCloseCalls.incrementAndGet()
         })
         session.lifeCycle(LifeCycle.ENABLE)

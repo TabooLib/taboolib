@@ -64,7 +64,7 @@ public class PorticusListener implements Listener, PluginMessageListener {
                 }
             });
         }, 0, 20);
-        ownerCtx.addCloseable(() -> {
+        ownerCtx.registerCloseable(() -> {
             task.cancel();
             HandlerList.unregisterAll(this);
             Bukkit.getMessenger().unregisterIncomingPluginChannel(plugin, channelId, this);

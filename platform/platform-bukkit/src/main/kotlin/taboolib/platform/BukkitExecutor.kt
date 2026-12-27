@@ -46,7 +46,7 @@ class BukkitExecutor(private val context: PluginContext) : PlatformExecutor, Aut
     private var metrics: BukkitMetrics? = null
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(BukkitExecutor::class.java, this)
     }
 
     val nativePlugin: Plugin

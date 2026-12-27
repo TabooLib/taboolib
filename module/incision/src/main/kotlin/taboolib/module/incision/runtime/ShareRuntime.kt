@@ -88,8 +88,7 @@ internal object ShareRuntime {
         // attachment 可以在注册任何 Advice 之前创建，独立绑定上下文关闭。
         val ctx = context() ?: return
         if (ctx.pluginClassLoader === owner) {
-            val weak = WeakReference(field)
-            ctx.addCloseable { weak.get()?.close() }
+            ctx.registerCloseableOnce(ShareRuntime) { release(owner) }
         }
     }
 

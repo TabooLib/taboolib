@@ -30,7 +30,7 @@ private val STATE_KEY = ContextKey.of<LocalDataState>("LocalData.state")
 private fun stateFor(ctx: PluginContext): LocalDataState {
     return ctx.getOrPut(STATE_KEY) {
         val state = LocalDataState()
-        ctx.addCloseable(AutoCloseable {
+        ctx.registerCloseableOnce(STATE_KEY, AutoCloseable {
             state.task?.cancel()
             state.task = null
             saveState(state, ctx)

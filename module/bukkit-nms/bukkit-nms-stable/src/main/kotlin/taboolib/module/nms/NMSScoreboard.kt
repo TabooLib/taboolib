@@ -36,7 +36,7 @@ internal fun getScoreboardMap(): PlayerSessionMap<PlayerScoreboard> {
         return ctx.getOrPut(PLAYER_SCOREBOARD_MAP_KEY) {
             PlayerSessionMap<PlayerScoreboard>().also { map ->
                 activeScoreboardMaps += map
-                ctx.addCloseable(AutoCloseable {
+                ctx.registerCloseableOnce(PLAYER_SCOREBOARD_MAP_KEY, AutoCloseable {
                     activeScoreboardMaps -= map
                     map.close()
                 })

@@ -39,7 +39,7 @@ class BukkitListener(private val context: PluginContext) : PlatformListener, Aut
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(BukkitListener::class.java, this)
     }
 
     val nativePlugin: Plugin

@@ -32,7 +32,7 @@ object AutoHealHandler {
         if (ctx == null) return
         val pluginCl = ctx.pluginClassLoader ?: return
         if (ctx.putIfAbsent(contextCleanupBound, true) != null) return
-        ctx.addCloseable {
+        ctx.registerCloseableOnce(contextCleanupBound) {
             healByClassLoader(pluginCl)
             GateBootstrapper.current()?.let { runCatching { it.healByClassLoader(pluginCl) } }
         }

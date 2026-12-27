@@ -67,7 +67,7 @@ abstract class Host<T : ColumnBuilder> {
         private fun stateOf(ctx: PluginContext): State {
             return ctx.getOrPut(STATE_KEY) {
                 State().also { state ->
-                    ctx.addCloseable(AutoCloseable { releaseState(state) })
+                    ctx.registerCloseableOnce(STATE_KEY, AutoCloseable { releaseState(state) })
                 }
             }
         }

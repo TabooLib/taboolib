@@ -35,7 +35,7 @@ class BungeeCommand(private val context: PluginContext) : PlatformCommand, AutoC
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(BungeeCommand::class.java, this)
     }
 
     val plugin: Plugin

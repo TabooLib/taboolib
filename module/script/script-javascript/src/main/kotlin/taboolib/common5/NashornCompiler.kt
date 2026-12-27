@@ -49,7 +49,7 @@ val scriptEngine: ScriptEngine
         val ctx = TabooLib.activeContextOrNull() ?: return fallbackScriptEngine
         return ctx.getOrPut(ENGINE_KEY) {
             val engine = createEngine(ctx.pluginClassLoader)
-            ctx.addCloseable(AutoCloseable {
+            ctx.registerCloseableOnce(ENGINE_KEY, AutoCloseable {
                 (engine.getBindings(ScriptContext.ENGINE_SCOPE) as? MutableMap<*, *>)?.clear()
                 (engine as? AutoCloseable)?.close()
             })

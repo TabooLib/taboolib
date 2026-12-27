@@ -89,7 +89,7 @@ class ScopedWeakRegistry<T : Any>(
             return
         }
         if (ctx.putIfAbsent(cleanupKey, java.lang.Boolean.TRUE) == null) {
-            ctx.addCloseable(AutoCloseable {
+            ctx.registerCloseableOnce(cleanupKey, AutoCloseable {
                 entries.removeIf { entry ->
                     val item = entry.get()
                     if (item == null) {

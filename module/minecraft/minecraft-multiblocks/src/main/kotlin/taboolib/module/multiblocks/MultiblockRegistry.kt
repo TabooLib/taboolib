@@ -20,7 +20,7 @@ object MultiblockRegistry {
     private fun mapFor(ctx: PluginContext): ConcurrentHashMap<String, IMultiblock> {
         return ctx.getOrPut(REGISTRY_KEY) {
             ConcurrentHashMap<String, IMultiblock>().also { map ->
-                ctx.addCloseable { map.clear() }
+                ctx.registerCloseableOnce(REGISTRY_KEY) { map.clear() }
             }
         }
     }

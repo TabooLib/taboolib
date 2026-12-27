@@ -30,7 +30,7 @@ object ConverterRegistry {
         }
         return ctx.getOrPut(CONVERTERS_KEY) {
             ConcurrentHashMap<Class<*>, Converter<*, *>>().also { map ->
-                ctx.addCloseable(AutoCloseable { map.clear() })
+                ctx.registerCloseableOnce(CONVERTERS_KEY, AutoCloseable { map.clear() })
             }
         }
     }

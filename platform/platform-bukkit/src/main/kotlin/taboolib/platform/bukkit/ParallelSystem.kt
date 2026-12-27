@@ -98,7 +98,7 @@ object ParallelSystem : ClassVisitor(0) {
     fun tasksFor(ctx: PluginContext): ConcurrentHashMap<String, Task> {
         return ctx.getOrPut(LOCAL_TASKS_KEY) {
             val map = ConcurrentHashMap<String, Task>()
-            ctx.addCloseable {
+            ctx.registerCloseableOnce(LOCAL_TASKS_KEY) {
                 for ((id, task) in map) {
                     globalTaskMap.remove(id, task.future)
                     if (!task.future.isDone) {

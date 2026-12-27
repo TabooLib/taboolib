@@ -79,7 +79,7 @@ class LightPluginContainer internal constructor(
         }
         loader.cleanupStaleStaging()
         if (!isKernelManaged) {
-            initialHostContext.addCloseable(this)
+            initialHostContext.registerCloseable(this)
         }
         registerContainer(this)
     }

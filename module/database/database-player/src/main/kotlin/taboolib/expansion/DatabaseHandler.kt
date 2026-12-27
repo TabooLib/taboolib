@@ -24,7 +24,7 @@ private fun currentPlayerDbState(): PlayerDatabaseState {
     val ctx = taboolib.common.TabooLib.activeContext()
     return ctx.getOrPut(PLAYER_DB_STATE_KEY) {
         PlayerDatabaseState().also { state ->
-            ctx.addCloseable(AutoCloseable {
+            ctx.registerCloseableOnce(PLAYER_DB_STATE_KEY, AutoCloseable {
                 state.playerDataContainer.clear()
                 state.playerAutoDataContainer.clear()
                 state.playerDatabase = null

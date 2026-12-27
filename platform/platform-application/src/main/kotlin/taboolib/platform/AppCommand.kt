@@ -28,7 +28,7 @@ class AppCommand(private val context: PluginContext) : PlatformCommand, AutoClos
     private var closed = false
 
     init {
-        context.addCloseable(this)
+        context.registerCloseableOnce(AppCommand::class.java, this)
     }
 
     companion object {

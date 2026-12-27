@@ -396,7 +396,7 @@ internal object UtilTestHarness {
         PlatformFactory.registerService<PlatformExecutor>(executor, session.context)
         PlatformFactory.registerService<PlatformListener>(BukkitListener(session.context), session.context)
         KernelHooks.onPluginAttach(session.context)
-        session.context.addCloseable(AutoCloseable {
+        session.context.registerCloseable(AutoCloseable {
             KernelHooks.onPluginDetach(session.context)
         })
         return session

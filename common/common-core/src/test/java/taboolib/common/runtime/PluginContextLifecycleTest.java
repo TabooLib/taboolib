@@ -53,7 +53,7 @@ public class PluginContextLifecycleTest {
     }
 
     @Test
-    void testAddCloseableAfterCloseClosesImmediately() {
+    void testRegisterCloseableAfterCloseClosesImmediately() {
         PluginContext ctx = newContext("TestPlugin");
         AtomicInteger closeCalls = new AtomicInteger(0);
 
@@ -63,10 +63,67 @@ public class PluginContextLifecycleTest {
         ctx.close();
         assertTrue(ctx.isClosed());
 
-        ctx.addCloseable(closeCalls::incrementAndGet);
+        ctx.registerCloseable(closeCalls::incrementAndGet);
         ctx.close();
 
         assertEquals(1, closeCalls.get(), "Resource registered after close() must be closed immediately exactly once");
+    }
+
+    @Test
+    void testRegisterCloseableOnceIsIdempotentAndDoesNotCollideWithContextData() {
+        PluginContext ctx = newContext("OncePlugin");
+        ContextKey<String> key = ContextKey.of("test.once.state");
+        ctx.put(key, "payload");
+
+        AtomicInteger calls = new AtomicInteger(0);
+        assertTrue(ctx.registerCloseableOnce(key, calls::incrementAndGet));
+        assertFalse(ctx.registerCloseableOnce(key, calls::incrementAndGet));
+        assertFalse(ctx.registerCloseableOnce(key, null));
+        assertEquals(1, ctx.getCloseableCount());
+        assertEquals("payload", ctx.get(key));
+
+        ctx.close();
+        assertEquals(1, calls.get(), "registerCloseableOnce must invoke the registered closeable exactly once");
+
+        AtomicInteger afterCloseCalls = new AtomicInteger(0);
+        assertFalse(ctx.registerCloseableOnce(key, afterCloseCalls::incrementAndGet));
+        assertEquals(1, afterCloseCalls.get(), "registerCloseableOnce on a closed context must close immediately");
+    }
+
+    @Test
+    void testCloseableHighWaterMarkLogsWarningWithExponentialBackoff() {
+        Logger logger = Logger.getLogger("TabooLib");
+        List<String> warnings = new ArrayList<>();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel() == Level.WARNING && record.getMessage() != null) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        logger.addHandler(handler);
+        PluginContext ctx = newContext("HighWaterPlugin");
+        try {
+            for (int i = 0; i < 600; i++) {
+                ctx.registerCloseable(() -> {});
+            }
+            assertEquals(1, warnings.size(), "High-water warning must fire once at 512 and back off to 2048");
+            assertTrue(warnings.get(0).contains("HighWaterPlugin"));
+            assertTrue(warnings.get(0).contains("512"));
+            assertTrue(warnings.get(0).contains("PluginContextLifecycleTest"));
+        } finally {
+            ctx.close();
+            logger.removeHandler(handler);
+        }
     }
 
     @Test
@@ -123,7 +180,7 @@ public class PluginContextLifecycleTest {
     }
 
     @Test
-    void testConcurrentAddCloseableWithCloseNeverDropsOrDoubleClosesResources() throws Exception {
+    void testConcurrentRegisterCloseableWithCloseNeverDropsOrDoubleClosesResources() throws Exception {
         PluginContext ctx = newContext("ConcurrentPlugin");
         int threads = 8;
         int perThread = 50;
@@ -147,7 +204,7 @@ public class PluginContextLifecycleTest {
                     }
                     for (int i = 0; i < perThread; i++) {
                         final AtomicInteger counter = counters.get(base + i);
-                        ctx.addCloseable(counter::incrementAndGet);
+                        ctx.registerCloseable(counter::incrementAndGet);
                     }
                 }));
             }
