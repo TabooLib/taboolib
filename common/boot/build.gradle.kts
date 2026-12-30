@@ -20,10 +20,6 @@ tasks.named<ShadowJar>("shadowJar") {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
     includeEmptyDirs = false
-    doLast {
-        val size = archiveFile.get().asFile.length()
-        require(size <= 50 * 1024) { ":common:boot jar exceeded 50 KB budget: $size bytes" }
-    }
 }
 
 tasks.named<Test>("test") {

@@ -278,7 +278,7 @@ public final class PluginManifest {
         if (pluginsDir == null || !pluginsDir.isDirectory()) return MergedManifest.EMPTY;
         DirScan scan = getOrScanDir(pluginsDir, env);
         if (series == null || series.isEmpty()) {
-            return merge(scan.byPath.values());
+            return merge(scan.byPath.values(), false);
         }
         return scan.mergedBySeries.getOrDefault(series, MergedManifest.EMPTY);
     }
@@ -288,15 +288,18 @@ public final class PluginManifest {
      * 选出最高 TabooLib {@code version + build}、最高 {@code kotlin} / {@code kotlin-coroutines} 版本以及所有 {@code modules} 并集。
      *
      * @param manifests 候选插件清单集合
+     * @param preferDev 开发模式下优先选择带 {@code -dev} 标记的版本
      * @return 合并后的清单；集合中不存在共享模式清单时返回 {@link MergedManifest#EMPTY}
      */
-    public static MergedManifest merge(Collection<PluginManifest> manifests) {
+    public static MergedManifest merge(Collection<PluginManifest> manifests, boolean preferDev) {
         String bestVer = null, bestKotlin = null, bestCoroutines = null;
         int bestBuild = 0;
         Set<String> modules = new LinkedHashSet<>();
         for (PluginManifest m : manifests) {
             if (!m.isSharedMode()) continue;
-            if (bestVer == null || compareVersion(m.version, m.build, bestVer, bestBuild) > 0) {
+            boolean dev = m.version.contains("-dev");
+            if (!preferDev && dev) continue;
+            if (bestVer == null || (preferDev && dev && !bestVer.contains("-dev")) || ((!preferDev || dev == bestVer.contains("-dev")) && compareVersion(m.version, m.build, bestVer, bestBuild) > 0)) {
                 bestVer = m.version;
                 bestBuild = m.build;
             }
@@ -346,7 +349,8 @@ public final class PluginManifest {
                 }
             }
             Map<String, MergedManifest> merged = new LinkedHashMap<>();
-            grouped.forEach((s, list) -> merged.put(s, merge(list)));
+            boolean preferDev = Environment.isDevMode(env);
+            grouped.forEach((s, list) -> merged.put(s, merge(list, preferDev)));
             return new DirScan(byPath, merged);
         });
     }
@@ -517,7 +521,7 @@ public final class PluginManifest {
     }
 
     /**
-     * 同系列全部共享模式插件经 {@link #merge(Collection)} 合并后的版本最大值与模块并集（不可变值对象）。
+     * 同系列全部共享模式插件经 {@link #merge(Collection, boolean)} 合并后的版本最大值与模块并集（不可变值对象）。
      */
     public static final class MergedManifest {
 

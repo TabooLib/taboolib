@@ -222,6 +222,55 @@ public class TabooLib {
     }
 
     /**
+     * 解析插件会话写入者。仅共享核及父加载器可使用线程上下文；独立插件解绑后的迟到写入
+     * 必须失败，不能通过打包生成的 Holder 回退到触发此次调用的宿主。
+     *
+     * @param caller 内联写入点通过 {@code MethodHandles.lookup().lookupClass()} 取得的类
+     * @return 负责条目卸载的插件上下文
+     * @throws MissingPluginContextException 调用插件未绑定或已经关闭
+     */
+    @NotNull
+    public static PluginContext requireSessionOwner(@NotNull Class<?> caller) {
+        AtomicReference<PluginContext> slot = CALLER_CONTEXT.get(caller);
+        PluginContext owner = slot == EMPTY_CONTEXT_SLOT ? ScopedContext.currentOrNull() : slot.get();
+        if (owner == null || owner.isClosed()) {
+            throw new MissingPluginContextException("Plugin session write from " + caller.getName());
+        }
+        return owner;
+    }
+
+    /**
+     * 解析单值插件会话的写入归属：值自身属于与声明方不同的独立插件时直接按值所属插件绑定
+     * （避免轻插件对象滞留宿主导致类加载器泄漏），已卸载则立即失败；值属于声明方或共享/JDK 类时
+     * 优先采用当前线程的 {@link ScopedContext}。
+     *
+     * @param valueClass  写入值的运行时类
+     * @param holderClass 声明该委托属性的类（未知时可为 {@code null}）
+     * @return 负责条目卸载的插件上下文
+     * @throws MissingPluginContextException 值所属插件已卸载或当前无可用插件上下文
+     */
+    @NotNull
+    public static PluginContext requireSessionOwner(@NotNull Class<?> valueClass, @Nullable Class<?> holderClass) {
+        AtomicReference<PluginContext> valueSlot = CALLER_CONTEXT.get(valueClass);
+        if (valueSlot != EMPTY_CONTEXT_SLOT) {
+            PluginContext valueOwner = valueSlot.get();
+            if (valueOwner == null || valueOwner.isClosed()) {
+                throw new MissingPluginContextException("Plugin session write with unloaded value class " + valueClass.getName());
+            }
+            AtomicReference<PluginContext> holderSlot = holderClass != null ? CALLER_CONTEXT.get(holderClass) : EMPTY_CONTEXT_SLOT;
+            if (holderSlot != valueSlot) {
+                return valueOwner;
+            }
+            PluginContext current = ScopedContext.currentOrNull();
+            if (current != null && !current.isClosed()) {
+                return current;
+            }
+            return valueOwner;
+        }
+        return requireSessionOwner(valueClass);
+    }
+
+    /**
      * 根据调用方 {@code Class<?>} 获取生效的 {@link PluginContext}；未找到时立即 Fail-Fast 抛出 {@link MissingPluginContextException}。
      *
      * @param caller 调用方类对象

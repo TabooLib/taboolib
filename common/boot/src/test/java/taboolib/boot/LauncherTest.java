@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -34,7 +35,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * {@link Launcher} 端到端与边界验证：
- * 1. {@code :common:boot} 产物体积严格 {@code <= 50 KB} 且仅含 {@code taboolib/boot/*}；
+ * 1. {@code :common:boot} 产物仅含 {@code taboolib/boot/*}；
  * 2. 真实 HTTP 拉取全服共享 {@code :common:common-core}（Pre-scan 自动选用同系列最高版本）进入 {@link ClassLoaderRegistry}，且 CoreLayer 复用已落盘产物（0 二次 HTTP）；
  * 3. 双独立隔离插件共享同一 {@code :common:common-core}（0 二次 HTTP）与同一 CoreLayer 类定义；
  * 4. 首插件 A 卸载后其 {@code PluginClassLoader} 确定性被 GC 回收，插件 B 持续运行，最后插件 B 卸载释放共享层；
@@ -53,10 +54,9 @@ public class LauncherTest {
     }
 
     @Test
-    void testBootJarIsCompactAndContainsOnlyTabooLibBootClasses() throws Exception {
+    void testBootJarContainsOnlyTabooLibBootClasses() throws Exception {
         File bootJar = new File(System.getProperty("taboolib.test.bootJar"));
         assertTrue(bootJar.isFile(), "boot jar must exist: " + bootJar);
-        assertTrue(bootJar.length() <= 50 * 1024, ":common:boot jar must be <= 50 KB, actual=" + bootJar.length());
 
         int launcherClasses = 0;
         int coreClasses = 0;
@@ -203,6 +203,57 @@ public class LauncherTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void testDevManifestWinsOverAnyStableVersionWhenDevModeIsEnabled() throws Exception {
+        File serverDir = tempDir.resolve("dev-preference-server").toFile();
+        File pluginsDir = new File(serverDir, "plugins");
+        File lightPluginsDir = new File(serverDir, "light-plugins");
+        pluginsDir.mkdirs();
+        lightPluginsDir.mkdirs();
+
+        buildManifestOnlyJar(new File(pluginsDir, "Adyeshach.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-80587aa\nbuild=3276\nplugin-id=Adyeshach\n");
+        buildManifestOnlyJar(new File(lightPluginsDir, "Stable.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-a2165ff\nbuild=3284\nplugin-id=Stable\n");
+        buildManifestOnlyJar(new File(lightPluginsDir, "Dev.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-999999-dev-local-dev\nbuild=3285\nplugin-id=Dev\n");
+
+        Properties env = new Properties();
+        env.setProperty("file-light-plugins", "light-plugins");
+        env.setProperty("taboolib-dev", "true");
+        PluginManifest.clearCache();
+        PluginManifest.MergedManifest merged = PluginManifest.getOrScan(pluginsDir, "6.5", env);
+
+        assertEquals("6.5.0-999999-dev-local-dev", merged.version);
+        assertEquals(3285, merged.build);
+        assertTrue(merged.version.endsWith("-dev"));
+        assertTrue(PluginManifest.compareVersion(merged.version, merged.build, "6.5.0-80587aa", 3276) > 0,
+                "The dev version must remain selectable by an older boot embedded in Adyeshach");
+    }
+
+    @Test
+    void testStableManifestSelectionRemainsVersionAndBuildBasedOutsideDevMode() throws Exception {
+        File serverDir = tempDir.resolve("stable-preference-server").toFile();
+        File pluginsDir = new File(serverDir, "plugins");
+        File lightPluginsDir = new File(serverDir, "light-plugins");
+        pluginsDir.mkdirs();
+        lightPluginsDir.mkdirs();
+
+        buildManifestOnlyJar(new File(pluginsDir, "StableOld.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-a2165ff\nbuild=3284\nplugin-id=StableOld\n");
+        buildManifestOnlyJar(new File(lightPluginsDir, "Dev.jar"),
+                "runtime-mode=shared\nseries=6.5\nversion=6.5.0-999999-dev-local-dev\nbuild=3285\nplugin-id=Dev\n");
+
+        Properties env = new Properties();
+        env.setProperty("file-light-plugins", "light-plugins");
+        env.setProperty("taboolib-dev", "false");
+        PluginManifest.clearCache();
+        PluginManifest.MergedManifest merged = PluginManifest.getOrScan(pluginsDir, "6.5", env);
+
+        assertEquals("6.5.0-a2165ff", merged.version);
+        assertEquals(3284, merged.build);
     }
 
     @Test

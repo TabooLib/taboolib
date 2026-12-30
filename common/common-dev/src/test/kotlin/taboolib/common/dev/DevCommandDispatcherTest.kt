@@ -178,6 +178,10 @@ class DevCommandDispatcherTest {
             tasks = 0
             DevCommandDispatcher.execute(listOf("runtime", "tasks"), sender)
             assertTrue("diagnostics-test tasks=0" in out)
+            val callback = AutoCloseable { }
+            repeat(3) { owner.registerCloseable(callback) }
+            DevCommandDispatcher.execute(listOf("runtime", "resources"), sender)
+            assertTrue("  3 × ${callback.javaClass.name}" in out, out.toString())
         } finally {
             owner.close()
         }

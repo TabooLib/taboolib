@@ -131,6 +131,13 @@ object DevCommandDispatcher {
                 }
             }
             sender.sendMessage(row)
+
+            // 仅在 resources 详情页扫描回调链表，普通状态查询只读计数。
+            if (view == "resources") {
+                for ((source, count) in context.topCloseableSources(5)) {
+                    sender.sendMessage("  $count × $source")
+                }
+            }
         }
     }
 

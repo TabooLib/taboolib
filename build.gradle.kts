@@ -222,7 +222,7 @@ fun PublishingExtension.applyToSub(subProject: Project) {
             groupId = "io.izzel.taboolib"
             // 版本号
             version = when {
-                project.hasProperty("devLocal") -> "${project.version}-local-dev"
+                project.hasProperty("devLocal") -> project.version.toString().let { "${it.substringBeforeLast('-')}-999999-dev-${it.substringAfterLast('-')}-local-dev" }
                 project.hasProperty("dev") -> "${project.version}-dev"
                 else -> "${project.version}"
             }

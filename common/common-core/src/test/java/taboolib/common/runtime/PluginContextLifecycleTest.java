@@ -113,9 +113,12 @@ public class PluginContextLifecycleTest {
         logger.addHandler(handler);
         PluginContext ctx = newContext("HighWaterPlugin");
         try {
+            AutoCloseable dominant = () -> {};
             for (int i = 0; i < 600; i++) {
-                ctx.registerCloseable(() -> {});
+                ctx.registerCloseable(i == 511 ? () -> {} : dominant);
             }
+            assertTrue(warnings.get(0).contains(dominant.getClass().getName() + "=511"));
+            assertEquals(599, ctx.topCloseableSources(1).get(dominant.getClass().getName()));
             assertEquals(1, warnings.size(), "High-water warning must fire once at 512 and back off to 2048");
             assertTrue(warnings.get(0).contains("HighWaterPlugin"));
             assertTrue(warnings.get(0).contains("512"));
