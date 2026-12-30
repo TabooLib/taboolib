@@ -4,12 +4,11 @@ import net.afyer.afybroker.server.plugin.Plugin
 import net.afyer.afybroker.server.scheduler.ScheduledTask
 import taboolib.common.TabooLib
 import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.platform.service.PlatformScheduledTask
+import taboolib.common.platform.service.PlatformTaskQueue
 import taboolib.common.runtime.PluginContext
-import taboolib.common.runtime.ScopedContext
 import java.io.Closeable
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * TabooLib
@@ -19,15 +18,10 @@ class AfyBrokerExecutor(private val context: PluginContext) : PlatformExecutor, 
 
     constructor() : this(TabooLib.activeContext())
 
-    private val stateLock = Any()
-    private val pendingTasks = ArrayList<AfyBrokerRunningTask>()
-    private val activeTasks = ConcurrentHashMap.newKeySet<AfyBrokerRunningTask>()
+    private val queue = PlatformTaskQueue<AfyBrokerRunningTask>(context, ::launch, AfyBrokerRunningTask::cancel)
 
-    @Volatile
-    private var started = false
-
-    @Volatile
-    private var closed = false
+    internal val taskCount: Int
+        get() = queue.size
 
     init {
         context.registerCloseableOnce(AfyBrokerExecutor::class.java, this)
@@ -37,194 +31,83 @@ class AfyBrokerExecutor(private val context: PluginContext) : PlatformExecutor, 
         get() = AfyBrokerRuntime.nativePlugin(context)
 
     override fun start() {
-        val toRun: List<AfyBrokerRunningTask>
-        synchronized(stateLock) {
-            if (closed || started) {
-                return
-            }
-            started = true
-            toRun = ArrayList(pendingTasks)
-            pendingTasks.clear()
-        }
-        for (task in toRun) {
-            if (closed) break
-            if (task.runnable.now) {
-                task.executeNow()
-            } else {
-                task.execute()
-            }
-        }
+        queue.start()
+    }
+
+    override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
+        val task = AfyBrokerRunningTask(this, runnable, context)
+        queue.submit(task)
+        return task.platformTask()
+    }
+
+    private fun launch(task: AfyBrokerRunningTask) {
+        if (task.runnable.now) task.executeNow() else schedule(task, task.runnable)
     }
 
     fun execute(runningTask: AfyBrokerRunningTask, runnable: PlatformExecutor.PlatformRunnable): ScheduledTask? {
-        val ctx = runningTask.ctx
-        val owner = AfyBrokerRuntime.nativePlugin(ctx)
-        val scheduler = AfyBrokerRuntime.brokerServer(ctx).scheduler
-        val repeating = runnable.period > 0
-        if (!trackTask(runningTask)) {
+        return queue.schedule(runningTask) { schedule(runningTask, runnable) }
+    }
+
+    private fun schedule(task: AfyBrokerRunningTask, runnable: PlatformExecutor.PlatformRunnable): ScheduledTask? {
+        if (task.isCancelled() || queue.isClosed) {
+            task.cancel()
+            queue.complete(task)
             return null
         }
-        val runBody: () -> Unit = {
-            try {
-                if (!closed && !ctx.isClosed && !runningTask.isCancelled()) {
-                    ScopedContext.runWith(ctx) {
-                        runnable.executor(runningTask.platformTask())
+        val ctx = task.ctx
+        val owner = AfyBrokerRuntime.nativePlugin(ctx)
+        val scheduler = AfyBrokerRuntime.brokerServer(ctx).scheduler
+        val body = if (runnable.async && (runnable.delay > 0 || runnable.period > 0)) {
+            Runnable {
+                if (!queue.isClosed && !task.isCancelled()) {
+                    try {
+                        scheduler.runAsync(owner, task)
+                    } catch (failure: Throwable) {
+                        task.cancel()
+                        throw failure
                     }
                 }
-            } finally {
-                if (!repeating || runningTask.isCancelled()) {
-                    activeTasks.remove(runningTask)
-                }
             }
-        }
+        } else task
         val scheduled = when {
-            runnable.period > 0 -> if (runnable.async) {
-                scheduler.schedule(owner, {
-                    if (!closed && !ctx.isClosed && !runningTask.isCancelled()) {
-                        scheduler.runAsync(owner, runBody)
-                    }
-                }, runnable.delay * 50L, runnable.period * 50L, TimeUnit.MILLISECONDS)
-            } else {
-                scheduler.schedule(owner, runBody, runnable.delay * 50L, runnable.period * 50L, TimeUnit.MILLISECONDS)
-            }
-
-            runnable.delay > 0 -> if (runnable.async) {
-                scheduler.schedule(owner, {
-                    if (!closed && !ctx.isClosed && !runningTask.isCancelled()) {
-                        scheduler.runAsync(owner, runBody)
-                    }
-                }, runnable.delay * 50L, TimeUnit.MILLISECONDS)
-            } else {
-                scheduler.schedule(owner, runBody, runnable.delay * 50L, TimeUnit.MILLISECONDS)
-            }
-
-            else -> if (runnable.async) {
-                scheduler.runAsync(owner, runBody)
-            } else {
-                scheduler.schedule(owner, runBody, 0L, TimeUnit.MILLISECONDS)
-            }
+            runnable.period > 0 -> scheduler.schedule(owner, body, runnable.delay * 50L, runnable.period * 50L, TimeUnit.MILLISECONDS)
+            runnable.delay > 0 -> scheduler.schedule(owner, body, runnable.delay * 50L, TimeUnit.MILLISECONDS)
+            runnable.async -> scheduler.runAsync(owner, body)
+            else -> scheduler.schedule(owner, body, 0, TimeUnit.MILLISECONDS)
         }
-        runningTask.attachScheduled(scheduled)
+        task.attachScheduled(scheduled)
         return scheduled
     }
 
-    private fun trackTask(task: AfyBrokerRunningTask): Boolean {
-        if (closed || task.isCancelled()) {
-            return false
-        }
-        activeTasks.add(task)
-        if (closed || task.isCancelled()) {
-            activeTasks.remove(task)
-            return false
-        }
-        return true
-    }
+    override fun close() = queue.close()
 
     class AfyBrokerRunningTask(
         val executor: AfyBrokerExecutor,
         val runnable: PlatformExecutor.PlatformRunnable,
         val ctx: PluginContext,
-    ) {
-        private val taskLock = Any()
-        private val cancelled = AtomicBoolean(false)
+    ) : PlatformScheduledTask<ScheduledTask>(ctx, runnable) {
 
-        @Volatile
-        var scheduledTask: ScheduledTask? = null
+        private val handle = BrokerPlatformTask { cancel() }
 
-        fun isCancelled(): Boolean {
-            return cancelled.get()
-        }
+        var scheduledTask: ScheduledTask?
+            get() = nativeHandle
+            set(value) { nativeHandle = value }
 
-        fun attachScheduled(task: ScheduledTask) {
-            var cancelNow = false
-            synchronized(taskLock) {
-                scheduledTask = task
-                if (cancelled.get() || executor.closed) {
-                    cancelNow = true
-                }
-            }
-            if (cancelNow) {
-                executor.activeTasks.remove(this)
-                runCatching { task.cancel() }
-            }
-        }
-
-        fun executeNow() {
-            if (!executor.closed && !ctx.isClosed && !cancelled.get()) {
-                ScopedContext.runWith(ctx) {
-                    runnable.executor(BrokerPlatformTask { })
-                }
-            }
-        }
+        fun attachScheduled(task: ScheduledTask) = attach(task)
 
         fun execute() {
             executor.execute(this, runnable)
         }
 
-        fun cancelTask() {
-            val toCancel: ScheduledTask?
-            synchronized(taskLock) {
-                cancelled.set(true)
-                toCancel = scheduledTask
-                scheduledTask = null
-            }
-            executor.activeTasks.remove(this)
-            toCancel?.let { runCatching { it.cancel() } }
+        fun cancelTask() = cancel()
+
+        override fun platformTask(): PlatformExecutor.PlatformTask = handle
+
+        override fun cancelNative(handle: ScheduledTask) {
+            handle.cancel()
         }
 
-        fun platformTask(): PlatformExecutor.PlatformTask {
-            return BrokerPlatformTask {
-                cancelTask()
-            }
-        }
-    }
-
-    override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
-        val ctx = context
-        val task = AfyBrokerRunningTask(this, runnable, ctx)
-        val runImmediately: Boolean
-        synchronized(stateLock) {
-            if (closed || ctx.isClosed) {
-                return BrokerPlatformTask { }
-            }
-            runImmediately = started
-            if (!runImmediately) {
-                pendingTasks += task
-            }
-        }
-        return if (runImmediately) {
-            if (runnable.now) {
-                task.executeNow()
-                BrokerPlatformTask { }
-            } else {
-                task.execute()
-                task.platformTask()
-            }
-        } else {
-            BrokerPlatformTask {
-                synchronized(stateLock) {
-                    pendingTasks -= task
-                }
-                if (!runnable.now) {
-                    task.cancelTask()
-                }
-            }
-        }
-    }
-
-    override fun close() {
-        synchronized(stateLock) {
-            if (closed) {
-                return
-            }
-            closed = true
-            pendingTasks.clear()
-        }
-        val snapshot = ArrayList(activeTasks)
-        activeTasks.clear()
-        for (task in snapshot) {
-            runCatching { task.cancelTask() }
-        }
+        override fun release() = executor.queue.complete(this)
     }
 
     class BrokerPlatformTask(val runnable: Closeable) : PlatformExecutor.PlatformTask {

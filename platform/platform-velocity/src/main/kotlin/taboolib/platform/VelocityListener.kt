@@ -6,9 +6,9 @@ import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.PostOrder
 import taboolib.common.platform.event.ProxyListener
 import taboolib.common.platform.service.PlatformListener
+import taboolib.common.platform.service.PlatformListenerRegistry
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * TabooLib
@@ -18,11 +18,12 @@ class VelocityListener(private val context: PluginContext) : PlatformListener, A
 
     constructor() : this(TabooLib.activeContext())
 
-    private val stateLock = Any()
-    private val registeredListeners = CopyOnWriteArrayList<VelocityListener>()
+    private val registry = PlatformListenerRegistry<VelocityListener>(context, { listener ->
+        VelocityRuntime.host(listener.ctx).server.eventManager.unregister(listener.owner, listener)
+    })
 
-    @Volatile
-    private var closed = false
+    internal val listenerCount: Int
+        get() = registry.size
 
     init {
         context.registerCloseableOnce(VelocityListener::class.java, this)
@@ -38,46 +39,26 @@ class VelocityListener(private val context: PluginContext) : PlatformListener, A
         val owner = VelocityRuntime.nativePlugin(ctx)
         val server = VelocityRuntime.host(ctx).server
         val listener = VelocityListener(event, ctx, owner) { ev ->
-            if (!closed && !ctx.isClosed) {
-                ScopedContext.runWith(ctx) {
+            if (!registry.isClosed) {
+                val previous = ScopedContext.push(ctx)
+                try {
                     func(ev as T)
+                } finally {
+                    ScopedContext.pop(previous)
                 }
             }
         }
-        synchronized(stateLock) {
-            if (closed || ctx.isClosed) {
-                return listener
-            }
+        registry.register(listener) {
             server.eventManager.register(owner, event as Class<Any>, com.velocitypowered.api.event.PostOrder.values()[postOrder.ordinal], listener)
-            registeredListeners.add(listener)
         }
         return listener
     }
 
     override fun unregisterListener(proxyListener: ProxyListener) {
-        val listener = proxyListener as? VelocityListener ?: return
-        synchronized(stateLock) {
-            registeredListeners.remove(listener)
-            runCatching {
-                VelocityRuntime.host(listener.ctx).server.eventManager.unregister(listener.owner, listener)
-            }
-        }
+        if (proxyListener is VelocityListener) registry.unregister(proxyListener)
     }
 
-    override fun close() {
-        val snapshot: List<VelocityListener>
-        synchronized(stateLock) {
-            if (closed) return
-            closed = true
-            snapshot = ArrayList(registeredListeners)
-            registeredListeners.clear()
-        }
-        for (listener in snapshot) {
-            runCatching {
-                VelocityRuntime.host(listener.ctx).server.eventManager.unregister(listener.owner, listener)
-            }
-        }
-    }
+    override fun close() = registry.close()
 
     class VelocityListener(
         private val clazz: Class<*>,

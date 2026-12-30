@@ -247,6 +247,35 @@ class LightPluginContainerTest {
     }
 
     @Test
+    fun `reload cycles release the previous context and loader binding`() {
+        pluginJar(dir, "cycles")
+        assertTrue(container.load(File("cycles")).success)
+        repeat(100) {
+            val old = container.get("cycles")!!
+            val result = container.reload(old.id)
+            assertTrue(result.success, result.message)
+            assertNotSame(old.classLoader, result.plugin!!.classLoader)
+            assertNull(old.context.pluginClassLoader)
+            assertEquals(0, old.context.closeableCount)
+            assertEquals("CLOSED", old.context.closeReport.state)
+        }
+        assertTrue(container.unload("cycles").success)
+        assertNull(container.get("cycles"))
+    }
+
+    @Test
+    fun `failed cleanup blocks reload and manual remount`() {
+        pluginJar(dir, "bad-close")
+        val plugin = container.load(File("bad-close")).plugin!!
+        plugin.context.registerCloseable { error("injected") }
+        val result = container.reload(plugin.id)
+        assertFalse(result.success, result.message)
+        assertEquals(1, plugin.context.closeReport.failed)
+        assertNull(container.get(plugin.id))
+        assertFalse(container.load(File(plugin.id)).success)
+    }
+
+    @Test
     fun `reloadAll unloads everything and rescans the directory`() {
         pluginJar(dir, "base")
         assertAllSuccess(container.loadAll())

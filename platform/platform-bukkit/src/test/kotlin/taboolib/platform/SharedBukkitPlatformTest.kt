@@ -722,6 +722,78 @@ class SharedBukkitPlatformTest {
     }
 
     @Test
+    fun testTaskCompletionAndHandleReuse() {
+        val fixture = createPluginFixture("TaskCompletion", "1.0.0", "k: v\n", "probe.Completion")
+        val session = BukkitRuntime.createSession(
+            nativePlugin = fixture.nativePlugin,
+            dataFolder = fixture.dataFolder,
+            jarFile = fixture.jarFile,
+            pluginClassLoader = fixture.classLoader
+        )
+        val ctx = session.context
+        val diagnostics = taboolib.common.runtime.RuntimeDiagnostics.of(ctx)
+        try {
+            session.executor.start()
+            var hits = 0
+            val iterations = Integer.getInteger("taboolib.taskIterations", 1000)
+            repeat(iterations) { submit(now = true, executor = { hits++ }, ctx = ctx) }
+            assertEquals(iterations, hits)
+            assertEquals(0, diagnostics.taskCount)
+            assertThrows(IllegalStateException::class.java) { submit(now = true, executor = { error("injected") }, ctx = ctx) }
+            assertEquals(0, diagnostics.taskCount)
+            val handles = ArrayList<Any>()
+            val handle = submit(period = 1, executor = { handles.add(this) }, ctx = ctx)
+            val rec = scheduledTasks.last { it.owner === fixture.nativePlugin }
+            repeat(2) { rec.runnable.run() }
+            assertSame(handle, handles[0])
+            assertSame(handle, handles[1])
+            assertEquals(1, diagnostics.taskCount)
+            handle.cancel()
+            handle.cancel()
+            rec.runnable.run()
+            assertEquals(2, handles.size)
+            assertTrue(rec.cancelled.get())
+            assertEquals(0, diagnostics.taskCount)
+        } finally {
+            session.close()
+            fixture.classLoader.close()
+        }
+    }
+
+    @Test
+    fun testRuntimeDiagnosticsAndTaskRollback() {
+        val fixture = createPluginFixture("TaskProbe", "1.0.0", "k: v\n", "probe.Task")
+        val session = BukkitRuntime.createSession(
+            nativePlugin = fixture.nativePlugin,
+            dataFolder = fixture.dataFolder,
+            jarFile = fixture.jarFile,
+            pluginClassLoader = fixture.classLoader
+        )
+        val ctx = session.context
+        val diagnostics = taboolib.common.runtime.RuntimeDiagnostics.of(ctx)
+        try {
+            assertEquals(0, diagnostics.taskCount)
+            val before = diagnostics.listenerCount!!
+            registerBukkitListener(TestBukkitEvent::class.java, EventPriority.NORMAL, false, {}, ctx)
+            assertEquals(before + 1, diagnostics.listenerCount)
+            repeat(3) { submit(delay = 1, executor = {}, ctx = ctx) }
+            assertEquals(3, diagnostics.taskCount)
+            var attempts = 0
+            onScheduleHook.set { if (it === fixture.nativePlugin && ++attempts == 2) error("injected") }
+            assertThrows(IllegalStateException::class.java) { session.executor.start() }
+            assertEquals(0, diagnostics.taskCount)
+            assertTrue(scheduledTasks.single { it.owner === fixture.nativePlugin }.cancelled.get())
+        } finally {
+            onScheduleHook.set(null)
+            session.close()
+            fixture.classLoader.close()
+        }
+        assertEquals(0, diagnostics.listenerCount)
+        assertEquals(0, diagnostics.resourceCount)
+        assertNull(taboolib.common.runtime.RuntimeDiagnostics.of(ctx).taskCount)
+    }
+
+    @Test
     fun testBukkitExecutorSubmitStartCloseConcurrency() {
         scheduledTasks.clear()
         registeredPlugins.clear()

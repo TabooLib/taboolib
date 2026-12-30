@@ -289,7 +289,12 @@ class SharedBungeePlatformTest {
             assertEquals(listOf("Alpha"), taskFired)
 
             // 5. 卸载 Alpha（当前 HOST）：监听器、命令、调度任务全部清理，Beta 正常，/taboo 依然存活且宿主交接给 Beta
+            val metrics = taboolib.common.runtime.RuntimeDiagnostics.of(sessionA.context)
+            assertEquals(1, metrics.taskCount)
+            assertEquals(1, metrics.listenerCount)
             sessionA.lifeCycle(LifeCycle.DISABLE)
+            assertEquals(0, metrics.taskCount)
+            assertEquals(0, metrics.listenerCount)
             assertTrue(fakeTaskA.cancelled.get(), "Alpha's scheduled task should be cancelled on disable")
 
             received.clear()

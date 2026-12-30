@@ -4,12 +4,11 @@ import net.md_5.bungee.api.plugin.Plugin
 import net.md_5.bungee.api.scheduler.ScheduledTask
 import taboolib.common.TabooLib
 import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.platform.service.PlatformScheduledTask
+import taboolib.common.platform.service.PlatformTaskQueue
 import taboolib.common.runtime.PluginContext
-import taboolib.common.runtime.ScopedContext
 import java.io.Closeable
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * TabooLib
@@ -19,15 +18,10 @@ class BungeeExecutor(private val context: PluginContext) : PlatformExecutor, Aut
 
     constructor() : this(TabooLib.activeContext())
 
-    private val stateLock = Any()
-    private val pendingTasks = ArrayList<BungeeRunningTask>()
-    private val activeTasks = ConcurrentHashMap.newKeySet<BungeeRunningTask>()
+    private val queue = PlatformTaskQueue<BungeeRunningTask>(context, ::launch, BungeeRunningTask::cancel)
 
-    @Volatile
-    private var started = false
-
-    @Volatile
-    private var closed = false
+    internal val taskCount: Int
+        get() = queue.size
 
     init {
         context.registerCloseableOnce(BungeeExecutor::class.java, this)
@@ -37,194 +31,83 @@ class BungeeExecutor(private val context: PluginContext) : PlatformExecutor, Aut
         get() = BungeeRuntime.nativePlugin(context)
 
     override fun start() {
-        val toRun: List<BungeeRunningTask>
-        synchronized(stateLock) {
-            if (closed || started) {
-                return
-            }
-            started = true
-            toRun = ArrayList(pendingTasks)
-            pendingTasks.clear()
-        }
-        for (task in toRun) {
-            if (closed) break
-            if (task.runnable.now) {
-                task.executeNow()
-            } else {
-                task.execute()
-            }
-        }
+        queue.start()
+    }
+
+    override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
+        val task = BungeeRunningTask(this, runnable, context)
+        queue.submit(task)
+        return task.platformTask()
+    }
+
+    private fun launch(task: BungeeRunningTask) {
+        if (task.runnable.now) task.executeNow() else schedule(task, task.runnable)
     }
 
     fun execute(bungeeRunningTask: BungeeRunningTask, runnable: PlatformExecutor.PlatformRunnable): ScheduledTask? {
-        val ctx = bungeeRunningTask.ctx
-        val owner = BungeeRuntime.nativePlugin(ctx)
-        val scheduler = BungeeRuntime.proxyServer(ctx).scheduler
-        val repeating = runnable.period > 0
-        if (!trackTask(bungeeRunningTask)) {
+        return queue.schedule(bungeeRunningTask) { schedule(bungeeRunningTask, runnable) }
+    }
+
+    private fun schedule(task: BungeeRunningTask, runnable: PlatformExecutor.PlatformRunnable): ScheduledTask? {
+        if (task.isCancelled() || queue.isClosed) {
+            task.cancel()
+            queue.complete(task)
             return null
         }
-        val runBody: () -> Unit = {
-            try {
-                if (!closed && !ctx.isClosed && !bungeeRunningTask.isCancelled()) {
-                    ScopedContext.runWith(ctx) {
-                        runnable.executor(bungeeRunningTask.platformTask())
+        val ctx = task.ctx
+        val owner = BungeeRuntime.nativePlugin(ctx)
+        val scheduler = BungeeRuntime.proxyServer(ctx).scheduler
+        val body = if (runnable.async && (runnable.delay > 0 || runnable.period > 0)) {
+            Runnable {
+                if (!queue.isClosed && !task.isCancelled()) {
+                    try {
+                        scheduler.runAsync(owner, task)
+                    } catch (failure: Throwable) {
+                        task.cancel()
+                        throw failure
                     }
                 }
-            } finally {
-                if (!repeating || bungeeRunningTask.isCancelled()) {
-                    activeTasks.remove(bungeeRunningTask)
-                }
             }
-        }
+        } else task
         val scheduled = when {
-            runnable.period > 0 -> if (runnable.async) {
-                scheduler.schedule(owner, {
-                    if (!closed && !ctx.isClosed && !bungeeRunningTask.isCancelled()) {
-                        scheduler.runAsync(owner, runBody)
-                    }
-                }, runnable.delay * 50, runnable.period * 50, TimeUnit.MILLISECONDS)
-            } else {
-                scheduler.schedule(owner, runBody, runnable.delay * 50, runnable.period * 50, TimeUnit.MILLISECONDS)
-            }
-
-            runnable.delay > 0 -> if (runnable.async) {
-                scheduler.schedule(owner, {
-                    if (!closed && !ctx.isClosed && !bungeeRunningTask.isCancelled()) {
-                        scheduler.runAsync(owner, runBody)
-                    }
-                }, runnable.delay * 50, TimeUnit.MILLISECONDS)
-            } else {
-                scheduler.schedule(owner, runBody, runnable.delay * 50, TimeUnit.MILLISECONDS)
-            }
-
-            else -> if (runnable.async) {
-                scheduler.runAsync(owner, runBody)
-            } else {
-                scheduler.schedule(owner, runBody, 0, TimeUnit.MILLISECONDS)
-            }
+            runnable.period > 0 -> scheduler.schedule(owner, body, runnable.delay * 50L, runnable.period * 50L, TimeUnit.MILLISECONDS)
+            runnable.delay > 0 -> scheduler.schedule(owner, body, runnable.delay * 50L, TimeUnit.MILLISECONDS)
+            runnable.async -> scheduler.runAsync(owner, body)
+            else -> scheduler.schedule(owner, body, 0, TimeUnit.MILLISECONDS)
         }
-        bungeeRunningTask.attachScheduled(scheduled)
+        task.attachScheduled(scheduled)
         return scheduled
     }
 
-    private fun trackTask(task: BungeeRunningTask): Boolean {
-        if (closed || task.isCancelled()) {
-            return false
-        }
-        activeTasks.add(task)
-        if (closed || task.isCancelled()) {
-            activeTasks.remove(task)
-            return false
-        }
-        return true
-    }
+    override fun close() = queue.close()
 
     class BungeeRunningTask(
         val executor: BungeeExecutor,
         val runnable: PlatformExecutor.PlatformRunnable,
         val ctx: PluginContext,
-    ) {
-        private val taskLock = Any()
-        private val cancelled = AtomicBoolean(false)
+    ) : PlatformScheduledTask<ScheduledTask>(ctx, runnable) {
 
-        @Volatile
-        var scheduledTask: ScheduledTask? = null
+        private val handle = BungeePlatformTask { cancel() }
 
-        fun isCancelled(): Boolean {
-            return cancelled.get()
-        }
+        var scheduledTask: ScheduledTask?
+            get() = nativeHandle
+            set(value) { nativeHandle = value }
 
-        fun attachScheduled(task: ScheduledTask) {
-            var cancelNow = false
-            synchronized(taskLock) {
-                scheduledTask = task
-                if (cancelled.get() || executor.closed) {
-                    cancelNow = true
-                }
-            }
-            if (cancelNow) {
-                executor.activeTasks.remove(this)
-                runCatching { task.cancel() }
-            }
-        }
-
-        fun executeNow() {
-            if (!executor.closed && !ctx.isClosed && !cancelled.get()) {
-                ScopedContext.runWith(ctx) {
-                    runnable.executor(BungeePlatformTask { })
-                }
-            }
-        }
+        fun attachScheduled(task: ScheduledTask) = attach(task)
 
         fun execute() {
             executor.execute(this, runnable)
         }
 
-        fun cancelTask() {
-            val toCancel: ScheduledTask?
-            synchronized(taskLock) {
-                cancelled.set(true)
-                toCancel = scheduledTask
-                scheduledTask = null
-            }
-            executor.activeTasks.remove(this)
-            toCancel?.let { runCatching { it.cancel() } }
+        fun cancelTask() = cancel()
+
+        override fun platformTask(): PlatformExecutor.PlatformTask = handle
+
+        override fun cancelNative(handle: ScheduledTask) {
+            handle.cancel()
         }
 
-        fun platformTask(): PlatformExecutor.PlatformTask {
-            return BungeePlatformTask {
-                cancelTask()
-            }
-        }
-    }
-
-    override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
-        val ctx = context
-        val task = BungeeRunningTask(this, runnable, ctx)
-        val runImmediately: Boolean
-        synchronized(stateLock) {
-            if (closed || ctx.isClosed) {
-                return BungeePlatformTask { }
-            }
-            runImmediately = started
-            if (!runImmediately) {
-                pendingTasks += task
-            }
-        }
-        return if (runImmediately) {
-            if (runnable.now) {
-                task.executeNow()
-                BungeePlatformTask { }
-            } else {
-                task.execute()
-                task.platformTask()
-            }
-        } else {
-            BungeePlatformTask {
-                synchronized(stateLock) {
-                    pendingTasks -= task
-                }
-                if (!runnable.now) {
-                    task.cancelTask()
-                }
-            }
-        }
-    }
-
-    override fun close() {
-        synchronized(stateLock) {
-            if (closed) {
-                return
-            }
-            closed = true
-            pendingTasks.clear()
-        }
-        val snapshot = ArrayList(activeTasks)
-        activeTasks.clear()
-        for (task in snapshot) {
-            runCatching { task.cancelTask() }
-        }
+        override fun release() = executor.queue.complete(this)
     }
 
     class BungeePlatformTask(val runnable: Closeable) : PlatformExecutor.PlatformTask {

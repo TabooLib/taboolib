@@ -109,6 +109,10 @@ class BukkitRuntime : PlatformProvider {
         }
     }) {
 
+        init {
+            RuntimeDiagnostics.bind(ctx, { executor.taskCount }, { listener.listenerCount })
+        }
+
         fun bindTabooPlugin(plugin: taboolib.common.platform.Plugin) {
             taboolib.common.platform.Plugin.setInstance(plugin, ctx)
         }

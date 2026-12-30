@@ -1,10 +1,13 @@
 package taboolib.common.dev
 
+import taboolib.common.TabooLib
 import taboolib.common.light.LightPluginContainer
 import taboolib.common.light.LightPluginResult
 import taboolib.common.platform.ProxyCommandSender
 import taboolib.common.platform.command.component.CommandBase
 import taboolib.common.platform.command.suggestUncheck
+import taboolib.common.runtime.CloseReport
+import taboolib.common.runtime.RuntimeDiagnostics
 import taboolib.common.runtime.kernel.KernelHooks
 import java.io.File
 
@@ -91,6 +94,43 @@ object DevCommandDispatcher {
                     exec { withContainers(sender) { unloadLightPlugin(it, ctx[id], ctx[container], sender) } }
                 }
             }
+            literal("runtime") {
+                exec { runtime(sender, "status") }
+                for (view in listOf("status", "contexts", "resources", "tasks", "listeners", "leaks", "unload-report")) {
+                    literal(view) { exec { runtime(sender, view) } }
+                }
+            }
+        }
+    }
+
+    private fun runtime(sender: ProxyCommandSender, view: String) {
+        if (view == "unload-report" || view == "leaks") {
+            val reports = CloseReport.recent()
+            if (view == "leaks") {
+                val reachable = reports.filter { it.isLoaderReachable }
+                sender.sendMessage("${PREFIX}Reachable loaders: ${reachable.size}/${reports.size} (weak references, GC pending is possible)")
+                reachable.forEach { sender.sendMessage(it.toString()) }
+            } else {
+                sender.sendMessage("${PREFIX}Recent unloads: ${reports.size}")
+                reports.forEach { sender.sendMessage(it.toString()) }
+            }
+            return
+        }
+        val contexts = TabooLib.activeContexts().sortedBy { it.pluginId }
+        sender.sendMessage("${PREFIX}Active contexts: ${contexts.size}")
+        for (context in contexts) {
+            val metrics = RuntimeDiagnostics.of(context)
+            val row = buildString {
+                append(context.pluginId)
+                if (view == "contexts") append(" v${context.pluginVersion} ${context.currentLifeCycle} parent=${context.parent?.pluginId ?: "-"}")
+                if (view == "status" || view == "resources") append(" resources=${metrics.resourceCount}")
+                if (view == "status" || view == "tasks") append(" tasks=${metrics.taskCount ?: "n/a"}")
+                if (view == "status" || view == "listeners") {
+                    append(" platformListeners=${metrics.listenerCount ?: "n/a"}")
+                    append(" internalListeners=${metrics.internalListenerCount ?: "n/a"}")
+                }
+            }
+            sender.sendMessage(row)
         }
     }
 
@@ -267,6 +307,7 @@ object DevCommandDispatcher {
 
     private fun sendUsage(sender: ProxyCommandSender, hasPluginReloader: Boolean) {
         sender.sendMessage("§b${PREFIX}Usage:")
+        sender.sendMessage("§7  /taboo runtime [status|contexts|resources|tasks|listeners|leaks|unload-report]")
         sender.sendMessage("§7  /taboo dev list - List active TabooLib plugins")
         if (hasPluginReloader) {
             sender.sendMessage("§7  /taboo dev reload <plugin> [--force] - Hot-reload a platform plugin")

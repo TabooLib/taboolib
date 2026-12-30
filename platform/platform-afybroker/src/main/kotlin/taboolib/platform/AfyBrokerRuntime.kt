@@ -10,6 +10,7 @@ import taboolib.common.platform.BasicPlatformSession
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.PlatformServices
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.RuntimeDiagnostics
 import taboolib.common.runtime.platform.PlatformPluginDescriptor
 import taboolib.common.runtime.platform.PlatformProvider
 import taboolib.common.runtime.platform.PlatformSession
@@ -57,12 +58,15 @@ class AfyBrokerRuntime : PlatformProvider {
             ?: throw IllegalArgumentException("Expected net.afyer.afybroker.server.plugin.Plugin, got ${nativePlugin?.javaClass?.name}")
         val ctx = context
         ctx.putIfAbsent(PlatformProvider.CONTEXT_KEY, this)
+        val executor = AfyBrokerExecutor(ctx)
+        val listener = AfyBrokerListener(ctx)
+        RuntimeDiagnostics.bind(ctx, { executor.taskCount }, { listener.listenerCount })
         PlatformFactory.bindPlatform(
             ctx,
             PlatformServices(
                 io = AfyBrokerIO(ctx),
-                executor = AfyBrokerExecutor(ctx),
-                listener = AfyBrokerListener(ctx),
+                executor = executor,
+                listener = listener,
                 command = AfyBrokerCommand(ctx),
                 adapter = AfyBrokerAdapter.INSTANCE,
             ),

@@ -11,10 +11,10 @@ import taboolib.common.light.LightPluginClassLoader
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.ProxyListener
 import taboolib.common.platform.service.PlatformListener
+import taboolib.common.platform.service.PlatformListenerRegistry
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import java.net.URLClassLoader
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
@@ -33,10 +33,10 @@ class BukkitListener(private val context: PluginContext) : PlatformListener, Aut
 
     constructor() : this(TabooLib.activeContext())
 
-    private val stateLock = Any()
-    private val registeredListeners = ConcurrentHashMap.newKeySet<ProxyListener>()
-    @Volatile
-    private var closed = false
+    private val registry = PlatformListenerRegistry<BukkitListener>(context, { HandlerList.unregisterAll(it) })
+
+    internal val listenerCount: Int
+        get() = registry.size
 
     init {
         context.registerCloseableOnce(BukkitListener::class.java, this)
@@ -54,31 +54,18 @@ class BukkitListener(private val context: PluginContext) : PlatformListener, Aut
         // 类型检查
         if (Event::class.java.isAssignableFrom(event)) {
             val listener = BukkitListener(event, ctx) { func(it as T) }
-            synchronized(stateLock) {
-                if (closed || ctx.isClosed) {
-                    return listener
-                }
-            }
+            if (registry.isClosed) return listener
             val ownerPlugin = try {
                 BukkitPlatform.getNativePlugin(ctx)
             } catch (ex: IllegalStateException) {
-                if (closed || ctx.isClosed) {
+                if (registry.isClosed) {
                     return listener
                 }
                 throw ex
             }
             val bukkitPriority = org.bukkit.event.EventPriority.values()[priority.ordinal]
-            Bukkit.getPluginManager().registerEvent(event as Class<Event>, listener, bukkitPriority, listener, ownerPlugin, ignoreCancelled)
-            var rollback = false
-            synchronized(stateLock) {
-                if (closed || ctx.isClosed) {
-                    rollback = true
-                } else {
-                    registeredListeners.add(listener)
-                }
-            }
-            if (rollback) {
-                runCatching { HandlerList.unregisterAll(listener) }
+            registry.register(listener) {
+                Bukkit.getPluginManager().registerEvent(event as Class<Event>, listener, bukkitPriority, listener, ownerPlugin, ignoreCancelled)
             }
             return listener
         }
@@ -86,10 +73,7 @@ class BukkitListener(private val context: PluginContext) : PlatformListener, Aut
     }
 
     override fun unregisterListener(proxyListener: ProxyListener) {
-        synchronized(stateLock) {
-            registeredListeners.remove(proxyListener)
-        }
-        HandlerList.unregisterAll(proxyListener as Listener)
+        if (proxyListener is BukkitListener) registry.unregister(proxyListener)
     }
 
     override fun canResolveEventClass(className: String): Boolean {
@@ -113,20 +97,7 @@ class BukkitListener(private val context: PluginContext) : PlatformListener, Aut
         return false
     }
 
-    override fun close() {
-        val snapshot: List<ProxyListener>
-        synchronized(stateLock) {
-            if (closed) {
-                return
-            }
-            closed = true
-            snapshot = ArrayList(registeredListeners)
-            registeredListeners.clear()
-        }
-        snapshot.forEach { listener ->
-            runCatching { HandlerList.unregisterAll(listener as Listener) }
-        }
-    }
+    override fun close() = registry.close()
 
     class BukkitListener(
         private val clazz: Class<*>,

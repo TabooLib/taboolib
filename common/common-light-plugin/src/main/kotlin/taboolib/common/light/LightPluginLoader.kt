@@ -109,7 +109,11 @@ internal class LightPluginLoader(
         val closeError = runCatching { plugin.classLoader.close() }.exceptionOrNull()
         deleteQuietly(plugin.stagedJar)
 
-        val failure = disableError?.apply { closeError?.let(::addSuppressed) } ?: closeError
+        val report = plugin.context.closeReport
+        val cleanupError = if (report != null && report.failed > 0) IllegalStateException(report.toString()) else null
+        val errors = listOfNotNull(disableError, cleanupError, closeError)
+        val failure = errors.firstOrNull()
+        errors.drop(1).forEach { failure?.addSuppressed(it) }
         val elapsed = elapsedMs(startNanos)
         return if (failure == null) {
             LightPluginResult(true, plugin.id, "Unloaded light plugin '${plugin.id}' in ${elapsed}ms.", durationMs = elapsed)

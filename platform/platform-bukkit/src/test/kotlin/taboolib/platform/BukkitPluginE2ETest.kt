@@ -2401,6 +2401,7 @@ class BukkitPluginE2ETest {
         }
         putArtifact("org.jetbrains.kotlin", "kotlin-stdlib", "1.8.22", emptyJarBytes)
         putArtifact("org.jetbrains.kotlin", "kotlin-stdlib-jdk8", "1.8.22", emptyJarBytes)
+        putArtifact("org.jetbrains.kotlin", "kotlin-reflect", "1.8.22", emptyJarBytes)
 
         // 2. Core L2 modules: common-core carries real PlatformProvider/PlatformSession/PluginContext; platform-bukkit carries MockBukkitProvider SPI
         val commonCoreDir = File(repoRoot, "common/common-core/build/classes/java/main")

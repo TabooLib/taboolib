@@ -94,7 +94,7 @@ class DevCommandDispatcherTest {
         val sender = recordingSender(out)
 
         // 根补全包含 dev 与 light
-        assertEquals(listOf("dev", "light"), DevCommandDispatcher.complete(emptyList()))
+        assertEquals(listOf("dev", "light", "runtime"), DevCommandDispatcher.complete(emptyList()))
         assertEquals(listOf("list", "load", "reload", "unload"), DevCommandDispatcher.complete(listOf("light", "")))
 
         // 无活跃容器时提示警告
@@ -162,7 +162,27 @@ class DevCommandDispatcherTest {
     fun `commandBuilder constructs real CommandBase tree with dev and light literals`() {
         val base = CommandBase().also(DevCommandDispatcher.commandBuilder(reloader = fakeReloader()))
         val rootLiterals = base.children.filterIsInstance<CommandComponentLiteral>().flatMap { it.aliases.toList() }
-        assertEquals(listOf("dev", "light"), rootLiterals)
+        assertEquals(listOf("dev", "light", "runtime"), rootLiterals)
+    }
+
+    @Test
+    fun `runtime reports live values and unload history`() {
+        val out = ArrayList<String>()
+        val sender = recordingSender(out)
+        val owner = PluginContext(Any(), "diagnostics-test", object : ClassLoader() {})
+        var tasks = 7
+        taboolib.common.runtime.RuntimeDiagnostics.bind(owner, { tasks }, { 4 })
+        try {
+            DevCommandDispatcher.execute(listOf("runtime", "status"), sender)
+            assertTrue(out.any { it.startsWith("diagnostics-test ") && "tasks=7 platformListeners=4 internalListeners=0" in it }, out.toString())
+            tasks = 0
+            DevCommandDispatcher.execute(listOf("runtime", "tasks"), sender)
+            assertTrue("diagnostics-test tasks=0" in out)
+        } finally {
+            owner.close()
+        }
+        DevCommandDispatcher.execute(listOf("runtime", "unload-report"), sender)
+        assertTrue(out.any { it.startsWith("diagnostics-test CLOSED") })
     }
 
     private fun fakeReloader(

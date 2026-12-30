@@ -4,6 +4,7 @@ import taboolib.common.platform.BasicPlatformSession
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.PlatformServices
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.RuntimeDiagnostics
 import taboolib.common.runtime.platform.PlatformProvider
 import taboolib.common.runtime.platform.PlatformSession
 
@@ -18,11 +19,13 @@ class AppRuntime : PlatformProvider {
 
     override fun open(context: PluginContext): PlatformSession {
         context.putIfAbsent(PlatformProvider.CONTEXT_KEY, this)
+        val executor = AppExecutor(context)
+        RuntimeDiagnostics.bind(context, { executor.taskCount }, null)
         PlatformFactory.bindPlatform(
             context,
             PlatformServices(
                 io = AppIO(context),
-                executor = AppExecutor(context),
+                executor = executor,
                 command = AppCommand(context),
             ),
         )

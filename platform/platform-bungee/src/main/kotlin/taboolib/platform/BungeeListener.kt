@@ -9,10 +9,10 @@ import taboolib.common.TabooLib
 import taboolib.common.platform.event.EventPriority
 import taboolib.common.platform.event.ProxyListener
 import taboolib.common.platform.service.PlatformListener
+import taboolib.common.platform.service.PlatformListenerRegistry
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import java.lang.reflect.Method
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * TabooLib
@@ -22,11 +22,10 @@ class BungeeListener(private val context: PluginContext) : PlatformListener, Aut
 
     constructor() : this(TabooLib.activeContext())
 
-    private val stateLock = Any()
-    private val registeredListeners = CopyOnWriteArrayList<BungeeListener>()
+    private val registry = PlatformListenerRegistry<BungeeListener>(context, ::unregisterInternal)
 
-    @Volatile
-    private var closed = false
+    internal val listenerCount: Int
+        get() = registry.size
 
     init {
         context.registerCloseableOnce(BungeeListener::class.java, this)
@@ -52,16 +51,16 @@ class BungeeListener(private val context: PluginContext) : PlatformListener, Aut
     override fun <T> registerListener(event: Class<T>, level: Int, ignoreCancelled: Boolean, func: (T) -> Unit): ProxyListener {
         val ctx = context
         val listener = BungeeListener(event, level, ctx) { ev ->
-            if (!closed && !ctx.isClosed) {
-                ScopedContext.runWith(ctx) {
+            if (!registry.isClosed) {
+                val previous = ScopedContext.push(ctx)
+                try {
                     func(ev as T)
+                } finally {
+                    ScopedContext.pop(previous)
                 }
             }
         }
-        synchronized(stateLock) {
-            if (closed || ctx.isClosed) {
-                return listener
-            }
+        registry.register(listener) {
             val bus = resolveEventBus(ctx)
             synchronized(bus) {
                 val map = resolveByListenerAndPriority(bus)
@@ -70,33 +69,15 @@ class BungeeListener(private val context: PluginContext) : PlatformListener, Aut
                 listenerMap[listener] = arrayOf(BungeeListener.handleMethod)
                 bus.invokeMethod<Void>("bakeHandlers", event)
             }
-            registeredListeners.add(listener)
         }
         return listener
     }
 
     override fun unregisterListener(proxyListener: ProxyListener) {
-        val listener = proxyListener as? BungeeListener ?: return
-        synchronized(stateLock) {
-            registeredListeners.remove(listener)
-            unregisterInternal(listener)
-        }
+        if (proxyListener is BungeeListener) registry.unregister(proxyListener)
     }
 
-    override fun close() {
-        val snapshot: List<BungeeListener>
-        synchronized(stateLock) {
-            if (closed) {
-                return
-            }
-            closed = true
-            snapshot = ArrayList(registeredListeners)
-            registeredListeners.clear()
-        }
-        for (listener in snapshot) {
-            runCatching { unregisterInternal(listener) }
-        }
-    }
+    override fun close() = registry.close()
 
     private fun unregisterInternal(listener: BungeeListener) {
         val bus = resolveEventBus(listener.ctx)
@@ -105,6 +86,8 @@ class BungeeListener(private val context: PluginContext) : PlatformListener, Aut
             val priority = map[listener.cls] ?: return
             val listenerMap = priority[listener.level.toByte()] ?: return
             if (listenerMap.remove(listener) != null) {
+                if (listenerMap.isEmpty()) priority.remove(listener.level.toByte())
+                if (priority.isEmpty()) map.remove(listener.cls)
                 bus.invokeMethod<Void>("bakeHandlers", listener.cls)
             }
         }

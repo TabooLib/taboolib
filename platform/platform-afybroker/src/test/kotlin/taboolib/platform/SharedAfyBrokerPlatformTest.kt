@@ -162,6 +162,8 @@ class SharedAfyBrokerPlatformTest {
             assertEquals("from-beta", releasedB.readText())
 
             // 2. 事件监听上下文传播与隔离
+            val metrics = taboolib.common.runtime.RuntimeDiagnostics.of(ctxA)
+            val beforeListeners = metrics.listenerCount!!
             val seenEvents = CopyOnWriteArrayList<String>()
             registerAfyBrokerListener(SampleBrokerEvent::class.java, 0, false, { ev ->
                 seenEvents += "A:${TabooLib.activeContext().pluginId}:${ev.tag}"
@@ -206,6 +208,8 @@ class SharedAfyBrokerPlatformTest {
             }
             val periodicA = scheduler.scheduledTasks.last { it.owner === pluginA }
             assertFalse(periodicA.cancelled)
+            periodicA.runNow()
+            assertEquals(listOf("BrokerAlpha"), taskSeen)
 
             // 5. /taboo 命令存在且初始宿主为 BrokerAlpha
             @Suppress("UNCHECKED_CAST")
@@ -215,7 +219,11 @@ class SharedAfyBrokerPlatformTest {
             assertTrue(pm.dispatchCommand("taboo dev list"))
 
             // 6. 卸载插件 A：取消其任务、注销监听和命令，宿主平滑交接至 BrokerBeta
+            assertEquals(1, metrics.taskCount)
+            assertEquals(beforeListeners + 1, metrics.listenerCount)
             sessionA.lifeCycle(LifeCycle.DISABLE)
+            assertEquals(0, metrics.taskCount)
+            assertEquals(0, metrics.listenerCount)
             assertTrue(periodicA.cancelled, "Plugin A scheduled task must be cancelled on disable")
             assertNull(commandMap["balpha"], "Plugin A command must be unregistered on disable")
             assertNotNull(commandMap["bbeta"], "Plugin B command must remain registered")

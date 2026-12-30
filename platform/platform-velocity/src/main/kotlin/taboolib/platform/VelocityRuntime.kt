@@ -10,6 +10,7 @@ import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.PlatformServices
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.RuntimeDiagnostics
 import taboolib.common.runtime.platform.PlatformPluginDescriptor
 import taboolib.common.runtime.platform.PlatformProvider
 import taboolib.common.runtime.platform.PlatformSession
@@ -89,12 +90,15 @@ class VelocityRuntime : PlatformProvider {
         ctx.putIfAbsent(PlatformProvider.CONTEXT_KEY, this)
         ctx.put(HOST_KEY, host)
 
+        val executor = VelocityExecutor(ctx)
+        val listener = VelocityListener(ctx)
+        RuntimeDiagnostics.bind(ctx, { executor.taskCount }, { listener.listenerCount })
         PlatformFactory.bindPlatform(
             ctx,
             PlatformServices(
                 io = VelocityIO(ctx),
-                executor = VelocityExecutor(ctx),
-                listener = VelocityListener(ctx),
+                executor = executor,
+                listener = listener,
                 command = VelocityCommand(ctx),
                 adapter = VelocityAdapter.INSTANCE,
             ),

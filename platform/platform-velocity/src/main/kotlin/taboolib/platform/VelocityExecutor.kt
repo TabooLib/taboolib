@@ -3,12 +3,11 @@ package taboolib.platform
 import com.velocitypowered.api.scheduler.ScheduledTask
 import taboolib.common.TabooLib
 import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.platform.service.PlatformScheduledTask
+import taboolib.common.platform.service.PlatformTaskQueue
 import taboolib.common.runtime.PluginContext
-import taboolib.common.runtime.ScopedContext
 import java.io.Closeable
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * TabooLib
@@ -18,189 +17,79 @@ class VelocityExecutor(private val context: PluginContext) : PlatformExecutor, A
 
     constructor() : this(TabooLib.activeContext())
 
-    private val stateLock = Any()
-    private val pendingTasks = ArrayList<VelocityRunningTask>()
-    private val activeTasks = ConcurrentHashMap.newKeySet<VelocityRunningTask>()
+    private val queue = PlatformTaskQueue<VelocityRunningTask>(context, ::launch, VelocityRunningTask::cancel)
 
-    @Volatile
-    private var started = false
-
-    @Volatile
-    private var closed = false
+    internal val taskCount: Int
+        get() = queue.size
 
     init {
         context.registerCloseableOnce(VelocityExecutor::class.java, this)
     }
 
     override fun start() {
-        val toRun: List<VelocityRunningTask>
-        synchronized(stateLock) {
-            if (closed || started) {
-                return
-            }
-            started = true
-            toRun = ArrayList(pendingTasks)
-            pendingTasks.clear()
-        }
-        for (task in toRun) {
-            if (closed) break
-            if (task.runnable.now) {
-                task.executeNow()
-            } else {
-                task.execute()
-            }
-        }
+        queue.start()
+    }
+
+    override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
+        val task = VelocityRunningTask(this, runnable, context)
+        queue.submit(task)
+        return task.platformTask()
+    }
+
+    private fun launch(task: VelocityRunningTask) {
+        if (task.runnable.now) task.executeNow() else schedule(task, task.runnable)
     }
 
     fun execute(velocityRunningTask: VelocityRunningTask, runnable: PlatformExecutor.PlatformRunnable): ScheduledTask? {
-        val ctx = velocityRunningTask.ctx
-        val owner = VelocityRuntime.nativePlugin(ctx)
-        val scheduler = VelocityRuntime.host(ctx).server.scheduler
-        val repeating = runnable.period > 0
-        if (!trackTask(velocityRunningTask)) {
+        return queue.schedule(velocityRunningTask) { schedule(velocityRunningTask, runnable) }
+    }
+
+    private fun schedule(task: VelocityRunningTask, runnable: PlatformExecutor.PlatformRunnable): ScheduledTask? {
+        if (task.isCancelled() || queue.isClosed) {
+            task.cancel()
+            queue.complete(task)
             return null
         }
-        val builder = scheduler.buildTask(owner, Runnable {
-            try {
-                if (!closed && !ctx.isClosed && !velocityRunningTask.isCancelled()) {
-                    ScopedContext.runWith(ctx) {
-                        runnable.executor(velocityRunningTask.platformTask())
-                    }
-                }
-            } finally {
-                if (!repeating || velocityRunningTask.isCancelled()) {
-                    activeTasks.remove(velocityRunningTask)
-                }
-            }
-        })
-        if (runnable.delay > 0) {
-            builder.delay(runnable.delay * 50, TimeUnit.MILLISECONDS)
-        }
-        if (runnable.period > 0) {
-            builder.repeat(runnable.period * 50, TimeUnit.MILLISECONDS)
-        }
+        val ctx = task.ctx
+        val owner = VelocityRuntime.nativePlugin(ctx)
+        val scheduler = VelocityRuntime.host(ctx).server.scheduler
+        val builder = scheduler.buildTask(owner, task)
+        if (runnable.delay > 0) builder.delay(runnable.delay * 50L, TimeUnit.MILLISECONDS)
+        if (runnable.period > 0) builder.repeat(runnable.period * 50L, TimeUnit.MILLISECONDS)
         val scheduled = builder.schedule()
-        velocityRunningTask.attachScheduled(scheduled)
+        task.attachScheduled(scheduled)
         return scheduled
     }
 
-    private fun trackTask(task: VelocityRunningTask): Boolean {
-        if (closed || task.isCancelled()) {
-            return false
-        }
-        activeTasks.add(task)
-        if (closed || task.isCancelled()) {
-            activeTasks.remove(task)
-            return false
-        }
-        return true
-    }
+    override fun close() = queue.close()
 
     class VelocityRunningTask(
         val executor: VelocityExecutor,
         val runnable: PlatformExecutor.PlatformRunnable,
         val ctx: PluginContext,
-    ) {
-        private val taskLock = Any()
-        private val cancelled = AtomicBoolean(false)
+    ) : PlatformScheduledTask<ScheduledTask>(ctx, runnable) {
 
-        @Volatile
-        var scheduledTask: ScheduledTask? = null
+        private val handle = VelocityPlatformTask { cancel() }
 
-        fun isCancelled(): Boolean {
-            return cancelled.get()
-        }
+        var scheduledTask: ScheduledTask?
+            get() = nativeHandle
+            set(value) { nativeHandle = value }
 
-        fun attachScheduled(task: ScheduledTask) {
-            var cancelNow = false
-            synchronized(taskLock) {
-                scheduledTask = task
-                if (cancelled.get() || executor.closed) {
-                    cancelNow = true
-                }
-            }
-            if (cancelNow) {
-                executor.activeTasks.remove(this)
-                runCatching { task.cancel() }
-            }
-        }
-
-        fun executeNow() {
-            if (!executor.closed && !ctx.isClosed && !cancelled.get()) {
-                ScopedContext.runWith(ctx) {
-                    runnable.executor(VelocityPlatformTask { })
-                }
-            }
-        }
+        fun attachScheduled(task: ScheduledTask) = attach(task)
 
         fun execute() {
             executor.execute(this, runnable)
         }
 
-        fun cancelTask() {
-            val toCancel: ScheduledTask?
-            synchronized(taskLock) {
-                cancelled.set(true)
-                toCancel = scheduledTask
-                scheduledTask = null
-            }
-            executor.activeTasks.remove(this)
-            toCancel?.let { runCatching { it.cancel() } }
+        fun cancelTask() = cancel()
+
+        override fun platformTask(): PlatformExecutor.PlatformTask = handle
+
+        override fun cancelNative(handle: ScheduledTask) {
+            handle.cancel()
         }
 
-        fun platformTask(): PlatformExecutor.PlatformTask {
-            return VelocityPlatformTask {
-                cancelTask()
-            }
-        }
-    }
-
-    override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
-        val ctx = context
-        val task = VelocityRunningTask(this, runnable, ctx)
-        val runImmediately: Boolean
-        synchronized(stateLock) {
-            if (closed || ctx.isClosed) {
-                return VelocityPlatformTask { }
-            }
-            runImmediately = started
-            if (!runImmediately) {
-                pendingTasks += task
-            }
-        }
-        return if (runImmediately) {
-            if (runnable.now) {
-                task.executeNow()
-                VelocityPlatformTask { }
-            } else {
-                task.execute()
-                task.platformTask()
-            }
-        } else {
-            VelocityPlatformTask {
-                synchronized(stateLock) {
-                    pendingTasks -= task
-                }
-                if (!runnable.now) {
-                    task.cancelTask()
-                }
-            }
-        }
-    }
-
-    override fun close() {
-        synchronized(stateLock) {
-            if (closed) {
-                return
-            }
-            closed = true
-            pendingTasks.clear()
-        }
-        val snapshot = ArrayList(activeTasks)
-        activeTasks.clear()
-        for (task in snapshot) {
-            runCatching { task.cancelTask() }
-        }
+        override fun release() = executor.queue.complete(this)
     }
 
     class VelocityPlatformTask(val runnable: Closeable) : PlatformExecutor.PlatformTask {

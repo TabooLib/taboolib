@@ -216,7 +216,7 @@ fun getRunningResourcesInJar(ctx: PluginContext): Map<String, ByteArray> {
     check(jarFile != null && jarFile.exists()) {
         "PluginContext '${ctx.pluginId}' is missing a valid jarFile; refusing to fall back to global TabooLib runningResourcesInJar."
     }
-    return ctx.getOrPut(RUNNING_RESOURCES_IN_JAR_KEY) {
+    return ctx.getOrCreateOnce(RUNNING_RESOURCES_IN_JAR_KEY) {
         jarFile.toURI().toURL().getResourceView()
     }
 }

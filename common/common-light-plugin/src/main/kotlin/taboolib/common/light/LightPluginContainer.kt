@@ -70,6 +70,7 @@ class LightPluginContainer internal constructor(
 
     /** 已加载轻插件（键为归一化 ID），插入顺序即拓扑加载顺序。 */
     private val loaded = LinkedHashMap<String, LightPlugin>()
+    private val failedUnloads = HashSet<String>()
     private val closed = AtomicBoolean(false)
     private val loader = LightPluginLoader(dataRoot, stagingDir)
 
@@ -204,7 +205,10 @@ class LightPluginContainer internal constructor(
 
             // 受影响链按原加载顺序排列：先逆序全部卸载，再正序重新挂载
             val affected = LightPluginGraph.dependentChain(key, loaded)
-            PlatformFactory.batchCacheEvictions { affected.asReversed().forEach(::unloadLocked) }
+            val failuresOnClose = unloadChain(affected)
+            if (failuresOnClose.isNotEmpty()) {
+                return LightPluginResult(false, id, failuresOnClose.joinToString("; ") { it.message })
+            }
             val provider = PlatformProvider.resolveFor(hostContext)
             val mounted = affected.map { remountLocked(it.sourceJar, provider) }
             val results = affected.zip(finishReload(mounted)).toMap()
@@ -229,7 +233,8 @@ class LightPluginContainer internal constructor(
         return lock.withLock {
             if (isInactive()) return emptyList()
             val previous = loaded.keys.toSet()
-            unloadAllLocked()
+            val failures = unloadAllLocked()
+            if (failures.isNotEmpty()) return failures
             finishReload(loadAll(), previous)
         }
     }
@@ -243,8 +248,9 @@ class LightPluginContainer internal constructor(
         return lock.withLock {
             if (closed.get() || hostContext === newHost) return emptyList()
             val previousJars = loaded.values.map { it.sourceJar }
-            unloadAllLocked()
+            val failures = unloadAllLocked()
             hostContext = newHost
+            if (failures.isNotEmpty()) return failures
             val provider = PlatformProvider.resolveFor(newHost)
             // 交接期间源 JAR 已被删除的轻插件直接放弃，不计入失败
             previousJars.filter { it.isFile }.map { remountLocked(it, provider) }
@@ -297,6 +303,9 @@ class LightPluginContainer internal constructor(
 
     /** 校验硬依赖均已就绪后挂载，硬依赖与软依赖中已加载的轻插件及原生插件类加载器均对其可见。 */
     private fun mountLocked(jar: File, descriptor: LightPluginDescriptor, provider: PlatformProvider?): LightPluginResult {
+        if (normalizeKey(descriptor.id) in failedUnloads) {
+            return LightPluginResult(false, descriptor.id, "Previous unload failed for '${descriptor.id}'. Restart required.")
+        }
         val missing = descriptor.depends.filter { normalizeKey(it) !in loaded && !isNativePresent(it, provider) }
         if (missing.isNotEmpty()) {
             return LightPluginResult(false, descriptor.id, "LightPlugin '${descriptor.id}' is missing required plugin(s): ${missing.joinToString(", ")}")
@@ -370,12 +379,23 @@ class LightPluginContainer internal constructor(
 
     private fun unloadLocked(plugin: LightPlugin): LightPluginResult {
         loaded.remove(normalizeKey(plugin.id))
-        return loader.unload(plugin)
+        val result = loader.unload(plugin)
+        if (!result.success) failedUnloads.add(normalizeKey(plugin.id))
+        return result
     }
 
     /** 按加载顺序的逆序卸载，保证下游先于上游卸载。 */
-    private fun unloadAllLocked() {
-        PlatformFactory.batchCacheEvictions { loaded.values.reversed().forEach(::unloadLocked) }
+    private fun unloadAllLocked() = unloadChain(loaded.values.toList())
+
+    private fun unloadChain(plugins: List<LightPlugin>): List<LightPluginResult> {
+        val failures = ArrayList<LightPluginResult>()
+        PlatformFactory.batchCacheEvictions {
+            for (plugin in plugins.asReversed()) {
+                val result = unloadLocked(plugin)
+                if (!result.success) failures.add(result)
+            }
+        }
+        return failures
     }
 
     /** 依赖也可以由平台原生插件满足（例如 Bukkit 上已加载的 Vault）。 */

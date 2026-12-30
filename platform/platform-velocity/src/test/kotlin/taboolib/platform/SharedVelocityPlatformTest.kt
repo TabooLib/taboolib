@@ -393,7 +393,12 @@ class SharedVelocityPlatformTest {
             assertTrue(env.consoleMessages.any { it.contains("is not loaded") }, "Msgs: ${env.consoleMessages}")
 
             // 5. 卸载 vel-alpha：任务取消、监听注销、命令注销、/taboo 宿主平滑交接至 vel-beta
+            val metrics = taboolib.common.runtime.RuntimeDiagnostics.of(sessionA.context)
+            assertEquals(1, metrics.taskCount)
+            assertEquals(1, metrics.listenerCount)
             sessionA.lifeCycle(LifeCycle.DISABLE)
+            assertEquals(0, metrics.taskCount)
+            assertEquals(0, metrics.listenerCount)
             assertTrue(taskA.cancelled.get())
             events.clear()
             env.fireEvent(DemoVelocityEvent("after"))

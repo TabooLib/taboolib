@@ -9,6 +9,7 @@ import taboolib.common.platform.BasicPlatformSession
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.platform.PlatformServices
 import taboolib.common.runtime.PluginContext
+import taboolib.common.runtime.RuntimeDiagnostics
 import taboolib.common.runtime.platform.PlatformPluginDescriptor
 import taboolib.common.runtime.platform.PlatformProvider
 import taboolib.common.runtime.platform.PlatformSession
@@ -56,12 +57,15 @@ class BungeeRuntime : PlatformProvider {
             ?: throw IllegalArgumentException("Expected net.md_5.bungee.api.plugin.Plugin, got ${nativePlugin?.javaClass?.name}")
         val ctx = context
         ctx.putIfAbsent(PlatformProvider.CONTEXT_KEY, this)
+        val executor = BungeeExecutor(ctx)
+        val listener = BungeeListener(ctx)
+        RuntimeDiagnostics.bind(ctx, { executor.taskCount }, { listener.listenerCount })
         PlatformFactory.bindPlatform(
             ctx,
             PlatformServices(
                 io = BungeeIO(ctx),
-                executor = BungeeExecutor(ctx),
-                listener = BungeeListener(ctx),
+                executor = executor,
+                listener = listener,
                 command = BungeeCommand(ctx),
                 adapter = BungeeAdapter.INSTANCE,
             ),

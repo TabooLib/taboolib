@@ -1,16 +1,18 @@
 package taboolib.platform
 
 import taboolib.common.TabooLib
+import taboolib.common.platform.service.CleanupFailures
 import taboolib.common.platform.service.PlatformExecutor
+import taboolib.common.platform.service.PlatformScheduledTask
+import taboolib.common.platform.service.PlatformTaskQueue
 import taboolib.common.runtime.PluginContext
-import taboolib.common.runtime.ScopedContext
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /**
  * TabooLib
@@ -23,14 +25,15 @@ class AppExecutor(private val context: PluginContext) : PlatformExecutor, AutoCl
 
     constructor() : this(TabooLib.activeContext())
 
-    private val tasks = ConcurrentHashMap.newKeySet<AppPlatformTask>()
     private val threadId = AtomicInteger(0)
-    private val executor = Executors.newScheduledThreadPool(16, ThreadFactory { r ->
+    private val executor = ScheduledThreadPoolExecutor(16, ThreadFactory { r ->
         Thread(r, "taboolib-app-exec-${threadId.incrementAndGet()}").apply { isDaemon = true }
-    })
+    }).apply { removeOnCancelPolicy = true }
 
-    @Volatile
-    private var closed = false
+    private val queue = PlatformTaskQueue<AppPlatformTask>(context, ::launch, AppPlatformTask::cancel, started = true)
+
+    internal val taskCount: Int
+        get() = queue.size
 
     init {
         context.registerCloseableOnce(AppExecutor::class.java, this)
@@ -41,106 +44,51 @@ class AppExecutor(private val context: PluginContext) : PlatformExecutor, AutoCl
 
     override fun submit(runnable: PlatformExecutor.PlatformRunnable): PlatformExecutor.PlatformTask {
         val task = AppPlatformTask(this, runnable)
-        if (closed || context.isClosed) {
-            task.cancel()
-            return task
-        }
-        tasks.add(task)
-        if (closed || context.isClosed) {
-            tasks.remove(task)
-            task.cancel()
-            return task
-        }
-        if (runnable.now) {
-            task.executeNow()
-        } else {
-            task.startScheduled()
-        }
+        queue.submit(task)
         return task
     }
 
+    private fun launch(task: AppPlatformTask) {
+        if (task.runnable.now) task.executeNow() else task.startScheduled()
+    }
+
     override fun close() {
-        if (closed) {
-            return
-        }
-        closed = true
-        val snapshot = ArrayList(tasks)
-        tasks.clear()
-        snapshot.forEach { it.cancel() }
-        executor.shutdownNow()
+        val failures = CleanupFailures()
+        failures.attempt { queue.close() }
+        failures.attempt { executor.shutdownNow() }
+        failures.throwIfFailed()
     }
 
     class AppPlatformTask(
         private val owner: AppExecutor,
-        private val runnable: PlatformExecutor.PlatformRunnable,
-    ) : PlatformExecutor.PlatformTask {
-
-        private val scheduleLock = Any()
-        private val cancelled = AtomicBoolean(false)
-        private var scheduledFuture: Future<*>? = null
-        private val repeating: Boolean
-            get() = runnable.period > 0
-
-        fun executeNow() {
-            try {
-                invokeInContext()
-            } finally {
-                owner.tasks.remove(this)
-            }
-        }
+        internal val runnable: PlatformExecutor.PlatformRunnable,
+    ) : PlatformScheduledTask<Future<*>>(owner.context, runnable) {
 
         fun startScheduled() {
-            synchronized(scheduleLock) {
-                if (cancelled.get() || owner.closed || owner.context.isClosed) {
-                    owner.tasks.remove(this)
-                    return
-                }
-                val future = when {
-                    runnable.period > 0 -> {
-                        owner.executor.scheduleAtFixedRate({ invokeInContext() }, runnable.delay * 50L, runnable.period * 50L, TimeUnit.MILLISECONDS)
-                    }
-                    runnable.delay > 0 -> {
-                        owner.executor.schedule({ invokeInContext() }, runnable.delay * 50L, TimeUnit.MILLISECONDS)
-                    }
-                    else -> {
-                        owner.executor.submit { invokeInContext() }
-                    }
-                }
-                scheduledFuture = future
-                if (cancelled.get()) {
-                    future.cancel(false)
-                    owner.tasks.remove(this)
+            if (isCancelled() || owner.queue.isClosed) return
+            val body = Runnable {
+                try {
+                    run()
+                } catch (failure: Throwable) {
+                    // ScheduledThreadPoolExecutor 在周期回调抛错后停止重调度，失败仅存入 Future。
+                    cancel()
+                    Logger.getLogger("TabooLib").log(Level.SEVERE, "Task failed: ${owner.context.pluginId}", failure)
+                    throw failure
                 }
             }
+            val delay = runnable.delay * 50L
+            val future = if (runnable.period > 0) {
+                owner.executor.scheduleAtFixedRate(body, delay, runnable.period * 50L, TimeUnit.MILLISECONDS)
+            } else {
+                owner.executor.schedule(body, delay, TimeUnit.MILLISECONDS)
+            }
+            attach(future)
         }
 
-        private fun invokeInContext() {
-            if (cancelled.get() || owner.closed || owner.context.isClosed) {
-                if (!repeating) {
-                    owner.tasks.remove(this)
-                }
-                return
-            }
-            try {
-                ScopedContext.runWith(owner.context) {
-                    runnable.executor(this)
-                }
-            } finally {
-                if (!repeating || cancelled.get()) {
-                    owner.tasks.remove(this)
-                }
-            }
+        override fun cancelNative(handle: Future<*>) {
+            handle.cancel(false)
         }
 
-        override fun cancel() {
-            val futureToCancel: Future<*>?
-            synchronized(scheduleLock) {
-                cancelled.set(true)
-                futureToCancel = scheduledFuture
-                scheduledFuture = null
-            }
-            owner.tasks.remove(this)
-            futureToCancel?.cancel(false)
-        }
+        override fun release() = owner.queue.complete(this)
     }
 }
