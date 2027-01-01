@@ -75,20 +75,23 @@ object BinaryCache {
     /** 按 PluginContext 生成隔离的缓存标识，避免多插件共享核共用同一注入缓存文件 */
     fun cacheIdFor(ctx: PluginContext): String {
         return ctx.getOrPut(CACHE_ID_KEY) {
-            val jar = ctx.jarFile
-            val safeId = ctx.pluginId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val identityPath = ctx.get(CACHE_SOURCE_PATH_KEY) ?: jar?.takeIf { it.exists() }?.absolutePath
-            if (identityPath != null) {
-                val pathHash = try {
-                    identityPath.digest().take(8)
-                } catch (_: Throwable) {
-                    "unknown"
-                }
-                "$safeId-$pathHash"
-            } else {
-                "$safeId-$primarySrcId"
-            }
+            val identityPath = ctx.get(CACHE_SOURCE_PATH_KEY) ?: ctx.jarFile?.takeIf { it.exists() }?.absolutePath
+            cacheIdFor(ctx.pluginId, identityPath)
         }
+    }
+
+    /** 按插件 ID 与稳定源路径生成隔离的缓存标识（无需构造 [PluginContext]） */
+    fun cacheIdFor(pluginId: String, identityPath: String?): String {
+        val safeId = pluginId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        if (identityPath != null) {
+            val pathHash = try {
+                identityPath.digest().take(8)
+            } catch (_: Throwable) {
+                "unknown"
+            }
+            return "$safeId-$pathHash"
+        }
+        return "$safeId-$primarySrcId"
     }
 
     private val fileDigestMemo = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -144,24 +147,27 @@ object BinaryCache {
     /** 按 PluginContext 生成隔离的缓存版本号（TabooLib 版本 + 插件 JAR 摘要 + 共享 CorePool 摘要 + 扫描格式与有效 MR 版本标识） */
     fun cacheVersionFor(ctx: PluginContext): String {
         return ctx.getOrPut(CACHE_VERSION_KEY) {
-            val jar = ctx.jarFile
-            if (jar != null && jar.isFile) {
-                val digest = try {
-                    cachedFileDigest(jar)
-                } catch (_: Throwable) {
-                    "unknown"
-                }
-                val scanTag = scanRuntimeTag()
-                val coreDigest = taboolib.common.io.sharedCoreJarsDigest()
-                if (coreDigest.isEmpty()) {
-                    "${Environment.version()}:$digest:$scanTag"
-                } else {
-                    "${Environment.version()}:$digest:$coreDigest:$scanTag"
-                }
+            cacheVersionFor(ctx.jarFile)
+        }
+    }
+
+    /** 按插件 JAR 文件计算隔离的缓存版本号（无需构造 [PluginContext]） */
+    fun cacheVersionFor(jar: File?): String {
+        if (jar != null && jar.isFile) {
+            val digest = try {
+                cachedFileDigest(jar)
+            } catch (_: Throwable) {
+                "unknown"
+            }
+            val scanTag = scanRuntimeTag()
+            val coreDigest = taboolib.common.io.sharedCoreJarsDigest()
+            return if (coreDigest.isEmpty()) {
+                "${Environment.version()}:$digest:$scanTag"
             } else {
-                primarySrcVersion
+                "${Environment.version()}:$digest:$coreDigest:$scanTag"
             }
         }
+        return primarySrcVersion
     }
 
     fun <T> read(name: String, version: String, block: (bytes: ByteArray) -> T): T? {

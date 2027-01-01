@@ -673,6 +673,89 @@ class LightPluginContainerTest {
         countingParent.close()
     }
 
+    @Test
+    fun `loadAll parallel preparation mounts DAG reuses ownClasses and index-reflex cache and leaks zero staged jars`() {
+        val countingParent = CountingPaperLikeParentClassLoader(emptyArray(), javaClass.classLoader, null)
+        val parallelDir = File(tempDir, "parallel-light")
+        val customHost = PluginContext("ParallelHost", "1.0.0", tempDir, null, countingParent, Any()).apply {
+            put(PlatformProvider.CONTEXT_KEY, platform)
+            currentLifeCycle = LifeCycle.ACTIVE
+        }.also { hosts += it }
+        val coreCp = listOf(File(PluginContext::class.java.protectionDomain.codeSource.location.toURI()))
+
+        fun buildJar(id: String, cls: String, code: String, depend: List<String> = emptyList(), cp: List<File> = emptyList()): File {
+            val pkg = cls.substringBeforeLast('.')
+            val holder = "$pkg.boot.PluginContextHolder" to
+                "package $pkg.boot; import taboolib.common.runtime.PluginContext; public final class PluginContextHolder { public static void bind(PluginContext c) {} public static void unbind(PluginContext c) {} }"
+            val desc = "name=$id\nversion=1.0.0\nmain=$cls\ndepend=${depend.joinToString(",")}"
+            return compileJarFile(
+                File(parallelDir, "$id.jar"),
+                mapOf(cls to code, holder),
+                classpath = coreCp + cp,
+                extraEntries = mapOf(FakePlatform.DESCRIPTOR_ENTRY to desc),
+            ).also { org.tabooproject.reflex.index.ClassIndexWriter.appendToJar(it, taboolib.common.io.TABOOLIB_INDEX_ENTRY) }
+        }
+
+        val p1Jar = buildJar("p1", "com.light.p1.P1Api", "package com.light.p1; @Deprecated public final class P1Api { public static String tag() { return \"p1\"; } }")
+        buildJar("p2", "com.light.p2.P2Service", "package com.light.p2; import com.light.p1.P1Api; @Deprecated public final class P2Service { public static String call() { return P1Api.tag() + \"->p2\"; } }", listOf("p1"), listOf(p1Jar))
+        val p3Jar = buildJar("p3-fail", "com.light.p3.P3Bad", "package com.light.p3; @Deprecated public final class P3Bad {}")
+        buildJar("p4-down", "com.light.p4.P4Skip", "package com.light.p4; import com.light.p3.P3Bad; public final class P4Skip { P3Bad r; }", listOf("p3-fail"), listOf(p3Jar))
+        buildJar("p5-miss", "com.light.p5.P5Miss", "package com.light.p5; public final class P5Miss {}", listOf("absent-dep"))
+        val p6Jar = buildJar("p6-ok", "com.light.p6.P6Ok", "package com.light.p6; @Deprecated public final class P6Ok { public static String ok() { return \"p6\"; } }")
+        File(parallelDir, "p7-corrupt.jar").apply { parentFile.mkdirs(); writeBytes(byteArrayOf(0x13, 0x37)) }
+
+        val seededCaches = listOf(Triple("p1", p1Jar, "com.light.p1.P1Api"), Triple("p6-ok", p6Jar, "com.light.p6.P6Ok")).map { (id, jar, cls) ->
+            URLClassLoader(arrayOf(jar.toURI().toURL()), countingParent).use { cl ->
+                PluginContext(id, "1.0.0", tempDir, jar, cl, Any()).use { ctx ->
+                    taboolib.common.BinaryCache.bindSourcePath(ctx, jar.canonicalPath)
+                    java.util.jar.JarFile(jar).use { jf -> assertNotEquals(null, taboolib.common.io.PluginClassIndex.resolve(cls, ctx) { jf }) }
+                    taboolib.common.io.PluginClassIndex.flushReflexCache(ctx)
+                    taboolib.common.io.PluginClassIndex.reflexCacheName(ctx)
+                }
+            }
+        }
+
+        platform.failOnEnable += "p3-fail"
+        try {
+            assertNotEquals(null, taboolib.common.io.PluginClassIndex.readReflexCacheBytes("p1", p1Jar.canonicalPath, p1Jar))
+            // 挂载前删除磁盘缓存，确保下面命中只能来自并行预备阶段预读注入的 reflexCacheBytes（绝非主线程回退读盘）
+            LightPluginContainer(customHost, parallelDir).use { c ->
+                val results = c.loadAll()
+                seededCaches.forEach(taboolib.common.BinaryCache::drop)
+                assertEquals(3, results.count { it.success })
+                assertEquals(listOf("p1", "p6-ok", "p2"), c.list().map { it.id })
+                val (p1, p2, p6) = Triple(c.get("p1")!!, c.get("p2")!!, c.get("p6-ok")!!)
+                assertEquals("p1->p2", p2.classLoader.loadClass("com.light.p2.P2Service").getMethod("call").invoke(null))
+                assertEquals(0, countingParent.cnfeThrown.get())
+                assertEquals("com.light.p1.P1Api", taboolib.common.io.PluginClassIndex.resolve("com.light.p1.P1Api", p1.context) { org.junit.jupiter.api.Assertions.fail("Must hit pre-seeded cache") }?.name)
+                assertEquals(setOf(p1.stagedJar, p2.stagedJar, p6.stagedJar), c.stagingDir.listFiles()?.toSet().orEmpty())
+            }
+            assertTrue(File(parallelDir, ".runtime").listFiles().isNullOrEmpty())
+        } finally {
+            platform.failOnEnable.remove("p3-fail")
+            seededCaches.forEach(taboolib.common.BinaryCache::drop)
+            countingParent.close()
+        }
+    }
+
+    @Test
+    fun `scanOwnClasses indexes multi-release entries and pre-supplied set skips JarFile reopen`() {
+        val mrJar = File(tempDir, "mr.jar")
+        val major = taboolib.common.BinaryCache.currentJvmMajorVersion()
+        JarOutputStream(mrJar.outputStream()).use { jos ->
+            listOf("com/mr/Base.class", "META-INF/versions/$major/com/mr/Active.class", "META-INF/versions/${major + 10}/com/mr/Future.class", "module-info.class").forEach {
+                jos.putNextEntry(JarEntry(it)); jos.write(0); jos.closeEntry()
+            }
+        }
+        assertEquals(setOf("com/mr/Base.class", "META-INF/versions/$major/com/mr/Active.class".substringAfter("$major/")), LightPluginClassLoader.scanOwnClasses(mrJar))
+        URLClassLoader(emptyArray(), javaClass.classLoader).use { parent ->
+            LightPluginClassLoader("pre", writeJar(File(tempDir, "empty.jar")), parent, ownClasses = setOf("com/pre/Only.class")).use { cl ->
+                assertTrue(cl.canResolveClassResource("com/pre/Only.class"))
+                assertFalse(cl.canResolveClassResource("com/pre/Other.class"))
+            }
+        }
+    }
+
     private fun loadHotVersionAndCaptureWeakLoader(targetContainer: LightPluginContainer, expected: String): WeakReference<LightPluginClassLoader> {
         val loader = targetContainer.get("hot-mod")!!.classLoader
         assertEquals(expected, loader.loadClass("com.light.hot.HotService").getMethod("version").invoke(null))

@@ -1,20 +1,19 @@
 package taboolib.common.inject
 
-import org.tabooproject.reflex.ClassField
-import org.tabooproject.reflex.ClassMethod
 import org.tabooproject.reflex.ReflexClass
 import org.tabooproject.reflex.index.ClassIndex
 import taboolib.boot.Environment
 import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
+import taboolib.common.io.PluginClassIndex
 import taboolib.common.io.TABOOLIB_INDEX_ENTRY
-import taboolib.common.io.getPluginClassIndex
 import taboolib.common.platform.DelayTo
 import taboolib.common.platform.Ghost
 import taboolib.common.platform.SkipTo
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
+import taboolib.common.util.t
 import java.util.Collections
 import java.util.NavigableMap
 import java.util.TreeMap
@@ -39,52 +38,17 @@ object ClassVisitorHandler {
     /** TabooLib 编译期类索引在 JAR 与类路径中的标准路径。 */
     const val INDEX_ENTRY: String = TABOOLIB_INDEX_ENTRY
 
-    private val STATE_KEY = ContextKey.of<VisitorState>("ClassVisitorHandler.state")
-    private val VISITOR_CAPS_CACHE = ConcurrentHashMap<Class<*>, VisitorCaps>()
+    val warnedUnfilteredVisitors = ConcurrentHashMap.newKeySet<String>()
+    val STATE_KEY = ContextKey.of<VisitorState>("ClassVisitorHandler.state")
+    val PRELOAD_STAGES = setOf(LifeCycle.INIT, LifeCycle.LOAD, LifeCycle.ENABLE, LifeCycle.ACTIVE)
 
-    private class VisitorCaps(
-        val hasStart: Boolean,
-        val hasEnd: Boolean,
-        val hasField: Boolean,
-        val hasMethod: Boolean,
-        val annotatedFieldsOnly: Boolean,
-        val annotatedMethodsOnly: Boolean,
-    )
-
-    private fun capsOf(visitor: ClassVisitor): VisitorCaps {
-        val cls = visitor.javaClass
-        return VISITOR_CAPS_CACHE.computeIfAbsent(cls) {
-            val hasStart = runCatching {
-                cls.getMethod("visitStart", ReflexClass::class.java).declaringClass !== ClassVisitor::class.java
-            }.getOrDefault(true)
-            val hasEnd = runCatching {
-                cls.getMethod("visitEnd", ReflexClass::class.java).declaringClass !== ClassVisitor::class.java
-            }.getOrDefault(true)
-            val hasField = runCatching {
-                cls.getMethod("visit", ClassField::class.java, ReflexClass::class.java).declaringClass !== ClassVisitor::class.java
-            }.getOrDefault(true)
-            val hasMethod = runCatching {
-                cls.getMethod("visit", ClassMethod::class.java, ReflexClass::class.java).declaringClass !== ClassVisitor::class.java
-            }.getOrDefault(true)
-            val noClassFilter = visitor.targetClassAnnotations().isEmpty() && visitor.targetSuperTypes().isEmpty()
-            VisitorCaps(
-                hasStart = hasStart,
-                hasEnd = hasEnd,
-                hasField = hasField,
-                hasMethod = hasMethod,
-                annotatedFieldsOnly = hasField && noClassFilter && visitor.targetFieldAnnotations().isNotEmpty(),
-                annotatedMethodsOnly = hasMethod && noClassFilter && visitor.targetMethodAnnotations().isNotEmpty(),
-            )
-        }
-    }
-
-    private class VisitorState {
+    class VisitorState {
         val initialized = AtomicBoolean(false)
         val groups: NavigableMap<Byte, VisitorGroup> = Collections.synchronizedNavigableMap(TreeMap())
         val delayedClasses: MutableMap<LifeCycle, MutableSet<ReflexClass>> = Collections.synchronizedMap(HashMap())
     }
 
-    private fun stateOf(ctx: PluginContext): VisitorState {
+    fun stateOf(ctx: PluginContext): VisitorState {
         return ctx.getOrPut(STATE_KEY) { VisitorState() }
     }
 
@@ -108,8 +72,41 @@ object ClassVisitorHandler {
     @JvmStatic
     @JvmOverloads
     fun register(classVisitor: ClassVisitor, ctx: PluginContext = TabooLib.activeContext()) {
+        if (!classVisitor.hasTargetFilter() && !classVisitor.allowFullScan()) {
+            val visitorName = classVisitor.javaClass.name
+            if (warnedUnfilteredVisitors.add(visitorName)) {
+                TabooLib.warning(
+                    """
+                        ClassVisitor "$visitorName"（插件: ${ctx.pluginId}, 阶段: ${classVisitor.getLifeCycle()}）未声明任何 target* 过滤条件，已退化为全索引扫描；请覆写 target*Annotations()/targetSuperTypes() 或显式覆写 allowFullScan() = true。
+                        ClassVisitor "$visitorName" (plugin: ${ctx.pluginId}, lifeCycle: ${classVisitor.getLifeCycle()}) declares no target* filter and falls back to full index scan; override target*Annotations()/targetSuperTypes() or allowFullScan() = true.
+                    """.t()
+                )
+            }
+        }
         val group = stateOf(ctx).groups.computeIfAbsent(classVisitor.priority) { VisitorGroup(classVisitor.priority) }
         group.all.add(classVisitor)
+    }
+
+    /** 收集当前上下文 `INIT ~ ACTIVE` 阶段带过滤条件的 [ClassVisitor] 目标类并提交后台预加载。 */
+    fun preloadTargets(ctx: PluginContext, index: ContextClassIndex = ClassIndexResolver.indexView(ctx)) {
+        val state = ctx.get(STATE_KEY) ?: return
+        val targets = LinkedHashSet<String>()
+        val methodsFor = HashSet<String>()
+        val fieldsFor = HashSet<String>()
+        val groups = synchronized(state.groups) { ArrayList(state.groups.values) }
+        for (group in groups) {
+            for (visitor in group.all) {
+                if (visitor.getLifeCycle() !in PRELOAD_STAGES || !visitor.hasTargetFilter()) continue
+                val hit = index.selectTargets(visitor)
+                if (hit.isEmpty()) continue
+                targets.addAll(hit)
+                if (visitor.targetMethodAnnotations().isNotEmpty()) methodsFor.addAll(hit)
+                if (visitor.targetFieldAnnotations().isNotEmpty()) fieldsFor.addAll(hit)
+            }
+        }
+        if (targets.isNotEmpty()) {
+            ClassPreloader.preload(ctx, index, targets, methodsFor, fieldsFor)
+        }
     }
 
     // ==================== 索引与准入条件（公开 API 门面） ====================
@@ -126,7 +123,7 @@ object ClassVisitorHandler {
      */
     @JvmStatic
     fun getPluginIndex(ctx: PluginContext): ClassIndex {
-        return getPluginClassIndex(ctx)
+        return PluginClassIndex.get(ctx)
     }
 
     /** 获取指定插件上下文的合并编译期索引（共享框架核索引 + 插件本体索引）。 */
@@ -156,15 +153,15 @@ object ClassVisitorHandler {
         return ClassFilter.checkRequires(cls, ctx)
     }
 
-    internal fun isClassPresent(className: String, ctx: PluginContext? = null): Boolean {
+    fun isClassPresent(className: String, ctx: PluginContext? = null): Boolean {
         return ClassFilter.isClassPresent(className, ctx)
     }
 
-    internal fun checkSystemProperty(condition: String): Boolean {
+    fun checkSystemProperty(condition: String): Boolean {
         return ClassFilter.checkSystemProperty(condition)
     }
 
-    internal fun checkEnvironmentVariable(condition: String): Boolean {
+    fun checkEnvironmentVariable(condition: String): Boolean {
         return ClassFilter.checkEnvironmentVariable(condition)
     }
 
@@ -198,11 +195,25 @@ object ClassVisitorHandler {
                 for (group in state.groups.values) {
                     for (visitor in group[lifeCycle]) {
                         val visitorStart = System.currentTimeMillis()
-                        for (name in index.selectTargets(visitor)) {
-                            val clazz = session.resolveFiltered(name) ?: continue
-                            visitedCount++
-                            if (!shouldSkipOrDelay(clazz, lifeCycle, isDelayTo = false, state)) {
-                                visitClass(clazz, visitor, group, lifeCycle)
+                        if (visitor is BatchClassVisitor) {
+                            val batch = ArrayList<ReflexClass>()
+                            for (name in index.selectTargets(visitor)) {
+                                val clazz = session.resolveFiltered(name) ?: continue
+                                visitedCount++
+                                if (!shouldSkipOrDelay(clazz, lifeCycle, isDelayTo = false, state)) {
+                                    batch += clazz
+                                }
+                            }
+                            if (batch.isNotEmpty()) {
+                                visitor.visitAll(batch) { clazz -> visitClass(clazz, visitor, group, lifeCycle) }
+                            }
+                        } else {
+                            for (name in index.selectTargets(visitor)) {
+                                val clazz = session.resolveFiltered(name) ?: continue
+                                visitedCount++
+                                if (!shouldSkipOrDelay(clazz, lifeCycle, isDelayTo = false, state)) {
+                                    visitClass(clazz, visitor, group, lifeCycle)
+                                }
                             }
                         }
                         visitorTimes.merge(visitor.javaClass.simpleName, System.currentTimeMillis() - visitorStart, Long::plus)
@@ -212,7 +223,12 @@ object ClassVisitorHandler {
 
             logSlowPhase(lifeCycle, visitedCount, index, startTime, visitorTimes)
 
-            if (lifeCycle == LifeCycle.DISABLE) {
+            if (lifeCycle == LifeCycle.ACTIVE) {
+                PluginClassIndex.flushReflexCache(ctx)
+                ClassIndexResolver.flushCoreReflexCache()
+            } else if (lifeCycle == LifeCycle.DISABLE) {
+                PluginClassIndex.flushReflexCache(ctx)
+                ClassIndexResolver.flushCoreReflexCache()
                 state.delayedClasses.clear()
                 ClassIndexResolver.clear(ctx)
             }
@@ -235,7 +251,7 @@ object ClassVisitorHandler {
         }
     }
 
-    private fun replayDelayedClasses(lifeCycle: LifeCycle, state: VisitorState, index: ContextClassIndex) {
+    fun replayDelayedClasses(lifeCycle: LifeCycle, state: VisitorState, index: ContextClassIndex) {
         val delayed = state.delayedClasses.remove(lifeCycle) ?: return
         for (cycle in LifeCycle.values()) {
             if (cycle == LifeCycle.NONE || cycle.ordinal >= lifeCycle.ordinal) continue
@@ -252,7 +268,7 @@ object ClassVisitorHandler {
         }
     }
 
-    private fun shouldSkipOrDelay(
+    fun shouldSkipOrDelay(
         clazz: ReflexClass,
         lifeCycle: LifeCycle?,
         isDelayTo: Boolean,
@@ -274,47 +290,34 @@ object ClassVisitorHandler {
         return false
     }
 
-    private fun visitClass(clazz: ReflexClass, visitor: ClassVisitor, group: VisitorGroup, lifeCycle: LifeCycle?) {
-        val caps = capsOf(visitor)
-        if (caps.hasStart) {
+    fun visitClass(clazz: ReflexClass, visitor: ClassVisitor, group: VisitorGroup, lifeCycle: LifeCycle?) {
+        try {
+            visitor.visitStart(clazz)
+        } catch (ex: Throwable) {
+            ClassVisitException(clazz, group, lifeCycle, ex).printStackTrace()
+        }
+        for (field in clazz.structure.fields) {
             try {
-                visitor.visitStart(clazz)
+                visitor.visit(field, clazz)
             } catch (ex: Throwable) {
-                ClassVisitException(clazz, group, lifeCycle, ex).printStackTrace()
+                ClassVisitException(clazz, group, lifeCycle, field, ex).printStackTrace()
             }
         }
-        if (caps.hasField) {
-            val annotatedOnly = caps.annotatedFieldsOnly
-            for (field in clazz.structure.fields) {
-                if (annotatedOnly && field.annotations.isEmpty()) continue
-                try {
-                    visitor.visit(field, clazz)
-                } catch (ex: Throwable) {
-                    ClassVisitException(clazz, group, lifeCycle, field, ex).printStackTrace()
-                }
-            }
-        }
-        if (caps.hasMethod) {
-            val annotatedOnly = caps.annotatedMethodsOnly
-            for (method in clazz.structure.methods) {
-                if (annotatedOnly && method.annotations.isEmpty()) continue
-                try {
-                    visitor.visit(method, clazz)
-                } catch (ex: Throwable) {
-                    ClassVisitException(clazz, group, lifeCycle, method, ex).printStackTrace()
-                }
-            }
-        }
-        if (caps.hasEnd) {
+        for (method in clazz.structure.methods) {
             try {
-                visitor.visitEnd(clazz)
+                visitor.visit(method, clazz)
             } catch (ex: Throwable) {
-                ClassVisitException(clazz, group, lifeCycle, ex).printStackTrace()
+                ClassVisitException(clazz, group, lifeCycle, method, ex).printStackTrace()
             }
+        }
+        try {
+            visitor.visitEnd(clazz)
+        } catch (ex: Throwable) {
+            ClassVisitException(clazz, group, lifeCycle, ex).printStackTrace()
         }
     }
 
-    private fun logSlowPhase(
+    fun logSlowPhase(
         lifeCycle: LifeCycle,
         visitedCount: Int,
         index: ContextClassIndex,

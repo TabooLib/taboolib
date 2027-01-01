@@ -13,6 +13,8 @@ doc
 # TabooLib Runtime
 /cache/
 cache/taboolib/
+common/*/cache/
+module/*/*/cache/
 platform/*/cache/
 platform/*/logs/
 module/bukkit-nms/cache/

@@ -56,7 +56,7 @@ class ProjectIndexTest {
             val ctx = PluginContext("NoIndex", "1.0", tempDir, rawJar, cl, Any())
             try {
                 val ex = assertThrows(IllegalStateException::class.java) {
-                    getPluginClassIndex(ctx)
+                    PluginClassIndex.get(ctx)
                 }
                 assertTrue(ex.message!!.contains(TABOOLIB_INDEX_ENTRY))
             } finally {
@@ -103,7 +103,7 @@ class ProjectIndexTest {
         URLClassLoader(arrayOf(jar.toURI().toURL()), javaClass.classLoader).use { cl ->
             val ctx = PluginContext("IndexedDemo", "1.0", tempDir, jar, cl, Any())
             try {
-                val index = getPluginClassIndex(ctx)
+                val index = PluginClassIndex.get(ctx)
                 assertFalse("com.idx.PlainBareData" in index, "Bare class without metadata must be excluded")
                 assertEquals(4, index.size)
 
@@ -122,19 +122,19 @@ class ProjectIndexTest {
                         subClasses.mapNotNull { it.name }.toSet(),
                     )
 
-                    val batch = resolveIndexedClasses(listOf("com.idx.MethodHolder", "missing.Type", "com.idx.TaggedOne", "com.idx.MethodHolder"), ctx)
+                    val batch = PluginClassIndex.resolveAll(listOf("com.idx.MethodHolder", "missing.Type", "com.idx.TaggedOne", "com.idx.MethodHolder"), ctx)
                     assertEquals(listOf(byAnyAnno.single(), byClassAnno.single(), byAnyAnno.single()), batch)
                     assertSame(batch.first(), batch.last())
 
                     // 二次查询直接复用缓存对象引用
-                    val cachedAgain = resolveIndexedClass("com.idx.TaggedOne", ctx)
+                    val cachedAgain = PluginClassIndex.resolve("com.idx.TaggedOne", ctx)
                     assertSame(byClassAnno.single(), cachedAgain)
 
                     // 清理后重建索引与 ReflexClass 缓存
-                    clearPluginClassIndexCache(ctx)
-                    val reloadedIndex = getPluginClassIndex(ctx)
+                    PluginClassIndex.clear(ctx)
+                    val reloadedIndex = PluginClassIndex.get(ctx)
                     assertNotSame(index, reloadedIndex)
-                    val reloadedClass = resolveIndexedClass("com.idx.TaggedOne", ctx)
+                    val reloadedClass = PluginClassIndex.resolve("com.idx.TaggedOne", ctx)
                     assertNotNull(reloadedClass)
                     assertNotSame(byClassAnno.single(), reloadedClass)
                 }

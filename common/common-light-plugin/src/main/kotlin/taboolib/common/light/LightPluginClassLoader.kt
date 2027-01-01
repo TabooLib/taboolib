@@ -1,11 +1,13 @@
 package taboolib.common.light
 
+import taboolib.common.BinaryCache
 import java.io.File
 import java.net.URL
 import java.net.URLClassLoader
 import java.util.Collections
 import java.util.Enumeration
 import java.util.LinkedHashMap
+import java.util.jar.JarFile
 
 /**
  * 轻插件隔离类加载器：
@@ -26,11 +28,15 @@ class LightPluginClassLoader @JvmOverloads constructor(
     stagedJar: File,
     parent: ClassLoader,
     dependencyLoaders: List<LightPluginClassLoader> = emptyList(),
-    private val nativeDependencyLoaders: List<ClassLoader> = emptyList(),
+    val nativeDependencyLoaders: List<ClassLoader> = emptyList(),
+    ownClasses: Set<String>? = null,
 ) : URLClassLoader(arrayOf(stagedJar.toURI().toURL()), parent) {
 
+    // 预扫描或首次构造提取的自有 .class 资源路径集合，消除每次类查找穿透 URLClassPath / ZipFile
+    val ownClassSet: Set<String> = ownClasses ?: runCatching { scanOwnClasses(stagedJar) }.getOrDefault(emptySet())
+
     // 前置插件已按拓扑顺序构造。保留原深度优先顺序，菱形依赖只访问一次。
-    private val searchOrder: List<LightPluginClassLoader> = when (dependencyLoaders.size) {
+    val searchOrder: List<LightPluginClassLoader> = when (dependencyLoaders.size) {
         0 -> emptyList()
         1 -> dependencyLoaders.first().let { listOf(it) + it.searchOrder }
         else -> buildSet {
@@ -92,7 +98,7 @@ class LightPluginClassLoader @JvmOverloads constructor(
     /**
      * 仅在上游依赖轻插件 DAG 内按类查找（不重复回溯公共 parent），避免菱形依赖重复搜索。
      */
-    private fun findLocalClass(name: String): Class<*>? {
+    fun findLocalClass(name: String): Class<*>? {
         synchronized(getClassLoadingLock(name)) {
             findLoadedClass(name)?.let { return it }
             try {
@@ -103,16 +109,20 @@ class LightPluginClassLoader @JvmOverloads constructor(
         return null
     }
 
-    private fun findLightOwner(path: String): LightPluginClassLoader? {
-        if (findResource(path) != null) return this
+    fun hasOwnClass(path: String): Boolean {
+        return path in ownClassSet || (urLs.size > 1 && findResource(path) != null)
+    }
+
+    fun findLightOwner(path: String): LightPluginClassLoader? {
+        if (hasOwnClass(path)) return this
         for (dep in searchOrder) {
-            if (dep.findResource(path) != null) return dep
+            if (dep.hasOwnClass(path)) return dep
         }
         return null
     }
 
     // Paper PluginClassLoader.getResource 仅检索宿主 JAR 与 libraryLoader 而不委托 parent，需沿父链逐级探测
-    private fun hasParentResource(path: String): Boolean {
+    fun hasParentResource(path: String): Boolean {
         var cl: ClassLoader? = parent
         while (cl != null) {
             if (cl.getResource(path) != null) return true
@@ -148,8 +158,43 @@ class LightPluginClassLoader @JvmOverloads constructor(
     }
 
     companion object {
+
+        const val MR_PREFIX = "META-INF/versions/"
+
         init {
             registerAsParallelCapable()
+        }
+
+        /** 提取 JAR 内全部有效 `.class` 资源相对路径（兼容 Multi-Release JAR 版本目录），供并行预备阶段与构造器复用。 */
+        fun scanOwnClasses(jarFile: File): Set<String> {
+            return JarFile(jarFile).use { scanOwnClasses(it) }
+        }
+
+        fun scanOwnClasses(jar: JarFile): Set<String> {
+            val runtimeMajor = BinaryCache.currentJvmMajorVersion()
+            val result = HashSet<String>()
+            val entries = jar.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory) continue
+                val name = entry.name
+                if (!name.endsWith(".class") || name == "module-info.class") continue
+                if (name.startsWith(MR_PREFIX)) {
+                    val slash = name.indexOf('/', MR_PREFIX.length)
+                    if (slash > MR_PREFIX.length) {
+                        val ver = name.substring(MR_PREFIX.length, slash).toIntOrNull()
+                        if (ver != null && ver <= runtimeMajor) {
+                            val rel = name.substring(slash + 1)
+                            if (rel.isNotEmpty() && rel != "module-info.class") {
+                                result.add(rel)
+                            }
+                        }
+                    }
+                } else {
+                    result.add(name)
+                }
+            }
+            return if (result.isEmpty()) emptySet() else result
         }
     }
 }

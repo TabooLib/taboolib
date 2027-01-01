@@ -11,7 +11,6 @@ import taboolib.common.env.RuntimeEnv
 import taboolib.common.env.RuntimeResource
 import taboolib.common.env.RuntimeResources
 import taboolib.common.inject.ClassIndexResolver
-import taboolib.common.inject.ClassPreloader
 import taboolib.common.inject.ClassVisitor
 import taboolib.common.inject.ClassVisitorHandler
 import taboolib.common.platform.function.registerLifeCycleTask
@@ -129,7 +128,6 @@ internal object PluginBootstrap {
                 ex.printStackTrace()
             }
         }
-        ClassPreloader.preloadCoreConfigIfPresent()
 
         // 2. 代理主类（Plugin 直接子类）
         if (Plugin.getInstance(ctx) == null) {
@@ -165,6 +163,9 @@ internal object PluginBootstrap {
                 )
             }
         }
+
+        // 4. 收集已注册且带过滤条件的 ClassVisitor 命中目标，后台低优先级并行预加载类与成员签名
+        ClassVisitorHandler.preloadTargets(ctx, index)
 
         if (Environment.isDebugMode()) {
             val entries = PlatformFactory.registeredServices(ctx)

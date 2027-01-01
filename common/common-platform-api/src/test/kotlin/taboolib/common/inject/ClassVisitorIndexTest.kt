@@ -11,10 +11,10 @@ import org.tabooproject.reflex.ReflexClass
 import org.tabooproject.reflex.index.ClassIndexWriter
 import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
+import taboolib.common.io.PluginClassIndex
 import taboolib.common.io.getClasses
 import taboolib.common.io.getClassesWithAnnotation
 import taboolib.common.io.getClassesWithAnyAnnotation
-import taboolib.common.io.getPluginClassIndex
 import taboolib.common.platform.PlatformFactory
 import taboolib.common.runtime.PluginContext
 import java.io.File
@@ -181,7 +181,7 @@ class ClassVisitorIndexTest {
                 assertEquals(listOf("com.cvtest.SubHandler"), targetedSuperVisits)
 
                 // 验证 ClassVisitorHandler 与 ProjectIndex 共享单源索引与 ReflexClass 缓存
-                assertSame(ClassVisitorHandler.getPluginIndex(ctx), getPluginClassIndex(ctx))
+                assertSame(ClassVisitorHandler.getPluginIndex(ctx), PluginClassIndex.get(ctx))
                 val viaUserApi = getClassesWithAnnotation("com.cvtest.MyCustomTag", ctx)
                 assertEquals(listOf("com.cvtest.TaggedService"), viaUserApi.map { it.name })
 

@@ -4,12 +4,15 @@ import org.tabooproject.reflex.AnalyseMode
 import org.tabooproject.reflex.ClassAnalyser
 import org.tabooproject.reflex.LazyClass
 import org.tabooproject.reflex.ReflexClass
+import org.tabooproject.reflex.ReflexClassCache
 import org.tabooproject.reflex.index.ClassIndex
+import taboolib.boot.Environment
+import taboolib.common.BinaryCache
 import taboolib.common.TabooLib
+import taboolib.common.io.PluginClassIndex
 import taboolib.common.io.TABOOLIB_INDEX_ENTRY
-import taboolib.common.io.clearPluginClassIndexCache
-import taboolib.common.io.getPluginClassIndex
-import taboolib.common.io.resolvePluginReflexClass
+import taboolib.common.io.isDevelopmentMode
+import taboolib.common.io.sharedCoreJarsDigest
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import java.io.Closeable
@@ -23,22 +26,28 @@ import java.util.jar.JarFile
 /**
  * 共享框架核 + 插件本体的编译期类索引视图与按需 `ReflexClass` 解析缓存。
  */
-internal object ClassIndexResolver {
+object ClassIndexResolver {
 
-    private val STATE_KEY = ContextKey.of<ContextState>("ClassIndexResolver.state")
-    private val CORE_REFLEX_CACHE = ConcurrentHashMap<String, ReflexClass>()
-    private val REJECTED = Any()
+    val STATE_KEY = ContextKey.of<ContextState>("ClassIndexResolver.state")
+    val CORE_REFLEX_CACHE = ConcurrentHashMap<String, ReflexClass>()
+    val REJECTED = Any()
 
     @Volatile
-    private var coreSnapshot = CoreIndexSnapshot(null, 0, ClassIndex.EMPTY)
+    var coreReflexCache: ReflexClassCache? = null
 
-    private class CoreIndexSnapshot(
+    @Volatile
+    var coreCacheVersion: String? = null
+
+    @Volatile
+    var coreSnapshot = CoreIndexSnapshot(null, 0, ClassIndex.EMPTY)
+
+    class CoreIndexSnapshot(
         val loader: ClassLoader?,
         val urlSignature: Int,
         val index: ClassIndex,
     )
 
-    private class ContextState {
+    class ContextState {
         @Volatile
         var indexView: ContextClassIndex? = null
 
@@ -49,7 +58,7 @@ internal object ClassIndexResolver {
         val filteredCache = ConcurrentHashMap<String, Any>()
     }
 
-    private fun stateOf(ctx: PluginContext): ContextState {
+    fun stateOf(ctx: PluginContext): ContextState {
         return ctx.getOrPut(STATE_KEY) { ContextState() }
     }
 
@@ -76,7 +85,7 @@ internal object ClassIndexResolver {
     /** 获取指定插件上下文的双层索引视图（核心或插件索引变更时自动重建）。 */
     fun indexView(ctx: PluginContext): ContextClassIndex {
         val core = getCoreIndex()
-        val plugin = getPluginClassIndex(ctx)
+        val plugin = PluginClassIndex.get(ctx)
         val state = stateOf(ctx)
         val cached = state.indexView
         if (cached != null && cached.core === core && cached.plugin === plugin) {
@@ -130,26 +139,53 @@ internal object ClassIndexResolver {
         return openSession(ctx, view, stateOf(ctx))
     }
 
-    private fun openSession(ctx: PluginContext, view: ContextClassIndex, state: ContextState): Session {
+    fun openSession(ctx: PluginContext, view: ContextClassIndex, state: ContextState): Session {
         return Session(ctx, view, state.filteredCache)
     }
 
     /** 释放指定插件上下文的全部索引与类解析缓存。 */
     fun clear(ctx: PluginContext) {
         ctx.remove(STATE_KEY)
-        clearPluginClassIndexCache(ctx)
+        PluginClassIndex.clear(ctx)
+    }
+
+    /** 幂等保存共享核 `CORE_REFLEX_CACHE` 命中子集的二进制缓存。 */
+    fun flushCoreReflexCache() {
+        val version = coreCacheVersion ?: return
+        if (isDevelopmentMode) return
+        val bytes = coreReflexCache?.flushToBytes() ?: return
+        BinaryCache.save("${PluginClassIndex.REFLEX_CACHE_PREFIX}shared-core-${Environment.version()}", version, bytes)
+    }
+
+    fun coreCache(finder: ClassAnalyser.ClassFinder): ReflexClassCache? {
+        val digest = sharedCoreJarsDigest()
+        if (digest.isEmpty()) return null
+        val version = "${Environment.version()}:$digest:${BinaryCache.scanRuntimeTag()}"
+        if (coreCacheVersion == version) coreReflexCache?.let { return it }
+        return synchronized(CORE_REFLEX_CACHE) {
+            if (coreCacheVersion == version) coreReflexCache?.let { return it }
+            val name = "${PluginClassIndex.REFLEX_CACHE_PREFIX}shared-core-${Environment.version()}"
+            ReflexClassCache(finder, CORE_REFLEX_CACHE) { cls, ex ->
+                TabooLib.warning("Failed to deserialize ReflexClass ${cls ?: "cache"} from '$name': ${ex.message}")
+                BinaryCache.drop(name)
+            }.also { cache ->
+                BinaryCache.read(name, version) { it }?.let(cache::load)
+                coreReflexCache = cache
+                coreCacheVersion = version
+            }
+        }
     }
 
     class Session(
-        private val ctx: PluginContext,
-        private val view: ContextClassIndex,
-        private val filteredCache: ConcurrentHashMap<String, Any>,
+        val ctx: PluginContext,
+        val view: ContextClassIndex,
+        val filteredCache: ConcurrentHashMap<String, Any>,
     ) : Closeable {
 
-        private val coreLoader: ClassLoader = TabooLib::class.java.classLoader
-        private val coreFinder = ClassAnalyser.ClassFinder { name -> Class.forName(name, false, coreLoader) }
-        private var openJar: JarFile? = null
-        private val coreJars = HashMap<String, JarFile>()
+        val coreLoader: ClassLoader = TabooLib::class.java.classLoader
+        val coreFinder = ClassAnalyser.ClassFinder { name -> Class.forName(name, false, coreLoader) }
+        var openJar: JarFile? = null
+        val coreJars = HashMap<String, JarFile>()
 
         fun resolveFiltered(className: String): ReflexClass? {
             filteredCache[className]?.let { return it as? ReflexClass }
@@ -159,15 +195,16 @@ internal object ClassIndexResolver {
             return accepted
         }
 
-        private fun loadReflexClass(className: String): ReflexClass? {
+        fun loadReflexClass(className: String): ReflexClass? {
             // 插件本体类优先（防止与 CorePool 同名类冲突），并与 ProjectIndex 共享每上下文解析缓存
             if (view.plugin.contains(className)) {
-                return resolvePluginReflexClass(className, ctx) {
+                return PluginClassIndex.resolve(className, ctx) {
                     openJar ?: ctx.jarFile?.let { JarFile(it).also { jf -> openJar = jf } }
                 }
             }
+            CORE_REFLEX_CACHE[className]?.let { return it }
             val entry = view.core.entryOf(className) ?: return null
-            return CORE_REFLEX_CACHE.computeIfAbsent(className) {
+            val parse = {
                 val path = entry.jarEntryPath()
                 val stream = openCoreResource(path)
                     ?: openCoreResource(className.replace('.', '/') + ".class")
@@ -177,9 +214,11 @@ internal object ClassIndexResolver {
                     ReflexClass(ClassAnalyser.analyseByASM(lc, input, coreFinder), AnalyseMode.ASM_ONLY)
                 }
             }
+            return coreCache(coreFinder)?.getOrLoad(className, parse)
+                ?: parse().let { CORE_REFLEX_CACHE.putIfAbsent(className, it) ?: it }
         }
 
-        private fun openCoreResource(path: String): InputStream? {
+        fun openCoreResource(path: String): InputStream? {
             val connection = coreLoader.getResource(path)?.openConnection() ?: return null
             connection.useCaches = false
             if (connection !is JarURLConnection || connection.jarFileURL.protocol != "file") return connection.getInputStream()
@@ -197,7 +236,7 @@ internal object ClassIndexResolver {
         }
     }
 
-    private fun computeLoaderUrlSignature(loader: ClassLoader?): Int {
+    fun computeLoaderUrlSignature(loader: ClassLoader?): Int {
         if (loader !is URLClassLoader) return System.identityHashCode(loader)
         val urls = loader.urLs
         var hash = urls.size

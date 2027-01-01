@@ -21,7 +21,7 @@ abstract class ClassVisitor @JvmOverloads constructor(val priority: Byte = 0) {
     /**
      * 声明本 Visitor 关心的类级注解全限定名集合（任一命中即从编译期索引精准投递）。
      * 与 [targetFieldAnnotations]、[targetMethodAnnotations]、[targetSuperTypes] 均为空时，
-     * 遍历索引中的全部候选类，100% 兼容既有自定义 [ClassVisitor]。
+     * 遍历索引中的全部候选类（100% 兼容既有自定义 [ClassVisitor]；未显式覆写 [allowFullScan] 时在注册期打印一次告警）。
      */
     open fun targetClassAnnotations(): Set<String> {
         return emptySet()
@@ -42,7 +42,15 @@ abstract class ClassVisitor @JvmOverloads constructor(val priority: Byte = 0) {
         return emptySet()
     }
 
-    internal fun hasTargetFilter(): Boolean {
+    /**
+     * 是否显式允许在未声明任何 `target*` 过滤条件时遍历全部索引候选类。
+     * 默认返回 `false`：行为仍回退为全索引遍历以保持向后兼容，但在注册时按 Visitor 类名去重打印一次告警。
+     */
+    open fun allowFullScan(): Boolean {
+        return false
+    }
+
+    fun hasTargetFilter(): Boolean {
         return targetClassAnnotations().isNotEmpty() || targetFieldAnnotations().isNotEmpty() || targetMethodAnnotations().isNotEmpty() || targetSuperTypes().isNotEmpty()
     }
 

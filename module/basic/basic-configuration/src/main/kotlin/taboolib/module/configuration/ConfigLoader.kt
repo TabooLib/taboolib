@@ -1,18 +1,36 @@
 package taboolib.module.configuration
 
+import com.electronwill.nightconfig.core.CommentedConfig
+import com.electronwill.nightconfig.core.file.CommentedFileConfig
 import org.tabooproject.reflex.ClassField
 import org.tabooproject.reflex.ReflexClass
+import org.yaml.snakeyaml.DumperOptions
+import org.yaml.snakeyaml.LoaderOptions
+import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.composer.Composer
+import org.yaml.snakeyaml.constructor.SafeConstructor
+import org.yaml.snakeyaml.emitter.Emitter
+import org.yaml.snakeyaml.parser.ParserImpl
+import org.yaml.snakeyaml.representer.Representer
+import org.yaml.snakeyaml.scanner.ScannerImpl
 import taboolib.common.LifeCycle
 import taboolib.common.TabooLib
 import taboolib.common.env.RuntimeDependencies
 import taboolib.common.env.RuntimeDependency
+import taboolib.common.inject.BatchClassVisitor
+import taboolib.common.inject.ClassPreloader
 import taboolib.common.inject.ClassVisitor
 import taboolib.common.platform.Awake
+import taboolib.common.platform.function.getDataFolder
 import taboolib.common.platform.function.releaseResourceFile
 import taboolib.common.runtime.ContextKey
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.common5.FileWatcher
+import taboolib.library.configuration.BukkitYaml
+import taboolib.library.configuration.YamlConstructor
+import taboolib.library.configuration.YamlRepresenter
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 @RuntimeDependencies(
@@ -48,9 +66,43 @@ import java.util.concurrent.ConcurrentHashMap
     )
 )
 @Awake
-class ConfigLoader : ClassVisitor(1) {
+class ConfigLoader : ClassVisitor(1), BatchClassVisitor {
+
+    // 仅在单次 INIT visitAll 作用域内暂存并行读盘结果，退出即清空
+    var batchConfigs: MutableMap<File, Configuration>? = null
+    var batchErrors: MutableMap<File, Throwable>? = null
+
+    init {
+        ClassPreloader.preloadOnce(
+            "basic-configuration",
+            { arrayOf(YamlParser::class.java, BukkitYaml::class.java, YamlConstructor::class.java, YamlRepresenter::class.java) },
+            { arrayOf(Yaml::class.java, DumperOptions::class.java, LoaderOptions::class.java, SafeConstructor::class.java, Representer::class.java) },
+            { arrayOf(ParserImpl::class.java, ScannerImpl::class.java, Composer::class.java, Emitter::class.java) },
+            { arrayOf(CommentedConfig::class.java, CommentedFileConfig::class.java) },
+        )
+    }
 
     override fun targetFieldAnnotations(): Set<String> = setOf(Config::class.java.name)
+
+    override fun visitAll(classes: List<ReflexClass>, visit: (ReflexClass) -> Unit) {
+        val ownerCtx = TabooLib.activeContext()
+        val dataFolder = runCatching { getDataFolder(ownerCtx) }.getOrNull() ?: ownerCtx.dataFolder
+        val files = if (dataFolder != null) collectExistingFiles(classes, dataFolder, filesFor(ownerCtx)) else emptyList()
+        if (files.size < 2) {
+            classes.forEach(visit)
+            return
+        }
+        val errors = HashMap<File, Throwable>()
+        val loaded = Configuration.loadFromFiles(files, concurrent = true, parallel = true, onError = { f, ex -> errors[f] = ex })
+        batchConfigs = HashMap(loaded)
+        batchErrors = if (errors.isEmpty()) null else errors
+        try {
+            classes.forEach(visit)
+        } finally {
+            batchConfigs = null
+            batchErrors = null
+        }
+    }
 
     override fun visit(field: ClassField, owner: ReflexClass) {
         field.getAnnotationIfPresent(Config::class.java)?.let { configAnno ->
@@ -66,11 +118,17 @@ class ConfigLoader : ClassVisitor(1) {
                 field.set(instance, loaded.configuration)
             } else {
                 val file = releaseResourceFile(name, target = target, ctx = ownerCtx)
+                val concurrent = configAnno.property("concurrent", true)
                 // 兼容模式加载
                 val conf = if (field.fieldType == SecuredFile::class.java) {
                     SecuredFile.loadConfiguration(file)
+                } else if (concurrent) {
+                    val key = file.normalize()
+                    batchConfigs?.remove(key)
+                        ?: batchErrors?.remove(key)?.let { throw it }
+                        ?: Configuration.loadFromFile(file, concurrent = true)
                 } else {
-                    Configuration.loadFromFile(file, concurrent = configAnno.property("concurrent", true))
+                    Configuration.loadFromFile(file, concurrent = false)
                 }
                 // 赋值
                 field.set(instance, conf)
@@ -106,9 +164,28 @@ class ConfigLoader : ClassVisitor(1) {
         return LifeCycle.INIT
     }
 
+    fun collectExistingFiles(
+        classes: List<ReflexClass>,
+        dataFolder: File,
+        pluginFiles: Map<String, ConfigNodeFile>,
+    ): List<File> {
+        val files = LinkedHashSet<File>()
+        for (owner in classes) {
+            for (field in owner.structure.fields) {
+                val anno = field.getAnnotationIfPresent(Config::class.java) ?: continue
+                if (field.type.name == SecuredFile::class.java.name || !anno.property("concurrent", true)) continue
+                val name = anno.property("value", "config.yml")
+                if (pluginFiles.containsKey(name)) continue
+                val file = File(dataFolder, anno.property("target", name).ifEmpty { name }).normalize()
+                if (file.isFile) files += file
+            }
+        }
+        return files.toList()
+    }
+
     companion object {
 
-        private val FILES_KEY = ContextKey.of<MutableMap<String, ConfigNodeFile>>("ConfigLoader.files")
+        val FILES_KEY = ContextKey.of<MutableMap<String, ConfigNodeFile>>("ConfigLoader.files")
 
         @JvmStatic
         fun filesFor(ctx: PluginContext): MutableMap<String, ConfigNodeFile> {

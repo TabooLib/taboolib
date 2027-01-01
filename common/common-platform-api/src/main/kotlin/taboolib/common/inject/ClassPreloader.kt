@@ -7,7 +7,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -16,14 +15,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * 利用多核空闲算力及服务端加载世界的墙钟空窗，提前完成 JAR 解压、平台字节码转译（如 Paper Commodore）
  * 与 JVM 类定义；所有任务均通过弱引用持有上下文与类加载器，插件关闭时立即中止，避免任何内存或类加载器泄漏。
  */
-internal object ClassPreloader {
+object ClassPreloader {
 
-    private val threadSeq = AtomicInteger(1)
-    private val coreConfigWarmed = AtomicBoolean(false)
-    private val preloadedCore = ConcurrentHashMap.newKeySet<String>()
-
-    private val executor: ThreadPoolExecutor by lazy {
-        val workers = 2
+    val executor: ThreadPoolExecutor by lazy {
+        val workers = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6)
         ThreadPoolExecutor(
             workers,
             workers,
@@ -40,42 +35,18 @@ internal object ClassPreloader {
         }
     }
 
-    private val CORE_CONFIG_SEEDS = arrayOf(
-        "taboolib.module.configuration.YamlParser",
-        "taboolib.library.configuration.BukkitYaml",
-        "taboolib.library.configuration.YamlConstructor",
-        "taboolib.library.configuration.YamlRepresenter",
-        "org.yaml.snakeyaml_2_6.Yaml",
-        "org.yaml.snakeyaml_2_6.DumperOptions",
-        "org.yaml.snakeyaml_2_6.LoaderOptions",
-        "org.yaml.snakeyaml_2_6.constructor.SafeConstructor",
-        "org.yaml.snakeyaml_2_6.representer.Representer",
-        "org.yaml.snakeyaml_2_6.parser.ParserImpl",
-        "org.yaml.snakeyaml_2_6.scanner.ScannerImpl",
-        "org.yaml.snakeyaml_2_6.composer.Composer",
-        "org.yaml.snakeyaml_2_6.emitter.Emitter",
-        "com.electronwill.nightconfig_3_6_7.core.CommentedConfig",
-        "com.electronwill.nightconfig_3_6_7.core.file.CommentedFileConfig",
-        "taboolib.module.lang.ResourceReader",
-        "taboolib.deps.kotlin.sequences.SequencesKt",
-        "taboolib.platform.type.BukkitPlayer",
-    )
+    val threadSeq = AtomicInteger(1)
+    val warmedKeys = ConcurrentHashMap.newKeySet<String>()
+    val preloadedCore = ConcurrentHashMap.newKeySet<String>()
 
-    /** 在 RuntimeEnv 挂载配置依赖后预热共享核配置/YAML 解析类（每 JVM 仅执行一次）。 */
-    fun preloadCoreConfigIfPresent() {
-        val coreLoader = TabooLib::class.java.classLoader ?: return
-        if (coreLoader.getResource("org/yaml/snakeyaml_2_6/Yaml.class") == null) {
+    /** 按唯一键提交一次后台低优先级预热任务（每 JVM 仅执行一次，适合各模块在唤醒期预热自身重型依赖类）。 */
+    fun preloadOnce(key: String, vararg tasks: () -> Any?) {
+        if (!warmedKeys.add(key)) {
             return
         }
-        if (!coreConfigWarmed.compareAndSet(false, true)) {
-            return
-        }
-        val loaderRef = WeakReference(coreLoader)
-        for (name in CORE_CONFIG_SEEDS) {
-            if (!preloadedCore.add(name)) continue
+        for (task in tasks) {
             executor.execute {
-                val cl = loaderRef.get() ?: return@execute
-                runCatching { Class.forName(name, false, cl) }
+                runCatching { task() }
             }
         }
     }
@@ -118,7 +89,7 @@ internal object ClassPreloader {
         }
     }
 
-    private fun submitBatch(
+    fun submitBatch(
         ctxRef: WeakReference<PluginContext>,
         loaderRef: WeakReference<ClassLoader>,
         names: List<String>,

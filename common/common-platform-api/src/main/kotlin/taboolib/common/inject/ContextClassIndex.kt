@@ -4,11 +4,11 @@ import org.tabooproject.reflex.index.ClassIndex
 import java.util.ArrayDeque
 
 /** 对共享核心和插件本体分别查询；插件的同名条目完整覆盖核心条目（包括注解与继承边）。 */
-internal class ContextClassIndex(val core: ClassIndex, val plugin: ClassIndex) {
+class ContextClassIndex(val core: ClassIndex, val plugin: ClassIndex) {
 
     val merged by lazy { ClassIndex.merge(core, plugin) }
 
-    private inline fun query(select: (ClassIndex) -> Set<String>): Set<String> {
+    inline fun query(select: (ClassIndex) -> Set<String>): Set<String> {
         val base = select(core)
         val local = select(plugin)
         if (base.isEmpty()) return local

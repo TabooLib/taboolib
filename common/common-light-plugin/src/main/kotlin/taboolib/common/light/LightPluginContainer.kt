@@ -11,8 +11,13 @@ import taboolib.common.runtime.kernel.KernelHooks
 import taboolib.common.runtime.platform.PlatformProvider
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -149,16 +154,26 @@ class LightPluginContainer internal constructor(
     fun loadAll(): List<LightPluginResult> {
         return lock.withLock {
             if (isInactive()) return emptyList()
+            val jars = discoverJars()
+            if (jars.isEmpty()) return emptyList()
             val provider = PlatformProvider.resolveFor(hostContext)
             val results = ArrayList<LightPluginResult>()
             val pending = LinkedHashMap<String, Pair<File, LightPluginDescriptor>>()
-            for (jar in discoverJars()) {
-                val descriptor = try {
-                    LightPluginDescriptor.read(jar, provider)
-                } catch (ex: Throwable) {
+            val parallel = jars.size >= PARALLEL_PREPARE_THRESHOLD
+            val descriptors = if (parallel) {
+                mapParallel(jars) { runCatching { LightPluginDescriptor.read(it, provider) } }
+            } else {
+                jars.map { runCatching { LightPluginDescriptor.read(it, provider) } }
+            }
+            for (i in jars.indices) {
+                val jar = jars[i]
+                val res = descriptors[i]
+                val ex = res.exceptionOrNull()
+                if (ex != null) {
                     results += descriptorFailure(jar, ex)
                     continue
                 }
+                val descriptor = res.getOrThrow()
                 val key = normalizeKey(descriptor.id)
                 if (key in loaded) continue
                 if (key in pending) {
@@ -168,7 +183,22 @@ class LightPluginContainer internal constructor(
                 }
             }
             val ordered = LightPluginGraph.topologicalOrder(pending, loaded.keys, { isNativePresent(it, provider) }, results)
-            ordered.mapTo(results) { (jar, descriptor) -> mountLocked(jar, descriptor, provider) }
+            if (!parallel || ordered.size < 2) {
+                return ordered.mapTo(results) { (jar, descriptor) -> mountLocked(jar, descriptor, provider) }
+            }
+            val failedSnapshot = failedUnloads.toSet()
+            val prepared = mapParallel(ordered) { (jar, descriptor) ->
+                if (normalizeKey(descriptor.id) in failedSnapshot) null else loader.prepare(jar, descriptor)
+            }
+            try {
+                for (i in ordered.indices) {
+                    val (jar, descriptor) = ordered[i]
+                    results += mountLocked(jar, descriptor, provider, prepared[i])
+                }
+            } finally {
+                prepared.forEach(loader::discard)
+            }
+            results
         }
     }
 
@@ -302,19 +332,26 @@ class LightPluginContainer internal constructor(
     }
 
     /** 校验硬依赖均已就绪后挂载，硬依赖与软依赖中已加载的轻插件及原生插件类加载器均对其可见。 */
-    private fun mountLocked(jar: File, descriptor: LightPluginDescriptor, provider: PlatformProvider?): LightPluginResult {
+    private fun mountLocked(
+        jar: File,
+        descriptor: LightPluginDescriptor,
+        provider: PlatformProvider?,
+        prepared: PreparedLightPlugin? = null,
+    ): LightPluginResult {
         if (normalizeKey(descriptor.id) in failedUnloads) {
+            loader.discard(prepared)
             return LightPluginResult(false, descriptor.id, "Previous unload failed for '${descriptor.id}'. Restart required.")
         }
         val missing = descriptor.depends.filter { normalizeKey(it) !in loaded && !isNativePresent(it, provider) }
         if (missing.isNotEmpty()) {
+            loader.discard(prepared)
             return LightPluginResult(false, descriptor.id, "LightPlugin '${descriptor.id}' is missing required plugin(s): ${missing.joinToString(", ")}")
         }
         val declared = descriptor.depends + descriptor.softDepends
         val depLoaders = declared.mapNotNull { loaded[normalizeKey(it)]?.classLoader }.distinct()
         val parentLoader = resolveParentClassLoader(declared)
         val nativeDepLoaders = resolveNativeDepLoaders(declared, provider, parentLoader)
-        return loader.load(hostContext, provider, jar, descriptor, depLoaders, parentLoader, nativeDepLoaders).also { result ->
+        return loader.load(hostContext, provider, jar, descriptor, depLoaders, parentLoader, nativeDepLoaders, prepared).also { result ->
             result.plugin?.let { loaded[normalizeKey(it.id)] = it }
         }
     }
@@ -405,11 +442,24 @@ class LightPluginContainer internal constructor(
 
     companion object {
 
-        private const val RUNTIME_DIR_NAME = ".runtime"
-        private val CONTAINER_KEY = ContextKey.of<LightPluginContainer>("LightPluginContainer.instance")
+        const val RUNTIME_DIR_NAME = ".runtime"
+        const val PARALLEL_PREPARE_THRESHOLD = 4
+        val CONTAINER_KEY = ContextKey.of<LightPluginContainer>("LightPluginContainer.instance")
+        val PREP_THREAD_SEQ = AtomicInteger(1)
+
+        val PREPARE_EXECUTOR: ThreadPoolExecutor by lazy {
+            val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+            ThreadPoolExecutor(workers, workers, 5L, TimeUnit.SECONDS, LinkedBlockingQueue()) { r ->
+                Thread(r, "TabooLib-LightPrep-${PREP_THREAD_SEQ.getAndIncrement()}").apply { isDaemon = true }
+            }.apply { allowCoreThreadTimeOut(true) }
+        }
 
         /** 全服存活容器（键为归一化容器 ID），供运维命令跨插件查找。 */
-        private val ACTIVE_CONTAINERS = ConcurrentHashMap<String, LightPluginContainer>()
+        val ACTIVE_CONTAINERS = ConcurrentHashMap<String, LightPluginContainer>()
+
+        fun <T, R> mapParallel(items: List<T>, transform: (T) -> R): List<R> {
+            return items.map { CompletableFuture.supplyAsync({ transform(it) }, PREPARE_EXECUTOR) }.map { it.join() }
+        }
 
         private fun registerContainer(container: LightPluginContainer) {
             ACTIVE_CONTAINERS[normalizeKey(container.containerId)] = container

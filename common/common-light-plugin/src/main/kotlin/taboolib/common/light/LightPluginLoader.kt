@@ -1,8 +1,11 @@
 package taboolib.common.light
 
+import org.tabooproject.reflex.index.ClassIndex
 import taboolib.boot.ClassLoaderRegistry
 import taboolib.common.BinaryCache
 import taboolib.common.LifeCycle
+import taboolib.common.io.PluginClassIndex
+import taboolib.common.io.TABOOLIB_INDEX_ENTRY
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.platform.PlatformProvider
 import taboolib.common.runtime.platform.PlatformSession
@@ -11,18 +14,48 @@ import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicLong
+import java.util.jar.JarFile
 
 /**
  * 单个轻插件的物理加载器：负责`.runtime/` 无锁暂存拷贝、共享核模块补挂以及生命周期挂载/回滚/卸载。
  *
  * 本类不持有任何已加载状态，已加载集合与依赖图由 [LightPluginContainer] 维护。
  */
-internal class LightPluginLoader(
+class LightPluginLoader(
     /** 轻插件数据目录根，每个轻插件使用 `<dataRoot>/<id>`。 */
-    private val dataRoot: File,
+    val dataRoot: File,
     /** 暂存副本目录（`.runtime/`），运行期实际加载的是这里的拷贝。 */
-    private val stagingDir: File,
+    val stagingDir: File,
 ) {
+
+    /** 预备阶段：暂存拷贝、单次 `JarFile` 提取自有类集合与编译期索引，并预读 `index-reflex` 缓存字节。 */
+    fun prepare(sourceJar: File, descriptor: LightPluginDescriptor): PreparedLightPlugin {
+        val stagedJar = runCatching { stageJar(sourceJar, descriptor.id) }
+            .getOrElse { return PreparedLightPlugin(stageError = it) }
+        var ownClasses: Set<String>? = null
+        var classIndex: ClassIndex? = null
+        runCatching {
+            JarFile(stagedJar).use { jar ->
+                ownClasses = LightPluginClassLoader.scanOwnClasses(jar)
+                jar.getJarEntry(TABOOLIB_INDEX_ENTRY)?.let { entry ->
+                    classIndex = runCatching {
+                        jar.getInputStream(entry).use { ClassIndex.read(it, ClassIndex.currentJvmMajorVersion()) }
+                    }.getOrNull()
+                }
+            }
+        }
+        val sourcePath = runCatching { sourceJar.canonicalPath }.getOrElse { sourceJar.absolutePath }
+        val reflexBytes = if (classIndex != null) runCatching { PluginClassIndex.readReflexCacheBytes(descriptor.id, sourcePath, stagedJar) }.getOrNull() else null
+        return PreparedLightPlugin(stagedJar, null, ownClasses, classIndex, reflexBytes)
+    }
+
+    /** 回收尚未进入挂载生命周期托管的预暂存副本。 */
+    fun discard(prepared: PreparedLightPlugin?) {
+        if (prepared != null && !prepared.consumed && prepared.stagedJar != null) {
+            prepared.consumed = true
+            deleteQuietly(prepared.stagedJar)
+        }
+    }
 
     /**
      * 将轻插件挂载到 [hostContext] 之下并推进生命周期至 `ENABLE`（宿主已 `ACTIVE` 时同步激活，否则排队等待宿主激活）。
@@ -42,10 +75,12 @@ internal class LightPluginLoader(
         depLoaders: List<LightPluginClassLoader>,
         parentLoader: ClassLoader? = null,
         nativeDepLoaders: List<ClassLoader> = emptyList(),
+        prepared: PreparedLightPlugin? = null,
     ): LightPluginResult {
         val startNanos = System.nanoTime()
         val id = descriptor.id
         fun failure(message: String, cause: Throwable? = null): LightPluginResult {
+            discard(prepared)
             return LightPluginResult(false, id, message, durationMs = elapsedMs(startNanos), cause = cause)
         }
 
@@ -59,15 +94,24 @@ internal class LightPluginLoader(
             runCatching { ensureSharedCoreModules(sourceJar, descriptor) }
                 .onFailure { return failure("Failed to mount required TabooLib modules for '$id': ${it.message}", it) }
         }
-        val stagedJar = runCatching { stageJar(sourceJar, id) }
-            .getOrElse { return failure("Failed to stage light plugin JAR '${sourceJar.name}': ${it.message}", it) }
+        if (prepared?.stageError != null) {
+            return failure("Failed to stage light plugin JAR '${sourceJar.name}': ${prepared.stageError.message}", prepared.stageError)
+        }
+        val stagedJar = if (prepared?.stagedJar != null) {
+            prepared.consumed = true
+            prepared.stagedJar
+        } else {
+            runCatching { stageJar(sourceJar, id) }
+                .getOrElse { return failure("Failed to stage light plugin JAR '${sourceJar.name}': ${it.message}", it) }
+        }
 
         val dataFolder = File(dataRoot, id)
-        val classLoader = LightPluginClassLoader(id, stagedJar, hostLoader, depLoaders, nativeDepLoaders)
         // 记录已创建到哪一步，供 catch 中按实际进度回滚
+        var classLoader: LightPluginClassLoader? = null
         var context: PluginContext? = null
         var session: PlatformSession? = null
         try {
+            classLoader = LightPluginClassLoader(id, stagedJar, hostLoader, depLoaders, nativeDepLoaders, prepared?.ownClasses)
             context = PluginContext(nativePlugin, id, classLoader)
                 .pluginVersion(descriptor.version)
                 .dataFolder(dataFolder)
@@ -76,6 +120,8 @@ internal class LightPluginLoader(
                 .parent(hostContext)
             // 二进制缓存按源 JAR 路径而非暂存副本归属，避免每次热重载因副本文件名变化导致缓存失效
             BinaryCache.bindSourcePath(context, runCatching { sourceJar.canonicalPath }.getOrElse { sourceJar.absolutePath })
+            prepared?.classIndex?.let { PluginClassIndex.seed(context, it) }
+            prepared?.reflexCacheBytes?.let { PluginClassIndex.seedReflexCache(context, it) }
 
             session = provider.open(context)
             context.putIfAbsent(PlatformProvider.CONTEXT_KEY, provider)
@@ -84,14 +130,14 @@ internal class LightPluginLoader(
             // 生命周期流程可能在启动阶段被中止，此时视为加载失败
             if (context.isStopped || context.isClosed) {
                 rollback(session, context, classLoader, stagedJar)
-                return failure("LightPlugin '$id' aborted during startup.")
+                return LightPluginResult(false, id, "LightPlugin '$id' aborted during startup.", durationMs = elapsedMs(startNanos))
             }
             val plugin = LightPlugin(descriptor, sourceJar, stagedJar, dataFolder, classLoader, session)
             val elapsed = elapsedMs(startNanos)
             return LightPluginResult(true, id, "Loaded light plugin '$id' v${descriptor.version} in ${elapsed}ms.", plugin, elapsed)
         } catch (ex: Throwable) {
             rollback(session, context, classLoader, stagedJar)
-            return failure("Failed to load light plugin '$id': ${ex.javaClass.simpleName}: ${ex.message}", ex)
+            return LightPluginResult(false, id, "Failed to load light plugin '$id': ${ex.javaClass.simpleName}: ${ex.message}", durationMs = elapsedMs(startNanos), cause = ex)
         }
     }
 
@@ -130,7 +176,7 @@ internal class LightPluginLoader(
     }
 
     /** 依次推进 CONST → ENABLE；宿主已进入 ACTIVE 时立即激活，否则跟随宿主排队激活。 */
-    private fun PlatformSession.start(hostContext: PluginContext) {
+    fun PlatformSession.start(hostContext: PluginContext) {
         STARTUP_STAGES.forEach { lifeCycle(it) }
         if (hostContext.currentLifeCycle >= LifeCycle.ACTIVE) lifeCycle(LifeCycle.ACTIVE) else scheduleActive()
     }
@@ -139,7 +185,7 @@ internal class LightPluginLoader(
      * 按加载进度回滚：已到达 `ENABLE` 的会话走正常 `DISABLE` 流程以触发业务清理，否则直接关闭；
      * 会话尚未创建时只关闭上下文。所有步骤静默执行，不会抛出异常。
      */
-    private fun rollback(session: PlatformSession?, context: PluginContext?, classLoader: LightPluginClassLoader, stagedJar: File) {
+    fun rollback(session: PlatformSession?, context: PluginContext?, classLoader: LightPluginClassLoader?, stagedJar: File) {
         runCatching {
             when {
                 session == null -> context?.close()
@@ -147,14 +193,14 @@ internal class LightPluginLoader(
                 else -> session.close()
             }
         }
-        runCatching { classLoader.close() }
+        runCatching { classLoader?.close() }
         deleteQuietly(stagedJar)
     }
 
     /**
      * 将源 JAR 拷贝为 `<safeId>-<seq>.jar` 暂存副本。递增序号保证热重载时新旧副本互不覆盖（旧类加载器可能仍未释放文件句柄）。
      */
-    private fun stageJar(sourceJar: File, pluginId: String): File {
+    fun stageJar(sourceJar: File, pluginId: String): File {
         stagingDir.mkdirs()
         val staged = File(stagingDir, "${pluginId.replace(SAFE_ID_REGEX, "_")}-${STAGE_SEQ.incrementAndGet()}.jar")
         Files.newOutputStream(staged.toPath()).use { output -> Files.copy(sourceJar.toPath(), output) }
@@ -163,7 +209,7 @@ internal class LightPluginLoader(
     }
 
     /** 尽力删除文件；Windows 下文件仍被占用时退化为 JVM 退出时删除。 */
-    private fun deleteQuietly(file: File) {
+    fun deleteQuietly(file: File) {
         runCatching { if (file.exists() && !file.delete()) file.deleteOnExit() }
     }
 
@@ -173,7 +219,7 @@ internal class LightPluginLoader(
      * `RuntimeLoader` 位于 loader 层，对本类所在的框架核类加载器不可见，因此先反查同系列的 loader 层，
      * 再经租约拿到其类加载器反射调用 `RuntimeLoader.ensureModules`。当前不处于共享核或 loader 层已关闭时直接跳过。
      */
-    private fun ensureSharedCoreModules(sourceJar: File, descriptor: LightPluginDescriptor) {
+    fun ensureSharedCoreModules(sourceJar: File, descriptor: LightPluginDescriptor) {
         val loaderId = RuntimeLayers.loaderIdOf(LightPluginLoader::class.java.classLoader) ?: return
         ClassLoaderRegistry.acquireExisting(loaderId, "taboolib:light-plugin-modules").use { lease ->
             if (lease == null) return
@@ -188,18 +234,18 @@ internal class LightPluginLoader(
         }
     }
 
-    private fun elapsedMs(startNanos: Long): Long {
+    fun elapsedMs(startNanos: Long): Long {
         return (System.nanoTime() - startNanos) / 1_000_000L
     }
 
     companion object {
         /** 暂存副本序号，进程内全局递增，保证同 ID 的多次加载不会生成同名副本。 */
-        private val STAGE_SEQ = AtomicLong(0L)
+        val STAGE_SEQ = AtomicLong(0L)
 
         /** 暂存文件名中不安全字符的替换规则。 */
-        private val SAFE_ID_REGEX = Regex("[^a-zA-Z0-9._-]")
+        val SAFE_ID_REGEX = Regex("[^a-zA-Z0-9._-]")
 
         /** 挂载时同步推进的生命周期阶段，`ACTIVE` 视宿主状态单独处理。 */
-        private val STARTUP_STAGES = listOf(LifeCycle.CONST, LifeCycle.INIT, LifeCycle.LOAD, LifeCycle.ENABLE)
+        val STARTUP_STAGES = listOf(LifeCycle.CONST, LifeCycle.INIT, LifeCycle.LOAD, LifeCycle.ENABLE)
     }
 }
