@@ -80,18 +80,19 @@ public class YamlCommentLoader {
                 section.set(keyString, constructor.construct(value));
             }
 
-            List<String> commentLines = getCommentLines(key.getBlockComments());
-            if (!commentLines.isEmpty()) {
-                section.setComments(keyString, commentLines);
+            List<CommentLine> blockComments = key.getBlockComments();
+            if (blockComments != null && !blockComments.isEmpty()) {
+                section.setComments(keyString, getCommentLines(blockComments));
             }
 
             // Unsupported inline comments
             // 内联注释会被转换为普通注释
 
-            if (value instanceof MappingNode || value instanceof SequenceNode) {
-                section.addComments(keyString, getCommentLines(key.getInLineComments()));
-            } else {
-                section.addComments(keyString, getCommentLines(value.getInLineComments()));
+            List<CommentLine> inlineComments = (value instanceof MappingNode || value instanceof SequenceNode)
+                    ? key.getInLineComments()
+                    : value.getInLineComments();
+            if (inlineComments != null && !inlineComments.isEmpty()) {
+                section.addComments(keyString, getCommentLines(inlineComments));
             }
         }
     }

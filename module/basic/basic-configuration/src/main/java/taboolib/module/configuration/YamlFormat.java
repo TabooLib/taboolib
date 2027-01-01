@@ -17,6 +17,7 @@ import java.util.function.Supplier;
 public final class YamlFormat implements ConfigFormat<CommentedConfig> {
 
     public static final YamlFormat INSTANCE = new YamlFormat();
+    private final YamlParser parser = new YamlParser(this);
 
     @Override
     public ConfigWriter createWriter() {
@@ -25,7 +26,7 @@ public final class YamlFormat implements ConfigFormat<CommentedConfig> {
 
     @Override
     public ConfigParser<CommentedConfig> createParser() {
-        return new YamlParser(this);
+        return parser;
     }
 
     @Override

@@ -4,6 +4,7 @@ import com.electronwill.nightconfig.core.AbstractConfig
 import com.electronwill.nightconfig.core.CommentedConfig
 import com.electronwill.nightconfig.core.Config
 import com.electronwill.nightconfig.core.EnumGetMethod
+import com.electronwill.nightconfig.core.NullObject
 import taboolib.common.util.asList
 import taboolib.common.util.decodeUnicode
 import taboolib.common5.Coerce
@@ -169,7 +170,7 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
     }
 
     override fun getList(path: String): List<*>? {
-        return (get(path) as? List<*>)?.map { unwrap(it) }?.toList()
+        return (get(path) as? List<*>)?.map { unwrap(it) }
     }
 
     override fun getList(path: String, def: List<*>?): List<*>? {
@@ -181,47 +182,47 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
     }
 
     override fun getStringList(path: String): List<String> {
-        return if (isList(path)) {
-            getList(path)?.map { it.toString() }?.toList() ?: emptyList()
-        } else {
-            get(path)?.asList() ?: emptyList()
+        return when (val value = get(path)) {
+            is List<*> -> value.map { unwrap(it).toString() }
+            null -> emptyList()
+            else -> value.asList()
         }
     }
 
     override fun getIntegerList(path: String): List<Int> {
-        return getList(path)?.map { Coerce.toInteger(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toInteger(it) } ?: emptyList()
     }
 
     override fun getBooleanList(path: String): List<Boolean> {
-        return getList(path)?.map { Coerce.toBoolean(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toBoolean(it) } ?: emptyList()
     }
 
     override fun getDoubleList(path: String): List<Double> {
-        return getList(path)?.map { Coerce.toDouble(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toDouble(it) } ?: emptyList()
     }
 
     override fun getFloatList(path: String): List<Float> {
-        return getList(path)?.map { Coerce.toFloat(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toFloat(it) } ?: emptyList()
     }
 
     override fun getLongList(path: String): List<Long> {
-        return getList(path)?.map { Coerce.toLong(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toLong(it) } ?: emptyList()
     }
 
     override fun getByteList(path: String): List<Byte> {
-        return getList(path)?.map { Coerce.toByte(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toByte(it) } ?: emptyList()
     }
 
     override fun getCharacterList(path: String): List<Char> {
-        return getList(path)?.map { Coerce.toChar(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toChar(it) } ?: emptyList()
     }
 
     override fun getShortList(path: String): List<Short> {
-        return getList(path)?.map { Coerce.toShort(it) }?.toList() ?: emptyList()
+        return getList(path)?.map { Coerce.toShort(it) } ?: emptyList()
     }
 
     override fun getMapList(path: String): List<Map<*, *>> {
-        return getList(path)?.filterIsInstance<Map<*, *>>()?.toList() ?: emptyList()
+        return getList(path)?.filterIsInstance<Map<*, *>>() ?: emptyList()
     }
 
     override fun getConfigurationSection(path: String): ConfigurationSection? {
@@ -296,6 +297,34 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
         root.clear()
     }
 
+    internal fun copyTo(type: Type, concurrent: Boolean): ConfigFile? {
+        val format = type.newFormat()
+        fun supports(value: Any?): Boolean = when (value) {
+            null, NullObject.NULL_OBJECT -> true
+            is Config -> value.valueMap().values.all(::supports)
+            is List<*> -> value.all(::supports)
+            else -> format.supportsType(value.javaClass)
+        }
+        if (!supports(root)) {
+            return null
+        }
+        fun copy(src: Config, dst: Config) {
+            fun copyValue(value: Any?): Any? = when (value) {
+                is Config -> dst.createSubConfig().also { copy(value, it) }
+                is List<*> -> value.mapTo(ArrayList(value.size), ::copyValue)
+                else -> value
+            }
+            val dstMap = dst.valueMap()
+            src.valueMap().forEach { (k, v) -> dstMap[k] = copyValue(v) }
+            if (src is CommentedConfig && dst is CommentedConfig && src.commentMap().isNotEmpty()) {
+                dst.commentMap().putAll(src.commentMap())
+            }
+        }
+        val target = if (concurrent) format.createConcurrentConfig() else format.createConfig { LinkedHashMap() }
+        copy(root, target)
+        return ConfigFile(target)
+    }
+
     companion object {
 
         internal fun ConfigurationSection.getNightConfig(): Config {
@@ -359,8 +388,10 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
                     is ConfigSection -> v.toMap()
                     is ConfigurationSection -> unwrap(v.getNightConfig())
                     is Config -> unwrap(v.valueMap())
-                    is Collection<*> -> v.map { unwrap(it) }.toList()
-                    is Map<*, *> -> v.map { it.key to unwrap(it.value) }.toMap()
+                    is Collection<*> -> v.map { unwrap(it) }
+                    is Map<*, *> -> LinkedHashMap<Any?, Any?>(v.size).apply {
+                        v.forEach { (k, value) -> put(k, unwrap(value)) }
+                    }
                     is String -> v.decodeUnicode()
                     else -> v
                 }
@@ -368,6 +399,9 @@ open class ConfigSection(var root: Config, override var name: String = "", overr
         }
 
         fun unwrap(list: List<*>, parent: ConfigSection): List<*> {
+            if (list.none { it is Collection<*> || it is ConfigurationSection || it is Map<*, *> }) {
+                return ArrayList(list)
+            }
             return unwrap(list, parent, java.util.IdentityHashMap())
         }
 

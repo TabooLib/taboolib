@@ -122,7 +122,8 @@ interface Configuration : ConfigurationSection {
          * @return [Configuration]
          */
         fun empty(type: Type = Type.YAML, concurrent: Boolean = true): Configuration {
-            return ConfigFile(if (concurrent) type.newFormat().createConcurrentConfig() else type.newFormat().createConfig { LinkedHashMap() })
+            val format = type.newFormat()
+            return ConfigFile(if (concurrent) format.createConcurrentConfig() else format.createConfig { LinkedHashMap() })
         }
 
         /**
@@ -301,6 +302,9 @@ interface Configuration : ConfigurationSection {
          * @return [Configuration]
          */
         fun loadFromOther(otherConfig: Any, type: Type = Type.YAML, concurrent: Boolean = true): Configuration {
+            if (otherConfig is ConfigSection) {
+                otherConfig.copyTo(type, concurrent)?.let { return it }
+            }
             return try {
                 loadFromString(otherConfig.invokeMethod<String>("saveToString")!!, type, concurrent)
             } catch (ex: NoSuchMethodException) {

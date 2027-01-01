@@ -588,4 +588,103 @@ class ConfigurationFormatAndIsolationTest {
             Configuration.loadFromFile(File(dir, "missing.yml"))
         }
     }
+
+    @Test
+    fun testLoadFromOtherInMemoryDeepCopyAndFallback() {
+        val yaml = """
+            # 顶层注释
+            nested:
+              # 字段注释
+              count: 42
+              ratio: 3.5
+              flag: true
+              tags:
+                - alpha
+                - beta
+              items:
+                - id: a
+                  val: 1
+                - id: b
+                  val: 2
+        """.trimIndent()
+        val srcYaml = Configuration.loadFromString(yaml, Type.YAML)
+
+        // YAML -> YAML 保留注释、类型、嵌套结构，且深拷贝隔离写操作
+        val copiedYaml = Configuration.loadFromOther(srcYaml, Type.YAML)
+        assertEquals(42, copiedYaml.getInt("nested.count"))
+        assertEquals(3.5, copiedYaml.getDouble("nested.ratio"))
+        assertEquals(true, copiedYaml.getBoolean("nested.flag"))
+        assertEquals(listOf("alpha", "beta"), copiedYaml.getStringList("nested.tags"))
+        assertEquals(listOf("顶层注释"), copiedYaml.getComments("nested"))
+        assertEquals(listOf("字段注释"), copiedYaml.getComments("nested.count"))
+        copiedYaml["nested.count"] = 99
+        copiedYaml["nested.tags"] = listOf("mutated")
+        assertEquals(42, srcYaml.getInt("nested.count"))
+        assertEquals(listOf("alpha", "beta"), srcYaml.getStringList("nested.tags"))
+
+        // JSON ConfigSection -> JSON Configuration（模拟 CustomTask/CustomTemplate agent-structure 场景）
+        val srcJson = Configuration.loadFromString(
+            """{"agent":{"accept":[{"type":"msg","data":{"text":"你好","n":3,"empty":null,"a.b":7}}]}}""",
+            Type.JSON
+        )
+        val section = srcJson.getConfigurationSection("agent")!!
+        val copiedJson = Configuration.loadFromOther(section, Type.JSON)
+        val accept = copiedJson.getMapList("accept")
+        assertEquals(1, accept.size)
+        assertEquals("msg", accept[0]["type"])
+        val data = accept[0]["data"] as Map<*, *>
+        assertEquals("你好", data["text"])
+        assertEquals(3, data["n"])
+        assertTrue(data.containsKey("empty"))
+        assertEquals(7, data["a.b"])
+        assertEquals(section.getMapList("accept"), accept)
+        assertEquals(section.toString(), copiedJson.toString())
+
+        // 非 ConfigSection 对象回退到 saveToString() / toString()
+        val withSaveToString = object {
+            @Suppress("unused")
+            fun saveToString(): String = "k: from_save\n"
+        }
+        assertEquals("from_save", Configuration.loadFromOther(withSaveToString, Type.YAML).getString("k"))
+
+        val withToString = object {
+            override fun toString(): String = """{"k":"from_toString"}"""
+        }
+        assertEquals("from_toString", Configuration.loadFromOther(withToString, Type.JSON).getString("k"))
+    }
+
+    @Test
+    fun testYamlParserReuseHandlesAnchorsBomConcurrentAndErrorRecovery() {
+        // 1. 解析失败后同线程后续解析不受污染
+        assertThrows(ParsingException::class.java) {
+            Configuration.loadFromString("broken: [1, 2", Type.YAML)
+        }
+        val afterError = Configuration.loadFromString("\uFEFFok: true\nvalue: 123\n", Type.YAML)
+        assertTrue(afterError.getBoolean("ok"))
+        assertEquals(123, afterError.getInt("value"))
+
+        // 2. 锚点引用与多线程并发复用互不干扰
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val tasks = (1..32).map { idx ->
+                pool.submit {
+                    val text = """
+                        base: &b
+                          v: $idx
+                        ref: *b
+                        text: "plain_\u4f60\u597d_$idx"
+                        plain: "ascii_only_$idx"
+                    """.trimIndent()
+                    val conf = Configuration.loadFromString(text, Type.YAML)
+                    assertEquals(idx, conf.getInt("base.v"))
+                    assertEquals(idx, conf.getInt("ref.v"))
+                    assertEquals("plain_你好_$idx", conf.getString("text"))
+                    assertEquals("ascii_only_$idx", conf.getString("plain"))
+                }
+            }
+            tasks.forEach { it.get(10, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

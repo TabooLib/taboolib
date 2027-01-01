@@ -4,14 +4,14 @@ import com.electronwill.nightconfig.core.Config
 import com.electronwill.nightconfig.core.io.ConfigParser
 import com.electronwill.nightconfig.core.io.ParsingMode
 import com.electronwill.nightconfig.core.io.WritingException
+import com.electronwill.nightconfig.core.utils.FastStringReader
 import org.tabooproject.reflex.Reflex.Companion.setProperty
-import org.yaml.snakeyaml.reader.UnicodeReader
 import taboolib.common.TabooLib
 import taboolib.common.function.ScopedWeakRegistry
 import taboolib.common.platform.function.warning
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
-import java.io.ByteArrayInputStream
+import taboolib.common.util.decodeText
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -150,9 +150,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         this.name = file.nameWithoutExtension
         try {
             clear()
-            UnicodeReader(ByteArrayInputStream(readBytes(file))).use { reader ->
-                parser().parse(reader, root, ParsingMode.REPLACE)
-            }
+            parser().parse(FastStringReader(readBytes(file).decodeText()), root, ParsingMode.REPLACE)
         } catch (ex: Exception) {
             // 如果加载失败且文件扩展名不是 .bak，则创建备份
             if (file.extension != "bak") {
@@ -174,7 +172,7 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
     override fun loadFromString(contents: String) {
         try {
             clear()
-            parser().parse(contents, root, ParsingMode.REPLACE)
+            parser().parse(FastStringReader(contents), root, ParsingMode.REPLACE)
         } catch (t: Exception) {
             warnSafe("Source: \n$contents")
             throw t

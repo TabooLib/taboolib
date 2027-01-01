@@ -6,18 +6,16 @@ import com.electronwill.nightconfig.core.ConfigFormat
 import com.electronwill.nightconfig.core.io.ConfigParser
 import com.electronwill.nightconfig.core.io.ParsingException
 import com.electronwill.nightconfig.core.io.ParsingMode
+import com.electronwill.nightconfig.core.utils.FastStringReader
 import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.nodes.MappingNode
-import org.yaml.snakeyaml.reader.UnicodeReader
 import taboolib.library.configuration.BukkitYaml
 import taboolib.library.configuration.ConfigurationSection
 import taboolib.library.configuration.YamlConstructor
 import taboolib.library.configuration.YamlRepresenter
-import java.io.ByteArrayInputStream
 import java.io.Reader
-import java.nio.charset.StandardCharsets
 
 /**
  * YAML 解析器类，实现了 ConfigParser<CommentedConfig> 接口
@@ -26,22 +24,17 @@ import java.nio.charset.StandardCharsets
  */
 class YamlParser(val configFormat: ConfigFormat<CommentedConfig>) : ConfigParser<CommentedConfig> {
 
-    private val dumperOptions = DumperOptions()
-    private val loaderOptions = LoaderOptions()
-    private val representer: YamlRepresenter
-    private val constructor: YamlConstructor
-    private val yaml: Yaml
-    private val yamlCommentLoader: YamlCommentLoader
-
-    init {
-        dumperOptions.defaultFlowStyle = DumperOptions.FlowStyle.BLOCK
-        loaderOptions.maxAliasesForCollections = Integer.MAX_VALUE
-        representer = YamlRepresenter(dumperOptions)
-        representer.defaultFlowStyle = DumperOptions.FlowStyle.BLOCK
-        constructor = YamlConstructor(loaderOptions)
-        yaml = BukkitYaml(constructor, representer, dumperOptions, loaderOptions)
-        yamlCommentLoader = YamlCommentLoader(dumperOptions, loaderOptions, constructor, representer, yaml)
+    private val dumperOptions = DumperOptions().apply {
+        defaultFlowStyle = DumperOptions.FlowStyle.BLOCK
     }
+    private val loaderOptions = LoaderOptions().apply {
+        maxAliasesForCollections = Integer.MAX_VALUE
+        isProcessComments = true
+    }
+    private val representer = YamlRepresenter(dumperOptions).apply {
+        defaultFlowStyle = DumperOptions.FlowStyle.BLOCK
+    }
+    private val yaml: Yaml = BukkitYaml(YamlConstructor(loaderOptions), representer, dumperOptions, loaderOptions)
 
     override fun getFormat(): ConfigFormat<CommentedConfig> {
         return configFormat
@@ -55,7 +48,7 @@ class YamlParser(val configFormat: ConfigFormat<CommentedConfig>) : ConfigParser
 
     override fun parse(reader: Reader, destination: Config, parsingMode: ParsingMode) {
         try {
-            loadFromString(reader.readText(), ConfigSection(destination))
+            loadFromReader(reader, ConfigSection(destination))
         } catch (e: Exception) {
             throw ParsingException("YAML parsing failed", e)
         }
@@ -68,15 +61,17 @@ class YamlParser(val configFormat: ConfigFormat<CommentedConfig>) : ConfigParser
      * @param section 目标配置部分
      */
     fun loadFromString(contents: String, section: ConfigurationSection) {
-        if (contents.isEmpty()) {
+        val normalized = contents.removePrefix("\uFEFF")
+        if (normalized.isEmpty()) {
             return
         }
-        loaderOptions.isProcessComments = true
-        var node: MappingNode
-        UnicodeReader(ByteArrayInputStream(contents.toByteArray(StandardCharsets.UTF_8))).use { reader ->
-            node = yaml.compose(reader) as? MappingNode ?: return
-        }
-        yamlCommentLoader.adjustNodeComments(node)
-        yamlCommentLoader.fromNodeTree(node, section)
+        loadFromReader(FastStringReader(normalized), section)
+    }
+
+    private fun loadFromReader(reader: Reader, section: ConfigurationSection) {
+        val node = yaml.compose(reader) as? MappingNode ?: return
+        val loader = YamlCommentLoader(dumperOptions, loaderOptions, YamlConstructor(loaderOptions), representer, yaml)
+        loader.adjustNodeComments(node)
+        loader.fromNodeTree(node, section)
     }
 }
