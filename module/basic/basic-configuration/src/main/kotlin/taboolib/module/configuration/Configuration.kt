@@ -8,6 +8,7 @@ import taboolib.library.configuration.ConfigurationSection
 import java.io.File
 import java.io.InputStream
 import java.io.Reader
+import java.util.stream.IntStream
 
 /**
  * TabooLib
@@ -137,6 +138,113 @@ interface Configuration : ConfigurationSection {
             val configFile = ConfigFile(if (concurrent) format.createConcurrentConfig() else format.createConfig { LinkedHashMap() })
             configFile.loadFromFile(file)
             return configFile
+        }
+
+        /**
+         * 批量从文件加载配置，支持多线程并发读盘解析，并严格按传入顺序返回结果。
+         *
+         * @param files 待加载的有序文件集合
+         * @param type 配置类型；为 null 时按各文件扩展名自动推断
+         * @param concurrent 是否支持并发
+         * @param parallel 是否启用多线程并发解析（单文件时自动串行）
+         * @param onLoaded 单文件解析完成后在解析线程执行的纯后处理（如 `expandVariants()`），不得修改非线程安全全局状态
+         * @param onError 单文件解析失败回调（在调用线程按原顺序触发）；为 null 时在调用线程按原顺序重抛首个异常
+         * @return 按传入顺序排列的文件与配置映射
+         */
+        fun loadFromFiles(
+            files: Collection<File>,
+            type: Type? = null,
+            concurrent: Boolean = true,
+            parallel: Boolean = true,
+            onLoaded: (File, Configuration) -> Unit = { _, _ -> },
+            onError: ((File, Throwable) -> Unit)? = null,
+        ): Map<File, Configuration> {
+            if (files.isEmpty()) {
+                return emptyMap()
+            }
+            val ordered = if (files is List<File>) files else files.toList()
+            val configs = arrayOfNulls<Configuration>(ordered.size)
+            val errors = arrayOfNulls<Throwable>(ordered.size)
+            val parseIndex: (Int) -> Unit = { index ->
+                val file = ordered[index]
+                try {
+                    val conf = loadFromFile(file, type, concurrent)
+                    onLoaded(file, conf)
+                    configs[index] = conf
+                } catch (ex: Throwable) {
+                    errors[index] = ex
+                }
+            }
+            if (parallel && ordered.size > 1) {
+                IntStream.range(0, ordered.size).parallel().forEach(parseIndex)
+            } else {
+                for (index in ordered.indices) {
+                    parseIndex(index)
+                }
+            }
+            val result = LinkedHashMap<File, Configuration>(ordered.size)
+            for (index in ordered.indices) {
+                val file = ordered[index]
+                val error = errors[index]
+                if (error != null) {
+                    if (onError != null) {
+                        onError(file, error)
+                        continue
+                    }
+                    throw error
+                }
+                val conf = configs[index]
+                if (conf != null) {
+                    result[file] = conf
+                }
+            }
+            return result
+        }
+
+        /**
+         * 按目录前序递归扫描并批量加载配置文件，支持目录剪枝、文件过滤与多线程并发解析。
+         * 返回的映射严格保持与递归 `listFiles()` 一致的遍历顺序，便于主线程按确定顺序注册。
+         *
+         * @param folder 根目录或单个文件
+         * @param filter 文件过滤条件，默认匹配 `.yml` 与 `.yaml`
+         * @param directoryFilter 目录进入条件，返回 false 时跳过整棵子目录
+         * @param type 配置类型；为 null 时按各文件扩展名自动推断
+         * @param concurrent 是否支持并发
+         * @param parallel 是否启用多线程并发解析
+         * @param onLoaded 单文件解析完成后在解析线程执行的纯后处理
+         * @param onError 单文件解析失败回调（在调用线程按原顺序触发）；为 null 时在调用线程按原顺序重抛首个异常
+         * @return 按目录前序顺序排列的文件与配置映射
+         */
+        fun loadFromFolder(
+            folder: File,
+            filter: (File) -> Boolean = { it.isFile && (it.extension == "yml" || it.extension == "yaml") },
+            directoryFilter: (File) -> Boolean = { true },
+            type: Type? = null,
+            concurrent: Boolean = true,
+            parallel: Boolean = true,
+            onLoaded: (File, Configuration) -> Unit = { _, _ -> },
+            onError: ((File, Throwable) -> Unit)? = null,
+        ): Map<File, Configuration> {
+            val collected = ArrayList<File>()
+            fun collect(current: File) {
+                if (current.isDirectory) {
+                    if (!directoryFilter(current)) {
+                        return
+                    }
+                    current.listFiles()?.forEach { collect(it) }
+                } else if (filter(current)) {
+                    collected += current
+                }
+            }
+            collect(folder)
+            return loadFromFiles(
+                files = collected,
+                type = type,
+                concurrent = concurrent,
+                parallel = parallel,
+                onLoaded = onLoaded,
+                onError = onError,
+            )
         }
 
         /**

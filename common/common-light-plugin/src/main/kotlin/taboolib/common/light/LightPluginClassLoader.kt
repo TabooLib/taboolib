@@ -43,15 +43,33 @@ class LightPluginClassLoader @JvmOverloads constructor(
     /** 仅预检类资源，不加载类或公开前置插件的普通资源。非 URL 加载器可能动态定义类，交由实际解析确认。 */
     fun canResolveClassResource(path: String): Boolean {
         if (!path.endsWith(".class")) return false
-        if (findResource(path) != null) return true
-        for (dep in searchOrder) {
-            if (dep.findResource(path) != null) return true
-        }
-        if (parent !is URLClassLoader || parent.getResource(path) != null) return true
+        if (findLightOwner(path) != null) return true
+        if (parent !is URLClassLoader || hasParentResource(path)) return true
         for (loader in nativeDependencyLoaders) {
             if (loader !is URLClassLoader || loader.getResource(path) != null) return true
         }
         return false
+    }
+
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        synchronized(getClassLoadingLock(name)) {
+            findLoadedClass(name)?.let {
+                if (resolve) resolveClass(it)
+                return it
+            }
+            // 自有或上游轻插件拥有该字节码且父链不含同名类资源时直接本地定义，避免 Paper PluginClassLoader 跨插件遍历抛异常
+            if (!name.startsWith("java.")) {
+                val path = name.replace('.', '/') + ".class"
+                val owner = findLightOwner(path)
+                if (owner != null && !hasParentResource(path)) {
+                    owner.findLocalClass(name)?.let {
+                        if (resolve) resolveClass(it)
+                        return it
+                    }
+                }
+            }
+            return super.loadClass(name, resolve)
+        }
     }
 
     override fun findClass(name: String): Class<*> {
@@ -83,6 +101,24 @@ class LightPluginClassLoader @JvmOverloads constructor(
             }
         }
         return null
+    }
+
+    private fun findLightOwner(path: String): LightPluginClassLoader? {
+        if (findResource(path) != null) return this
+        for (dep in searchOrder) {
+            if (dep.findResource(path) != null) return dep
+        }
+        return null
+    }
+
+    // Paper PluginClassLoader.getResource 仅检索宿主 JAR 与 libraryLoader 而不委托 parent，需沿父链逐级探测
+    private fun hasParentResource(path: String): Boolean {
+        var cl: ClassLoader? = parent
+        while (cl != null) {
+            if (cl.getResource(path) != null) return true
+            cl = cl.parent
+        }
+        return false
     }
 
     override fun getResource(name: String): URL? {

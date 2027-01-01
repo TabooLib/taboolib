@@ -1,6 +1,10 @@
 package taboolib.module.configuration
 
 import com.electronwill.nightconfig.core.conversion.Converter
+import com.electronwill.nightconfig.core.io.ParsingException
+import com.electronwill.nightconfig.core.io.WritingException
+import jdk.jfr.Recording
+import jdk.jfr.consumer.RecordingFile
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -12,10 +16,17 @@ import taboolib.common.runtime.MissingPluginContextException
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
 import taboolib.common5.FileWatcher
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class ConfigurationFormatAndIsolationTest {
 
@@ -372,6 +383,209 @@ class ConfigurationFormatAndIsolationTest {
             ctxB.close()
             FileWatcher.INSTANCE.removeListener(File(folderA, "config.yml"))
             FileWatcher.INSTANCE.removeListener(File(folderB, "config.yml"))
+        }
+    }
+
+    @Test
+    fun testHighConcurrencyLoadFromFileZeroPhantomCleanableContention() {
+        val dir = tempDir.resolve("concurrent-yaml").toFile().apply { mkdirs() }
+        val fileCount = 32
+        val files = (0 until fileCount).map { idx ->
+            val file = File(dir, "cfg-$idx.yml")
+            val content = when {
+                idx == 0 -> {
+                    // 精确覆盖 32,768 字节分块边界
+                    val prefix = "# 边界测试\nid: $idx\ntitle: \"开拓者-$idx\"\npayload: \""
+                    val suffix = "\"\n"
+                    val padLen = 32768 - prefix.toByteArray(StandardCharsets.UTF_8).size - suffix.toByteArray(StandardCharsets.UTF_8).size
+                    prefix + "x".repeat(padLen) + suffix
+                }
+                idx == 1 -> {
+                    // 覆盖 > 32KB 多分块大配置文件（~75KB）
+                    buildString(80_000) {
+                        appendLine("# 多分块大文件")
+                        appendLine("id: $idx")
+                        appendLine("title: \"开拓者-$idx\"")
+                        appendLine("items:")
+                        repeat(1200) { n ->
+                            appendLine("  item_$n: \"value_${n}_中文条目描述信息\"")
+                        }
+                    }
+                }
+                else -> {
+                    buildString {
+                        appendLine("# 配置文件 $idx")
+                        appendLine("id: $idx")
+                        appendLine("title: \"开拓者-$idx\"")
+                        appendLine("nested:")
+                        appendLine("  weight: ${idx * 10 + 7}")
+                        appendLine("  tags:")
+                        appendLine("    - alpha-$idx")
+                        appendLine("    - beta-$idx")
+                    }
+                }
+            }
+            file.writeText(content, StandardCharsets.UTF_8)
+            if (idx == 0) {
+                assertEquals(32768L, file.length(), "File 0 must be exact 32KB boundary")
+            }
+            file
+        }
+
+        // 预热一次解析器与类加载，排除首次 <clinit> 干扰 JFR 采样
+        assertEquals("开拓者-0", Configuration.loadFromFile(files[0]).getString("title"))
+
+        val threadCount = 192
+        val roundsPerThread = 16
+        val barrier = CyclicBarrier(threadCount)
+        val done = CountDownLatch(threadCount)
+        val failures = CopyOnWriteArrayList<Throwable>()
+        val jfrDump = tempDir.resolve("config-load-monitor.jfr")
+
+        val pool = Executors.newFixedThreadPool(threadCount)
+        try {
+            // 预热线程池各工作线程的一次性 JDK 路径缓冲缓存（sun.nio.fs.NativeBuffers），以精确测量稳态并发读取锁竞争
+            val warmBarrier = CyclicBarrier(threadCount)
+            val warmDone = CountDownLatch(threadCount)
+            repeat(threadCount) { tid ->
+                pool.execute {
+                    try {
+                        warmBarrier.await(30, TimeUnit.SECONDS)
+                        Configuration.loadFromFile(files[tid % fileCount])
+                    } finally {
+                        warmDone.countDown()
+                    }
+                }
+            }
+            assertTrue(warmDone.await(30, TimeUnit.SECONDS), "Warmup timed out")
+
+            Recording().use { recording ->
+                recording.enable("jdk.JavaMonitorEnter").withThreshold(Duration.ZERO).withStackTrace()
+                recording.start()
+
+                repeat(threadCount) { tid ->
+                    pool.execute {
+                        try {
+                            barrier.await(30, TimeUnit.SECONDS)
+                            for (r in 0 until roundsPerThread) {
+                                val idx = (tid + r) % fileCount
+                                val conf = Configuration.loadFromFile(files[idx])
+                                assertEquals(idx, conf.getInt("id"))
+                                assertEquals("开拓者-$idx", conf.getString("title"))
+                                if (idx >= 2) {
+                                    assertEquals(idx * 10 + 7, conf.getInt("nested.weight"))
+                                    assertEquals(listOf("alpha-$idx", "beta-$idx"), conf.getStringList("nested.tags"))
+                                } else if (idx == 1) {
+                                    assertEquals("value_1199_中文条目描述信息", conf.getString("items.item_1199"))
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            failures.add(t)
+                        } finally {
+                            done.countDown()
+                        }
+                    }
+                }
+
+                assertTrue(done.await(60, TimeUnit.SECONDS), "Concurrent loadFromFile timed out")
+                recording.stop()
+                recording.dump(jfrDump)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertTrue(failures.isEmpty(), "Concurrent loadFromFile failures: $failures")
+
+        val cleanerContention = RecordingFile.readAllEvents(jfrDump).filter { event ->
+            val monitorClass = event.getClass("monitorClass")?.name.orEmpty()
+            if (!monitorClass.contains("PhantomCleanable") && !monitorClass.contains("CleanerImpl") && !monitorClass.contains("FileCleanable")) {
+                return@filter false
+            }
+            val frames = event.stackTrace?.frames.orEmpty()
+            frames.any { frame ->
+                val cls = frame.method?.type?.name.orEmpty()
+                cls == ConfigFile::class.java.name || cls == Configuration::class.java.name
+            }
+        }
+        assertEquals(
+            0,
+            cleanerContention.size,
+            "Expected 0 PhantomCleanable monitor contentions from ConfigFile.loadFromFile, found: $cleanerContention"
+        )
+    }
+
+    @Test
+    fun testLoadFromFileEncodingBomInterruptAndFailureBackupCompatibility() {
+        val dir = tempDir.resolve("encoding-and-errors").toFile().apply { mkdirs() }
+
+        // 1. 空文件（0 字节）
+        val emptyYaml = File(dir, "empty.yml").apply { writeBytes(ByteArray(0)) }
+        assertTrue(Configuration.loadFromFile(emptyYaml).getKeys(false).isEmpty())
+
+        // 2. UTF-8 BOM (EF BB BF) 跨 YAML / JSON / TOML
+        val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val bomYaml = File(dir, "bom.yml").apply {
+            writeBytes(utf8Bom + "greeting: \"你好，开拓者\"\ncount: 42\n".toByteArray(StandardCharsets.UTF_8))
+        }
+        val parsedBomYaml = Configuration.loadFromFile(bomYaml)
+        assertEquals("你好，开拓者", parsedBomYaml.getString("greeting"))
+        assertEquals(42, parsedBomYaml.getInt("count"))
+
+        val bomJson = File(dir, "bom.json").apply {
+            writeBytes(utf8Bom + "{\"greeting\":\"你好JSON\",\"count\":7}".toByteArray(StandardCharsets.UTF_8))
+        }
+        val parsedBomJson = Configuration.loadFromFile(bomJson)
+        assertEquals("你好JSON", parsedBomJson.getString("greeting"))
+        assertEquals(7, parsedBomJson.getInt("count"))
+
+        // 3. UTF-16BE BOM (FE FF) 与 UTF-16LE BOM (FF FE)
+        val utf16BeFile = File(dir, "utf16be.yml").apply {
+            val out = ByteArrayOutputStream()
+            out.write(byteArrayOf(0xFE.toByte(), 0xFF.toByte()))
+            out.write("name: \"十六位大端\"\nlevel: 9\n".toByteArray(StandardCharsets.UTF_16BE))
+            writeBytes(out.toByteArray())
+        }
+        assertEquals("十六位大端", Configuration.loadFromFile(utf16BeFile).getString("name"))
+        assertEquals(9, Configuration.loadFromFile(utf16BeFile).getInt("level"))
+
+        val utf16LeFile = File(dir, "utf16le.yml").apply {
+            val out = ByteArrayOutputStream()
+            out.write(byteArrayOf(0xFF.toByte(), 0xFE.toByte()))
+            out.write("name: \"十六位小端\"\nlevel: 11\n".toByteArray(StandardCharsets.UTF_16LE))
+            writeBytes(out.toByteArray())
+        }
+        assertEquals("十六位小端", Configuration.loadFromFile(utf16LeFile).getString("name"))
+        assertEquals(11, Configuration.loadFromFile(utf16LeFile).getInt("level"))
+
+        // 4. 线程带中断标记调用 loadFromFile：正常完成读取且不吞掉线程原有的 interrupt 标记
+        Thread.currentThread().interrupt()
+        try {
+            val loadedWhileInterrupted = Configuration.loadFromFile(bomYaml)
+            assertEquals("你好，开拓者", loadedWhileInterrupted.getString("greeting"))
+            assertTrue(Thread.currentThread().isInterrupted, "Interrupt flag must be preserved")
+        } finally {
+            Thread.interrupted()
+        }
+
+        // 5. 失败注入：非法 YAML 语法触发 .bak 备份并抛出 ParsingException
+        val brokenContent = "valid: 1\nbroken: [unclosed\n"
+        val brokenFile = File(dir, "broken.yml").apply { writeText(brokenContent, StandardCharsets.UTF_8) }
+        assertThrows(ParsingException::class.java) {
+            Configuration.loadFromFile(brokenFile)
+        }
+        val backups = dir.listFiles { f -> f.name.startsWith("broken.yml_") && f.name.endsWith(".bak") }.orEmpty()
+        assertEquals(1, backups.size, "Malformed YAML must create a .bak backup file")
+        assertEquals(brokenContent, backups.single().readText(StandardCharsets.UTF_8))
+
+        // 6. 失败注入：缺失的 .bak 文件直接抛出 WritingException(NoSuchFileException)，缺失的 .yml 抛出异常
+        val missingBak = File(dir, "missing.bak")
+        val bakEx = assertThrows(WritingException::class.java) {
+            Configuration.loadFromFile(missingBak, Type.YAML)
+        }
+        assertNotNull(bakEx.cause)
+        assertThrows(Exception::class.java) {
+            Configuration.loadFromFile(File(dir, "missing.yml"))
         }
     }
 }

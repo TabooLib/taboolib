@@ -1,21 +1,33 @@
 package taboolib.module.configuration
 
 import com.electronwill.nightconfig.core.Config
-import com.electronwill.nightconfig.core.file.FileNotFoundAction
 import com.electronwill.nightconfig.core.io.ConfigParser
 import com.electronwill.nightconfig.core.io.ParsingMode
+import com.electronwill.nightconfig.core.io.WritingException
 import org.tabooproject.reflex.Reflex.Companion.setProperty
+import org.yaml.snakeyaml.reader.UnicodeReader
 import taboolib.common.TabooLib
 import taboolib.common.function.ScopedWeakRegistry
 import taboolib.common.platform.function.warning
 import taboolib.common.runtime.PluginContext
 import taboolib.common.runtime.ScopedContext
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.Reader
+import java.nio.ByteBuffer
+import java.nio.channels.AsynchronousFileChannel
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -138,7 +150,9 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
         this.name = file.nameWithoutExtension
         try {
             clear()
-            parser().parse(file, root, ParsingMode.REPLACE, FileNotFoundAction.THROW_ERROR)
+            UnicodeReader(ByteArrayInputStream(readBytes(file))).use { reader ->
+                parser().parse(reader, root, ParsingMode.REPLACE)
+            }
         } catch (ex: Exception) {
             // 如果加载失败且文件扩展名不是 .bak，则创建备份
             if (file.extension != "bak") {
@@ -231,8 +245,48 @@ open class ConfigFile(root: Config) : ConfigSection(root), Configuration {
 
     companion object {
 
+        private val READ_ONLY = Collections.singleton(StandardOpenOption.READ)
+        private val IS_WINDOWS = System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)
+
+        // 调用线程内直接同步执行 pread64，使 Unix SimpleAsynchronousFileChannelImpl 跳过全局 Cleaner 注册与锁竞争
+        private val DIRECT_EXECUTOR = object : AbstractExecutorService() {
+            override fun execute(command: Runnable) = command.run()
+            override fun shutdown() = Unit
+            override fun shutdownNow(): List<Runnable> = emptyList()
+            override fun isShutdown(): Boolean = false
+            override fun isTerminated(): Boolean = false
+            override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = true
+        }
+
         private val reloadRegistry = ScopedWeakRegistry<ConfigFile>("ConfigFile.reloadCleanup") { cfg ->
             cfg.scopedReloadCallbacks.keys.removeIf { it.isClosed }
+        }
+
+        private fun readBytes(file: File): ByteArray {
+            val path = file.toPath()
+            try {
+                if (IS_WINDOWS || path.fileSystem !== FileSystems.getDefault()) {
+                    return Files.readAllBytes(path)
+                }
+                AsynchronousFileChannel.open(path, READ_ONLY, DIRECT_EXECUTOR).use { ch ->
+                    val bytes = ByteArray(Math.toIntExact(ch.size()))
+                    val buf = ByteBuffer.wrap(bytes)
+                    var pos = 0L
+                    while (buf.hasRemaining()) {
+                        val n = ch.read(buf, pos).get()
+                        if (n <= 0) return bytes.copyOf(buf.position())
+                        pos += n
+                    }
+                    return bytes
+                }
+            } catch (e: ExecutionException) {
+                throw WritingException("An I/O error occured", e.cause ?: e)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw WritingException("An I/O error occured", e)
+            } catch (e: IOException) {
+                throw WritingException("An I/O error occured", e)
+            }
         }
     }
 }
