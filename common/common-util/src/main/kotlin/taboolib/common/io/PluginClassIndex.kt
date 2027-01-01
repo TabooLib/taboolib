@@ -136,7 +136,7 @@ object PluginClassIndex {
 
     /** 按共享模块的编译期索引读取候选类，按 JAR 文件戳缓存解析结果。 */
     fun sharedCoreClasses(): Map<String, ReflexClass> {
-        val jars = listMountedCoreModuleJars()
+        val jars = PluginScanner.listMountedCoreModuleJars()
         if (jars.isEmpty()) return emptyMap()
         val coreLoader = TabooLib::class.java.classLoader
         val classFinder = ClassAnalyser.ClassFinder { name -> Class.forName(name, false, coreLoader) }

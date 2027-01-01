@@ -189,12 +189,9 @@ fun <T> nmsProxyClass(clazz: Class<T>, bind: String = "{name}Impl"): Class<T> {
     // 从 bindClass 实际所在的 JAR/目录（涵盖共享 CorePool 模块 JAR、常规插件 JAR 与轻插件 JAR）发现全部 $ 内部类与 Lambda，
     // 登记为子优先延迟转译加载，避免开服阶段同步读盘/校验/定义数十个未执行的内部 Lambda 类。
     val innerNames = LinkedHashSet<String>()
-    discoverInnerClasses(bindClass, targetLoader ?: clazz.classLoader ?: AsmClassTranslation::class.java.classLoader, innerNames)
-    val scannedNames = if (ownerCtx != null) getRunningClassNames(ownerCtx) else runCatching { runningClassNames }.getOrDefault(emptySet())
-    scannedNames.forEach { name ->
-        if (name.startsWith("$bindClass\$")) {
-            innerNames += name
-        }
+    if (!discoverInnerClasses(bindClass, targetLoader ?: clazz.classLoader ?: AsmClassTranslation::class.java.classLoader, innerNames)) {
+        val scannedNames = if (ownerCtx != null) getRunningClassNames(ownerCtx) else runCatching { runningClassNames }.getOrDefault(emptySet())
+        scannedNames.filterTo(innerNames) { it.startsWith("$bindClass\$") }
     }
     innerNames.forEach { name ->
         val supplier = {
@@ -215,7 +212,7 @@ fun <T> nmsProxyClass(clazz: Class<T>, bind: String = "{name}Impl"): Class<T> {
 
 private val jarInnerClassesCache = ConcurrentHashMap<String, List<String>>()
 
-private fun discoverInnerClasses(bindClass: String, preferredLoader: ClassLoader?, out: MutableSet<String>) {
+private fun discoverInnerClasses(bindClass: String, preferredLoader: ClassLoader?, out: MutableSet<String>): Boolean {
     val internalName = bindClass.replace('.', '/')
     val resourcePath = "$internalName.class"
     val innerPrefix = "$internalName\$"
@@ -224,8 +221,8 @@ private fun discoverInnerClasses(bindClass: String, preferredLoader: ClassLoader
         AsmClassTranslation::class.java.classLoader,
         TabooLib::class.java.classLoader,
     ).distinct()
-    val url = loaders.firstNotNullOfOrNull { it.getResource(resourcePath) } ?: return
-    when (url.protocol) {
+    val url = loaders.firstNotNullOfOrNull { it.getResource(resourcePath) } ?: return false
+    return when (url.protocol) {
         "jar" -> {
             runCatching {
                 val conn = url.openConnection() as java.net.JarURLConnection
@@ -250,20 +247,23 @@ private fun discoverInnerClasses(bindClass: String, preferredLoader: ClassLoader
                         out += entryName.removeSuffix(".class").replace('/', '.')
                     }
                 }
-            }
+                true
+            }.getOrDefault(false)
         }
         "file" -> {
             runCatching {
                 val classFile = java.io.File(url.toURI())
-                val parentDir = classFile.parentFile ?: return@runCatching
+                val parentDir = classFile.parentFile ?: return@runCatching false
                 val simplePrefix = internalName.substringAfterLast('/') + "$"
                 val pkgPrefix = bindClass.substringBeforeLast('.', "")
                 parentDir.listFiles { f -> f.isFile && f.name.startsWith(simplePrefix) && f.name.endsWith(".class") }?.forEach { f ->
                     val simpleName = f.name.removeSuffix(".class")
                     out += if (pkgPrefix.isEmpty()) simpleName else "$pkgPrefix.$simpleName"
                 }
-            }
+                true
+            }.getOrDefault(false)
         }
+        else -> false
     }
 }
 
