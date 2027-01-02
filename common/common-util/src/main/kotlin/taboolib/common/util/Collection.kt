@@ -41,7 +41,7 @@ fun <T> MutableList<T>.setSafely(index: Int, element: T, def: T) {
  * @param def 若写入位置之前存在空缺，则写入该默认值
  */
 fun <T> MutableList<T>.addSafely(index: Int, element: T, def: T) {
-    while (index >= size) {
+    while (index > size) {
         add(def)
     }
     add(index, element)

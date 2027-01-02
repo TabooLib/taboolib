@@ -20,8 +20,9 @@ fun <T, C : Iterable<T>, R> C.each(start: Int = -1, end: Int = -1, reversed: Boo
         }
     }
     if (reversed) {
-        var index = toList().size
-        for (item in reversed()) {
+        val items = reversed()
+        var index = items.lastIndex
+        for (item in items) {
             if (index > end && (index <= start || start == -1)) {
                 if (trigger.closed) {
                     break
